@@ -805,16 +805,21 @@ static __global__ void quantize_mmq_few_q8_1(
 }
 
 // MUL_MAT_ID: block x is the (token, slot) entry, ids are as in mm_ids_helper. Each block finds the pair of its entry in shared memory, block (0, 0) also writes all pairs.
-// Entry rank r = number of earlier tokens with the same expert, pair = first pair of the expert + r/MMQ_FEW_NCOLS, column = r % MMQ_FEW_NCOLS.
+// Entry rank r = number of earlier entries with the same expert, pair = first pair of the expert + r/MMQ_FEW_NCOLS, column = r % MMQ_FEW_NCOLS.
+// With at most one entry per token and expert (the common case) the ranks come from a bit per token, otherwise (repeated expert ids
+// within a token, e.g. all misses of a slot cache routed to one zero slot) the entries are counted and the ranks scanned.
 template <typename src_t, mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_few_id_q8_1(
         const src_t * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
         const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max) {
-    // per expert: bit t set if token t uses it and the index of its first pair; then the total number of pairs
+    // per expert: bit t set if token t uses it (the number of entries using it if an expert repeats within a token)
+    // and the index of its first pair; then the total number of pairs and whether an expert repeats within a token
     extern __shared__ unsigned int data_mmq_few_id[];
     unsigned int * tokens = data_mmq_few_id;
     int          * pair0  = (int *) (tokens + n_experts);
-    int          & npairs = pair0[n_experts];
+    int          * tail   = pair0 + n_experts;  // the total number of pairs, then whether an expert repeats within a token
+    int          & npairs = tail[0];
+    int          & repeat = tail[1];
 
     ggml_cuda_pdl_lc();
     const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
@@ -830,6 +835,9 @@ static __global__ void quantize_mmq_few_id_q8_1(
     for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
         tokens[e] = 0;
     }
+    if (threadIdx.x == 0) {
+        repeat = 0;
+    }
     __syncthreads();
     for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
         const int e = expert_of(i);
@@ -840,16 +848,49 @@ static __global__ void quantize_mmq_few_id_q8_1(
     __syncthreads();
     if (threadIdx.x < WARP_SIZE) {
         const int per_lane = (n_experts + WARP_SIZE - 1) / WARP_SIZE;
+        int pairs_of_tokens = 0;
+        int entries         = 0;
+        for (int e = min(int(threadIdx.x)*per_lane, n_experts); e < min((int(threadIdx.x) + 1)*per_lane, n_experts); ++e) {
+            pairs_of_tokens += __popc(tokens[e]);
+        }
+        for (int i = threadIdx.x; i < nentries; i += WARP_SIZE) {
+            entries += expert_of(i) >= 0;
+        }
+        // fewer (expert, token) pairs than entries: an expert repeats within a token, replace the bits by the entry counts
+        if (warp_reduce_sum(pairs_of_tokens) != warp_reduce_sum(entries)) {
+            repeat = 1;
+        }
+    }
+    __syncthreads();
+    // number of columns of expert e: its entries, which are the tokens using it unless an expert repeats within a token
+    auto columns = [&](const int e) {
+        return repeat ? (int) tokens[e] : __popc(tokens[e]);
+    };
+    if (repeat) {
+        for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
+            tokens[e] = 0;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
+            const int e = expert_of(i);
+            if (e >= 0) {
+                atomicAdd(&tokens[e], 1u);
+            }
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x < WARP_SIZE) {
+        const int per_lane = (n_experts + WARP_SIZE - 1) / WARP_SIZE;
         const int e0       = min(int(threadIdx.x)*per_lane, n_experts);
         const int e1       = min(e0 + per_lane, n_experts);
         int n = 0;
         for (int e = e0; e < e1; ++e) {
-            n += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            n += (columns(e) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         int p = warp_prefix_inclusive_sum<int>(n) - n;
         for (int e = e0; e < e1; ++e) {
             pair0[e] = p;
-            p += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            p += (columns(e) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         if (threadIdx.x == WARP_SIZE - 1) {
             npairs = p;
@@ -858,6 +899,13 @@ static __global__ void quantize_mmq_few_id_q8_1(
     __syncthreads();
 
     auto rank = [&](const int i, const int e) {
+        if (repeat) {
+            int r = 0;
+            for (int j = 0; j < i; ++j) {
+                r += expert_of(j) == e;
+            }
+            return r;
+        }
         return __popc(tokens[e] & ((1u << (i / n_expert_used)) - 1u));
     };
 
@@ -872,7 +920,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
             pair[2 + r % MMQ_FEW_NCOLS] = i;
             if (r % MMQ_FEW_NCOLS == 0) {
                 pair[0] = e;
-                pair[1] = min(__popc(tokens[e]) - r, MMQ_FEW_NCOLS);
+                pair[1] = min(columns(e) - r, MMQ_FEW_NCOLS);
             }
         }
         for (int p = npairs + threadIdx.x; p < npairs_max; p += blockDim.x) {
@@ -1036,7 +1084,7 @@ static void quantize_mmq_few_id_q8_1_cuda(
     GGML_ASSERT(n_tokens <= 32); // one bit per token
 
     const int64_t block_num_y   = (ne00 + 4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
-    const size_t  nbytes_shared = (2*n_experts + 1)*sizeof(int);
+    const size_t  nbytes_shared = (2*n_experts + 2)*sizeof(int);
     GGML_ASSERT(nbytes_shared <= ggml_cuda_info().devices[ggml_cuda_get_device()].smpb);
     const dim3 num_blocks(n_tokens*n_expert_used, block_num_y, 1);
     const dim3 block_size(CUDA_QUANTIZE_BLOCK_SIZE_MMQ, 1, 1);
