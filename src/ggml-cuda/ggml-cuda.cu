@@ -89,6 +89,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -2170,6 +2171,14 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         }
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // F32 x F32 with an explicit GGML_PREC_F32 request: keep cuBLAS from using TF32 for this call only.
+    std::optional<ggml_backend_cuda_context::cublas_math_mode_guard> math_mode_guard;
+    if (prec == GGML_PREC_F32 && compute_type == GGML_TYPE_F32) {
+        math_mode_guard.emplace(ctx.cublas_handle(), CUBLAS_DEFAULT_MATH);
+    }
+#endif
+
     constexpr size_t max_src0_convert_size = 512ull * 1024 * 1024;
     const size_t src0_f32_size = ggml_nelements(src0) * sizeof(float);
 
@@ -2263,7 +2272,9 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+    // MMF computes F32 x F32 on TF32 tensor cores, so it is not an option when F32 precision was asked for.
+    if (src1->type == GGML_TYPE_F32 && ggml_prec_get_acc(dst) != GGML_PREC_F32
+            && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }

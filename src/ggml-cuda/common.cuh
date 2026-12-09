@@ -1513,6 +1513,30 @@ struct ggml_backend_cuda_context {
         return cublas_handles[device][curr_stream_no];
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // A GEMM that explicitly asks for GGML_PREC_F32 must not be lowered to TF32: that truncates both
+    // operands to a 10-bit mantissa, which is exactly what the caller ruled out. The math mode is
+    // per-handle state (one handle per device + stream), so the previous mode is restored afterwards.
+    class cublas_math_mode_guard {
+    public:
+        cublas_math_mode_guard(cublasHandle_t handle, cublasMath_t mode) : handle(handle) {
+            CUBLAS_CHECK(cublasGetMathMode(handle, &prev));
+            CUBLAS_CHECK(cublasSetMathMode(handle, mode));
+        }
+
+        cublas_math_mode_guard(const cublas_math_mode_guard &) = delete;
+        cublas_math_mode_guard & operator=(const cublas_math_mode_guard &) = delete;
+
+        ~cublas_math_mode_guard() {
+            CUBLAS_CHECK(cublasSetMathMode(handle, prev));
+        }
+
+    private:
+        cublasHandle_t handle;
+        cublasMath_t   prev;
+    };
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
     cublasLtHandle_t cublaslt_handle() {
         if (cublaslt_handles[device] == nullptr) {
