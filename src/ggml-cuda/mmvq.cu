@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmid.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -757,6 +758,11 @@ static __global__ void mul_mat_vec_q(
     channel_y  = ncols_dst == 1 && ids ? fastmodulo(channel_dst, nchannels_y) : channel_dst;
     sample_dst = blockIdx.z;
 
+    // A slot that an id of -1 skips selects no matrix, its dst row is zeroed by ggml_cuda_mul_mat_id_zero_skipped.
+    if (int32_t(channel_x) < 0) {
+        return;
+    }
+
     const uint32_t sample_x    = fastdiv(sample_dst, sample_ratio);
     const uint32_t sample_y    = sample_dst;
 
@@ -1036,6 +1042,11 @@ static __global__ void mul_mat_vec_q_moe(
     ggml_cuda_pdl_sync();
     const uint32_t channel_x = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+
+    // A slot that an id of -1 skips selects no matrix, its dst row is zeroed by ggml_cuda_mul_mat_id_zero_skipped.
+    if (int32_t(channel_x) < 0) {
+        return;
+    }
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
     const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
@@ -1570,6 +1581,10 @@ void ggml_cuda_mul_mat_vec_q(
 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
+
+    if (ids) {
+        ggml_cuda_mul_mat_id_zero_skipped(ids, dst, stream);
+    }
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 

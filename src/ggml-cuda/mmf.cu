@@ -90,6 +90,8 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
             si1, sis1, /*write_inverse =*/ false, ctx.stream());
         CUDA_CHECK(cudaGetLastError());
 
+        ggml_cuda_mul_mat_id_zero_skipped(ids, dst, ctx.stream());
+
         ids_info.ids_src_compact = ids_src_compact_dev.get();
         ids_info.ids_dst_compact = ids_dst_compact_dev.get();
         ids_info.tile_spec_dev   = tile_spec_dev.get();

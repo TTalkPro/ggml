@@ -19,6 +19,12 @@ struct mm_ids_helper_store {
 };
 static_assert(sizeof(mm_ids_helper_store) == 4, "unexpected size for mm_ids_helper_store");
 
+// An id of -1 skips the slot: it joins no expert group, INT_MAX never matches the expert of a CUDA block.
+static __device__ __forceinline__ int mm_ids_expert_found(const int32_t * __restrict__ ids, const int index, const bool valid) {
+    const int expert_found = valid ? ids[index] : -1;
+    return expert_found >= 0 ? expert_found : INT_MAX;
+}
+
 // the generic path passes 0, which needs no padding since it never groups lanes by token
 template <int n> struct mm_ids_pow2 { static constexpr int value = 2*mm_ids_pow2<(n + 1)/2>::value; };
 template <>      struct mm_ids_pow2<1> { static constexpr int value = 1; };
@@ -71,6 +77,8 @@ constexpr int n_unroll = 4; // Manually unroll this many loop iterations for bet
 // Helper function for mul_mat_id, converts ids to a more convenient format.
 // ids_src1 describes how to permute the flattened column indices of src1 in order to get a compact src1 tensor sorted by expert.
 // ids_dst describes the same mapping but for the dst tensor.
+// Slots with an id of -1 are skipped: they take part in no expert group, so the compact tensors are shorter than
+//   n_tokens*n_expert_used and the skipped dst rows have to be zeroed separately (ggml_cuda_mul_mat_id_zero_skipped).
 // The first (n_tokens*n_expert_used + J - 1) / tile_width elements of tile_spec contain the specication for
 //   matrix multiplication tiles at token positions which are exactly divided by tile_width.
 // Additionally the following n_expert elements of tile_spec may contain additional tiles that fall between these seams.
@@ -104,7 +112,7 @@ static __global__ void mm_ids_helper(
         for (; it < n_tokens && it_compact + max(warp_size, n_expert_used) <= ne_store; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_expert_found(ids, it*si1 + iex, iex < n_expert_used);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
@@ -116,7 +124,7 @@ static __global__ void mm_ids_helper(
         for (; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_expert_found(ids, it*si1 + iex, iex < n_expert_used);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
@@ -133,7 +141,7 @@ static __global__ void mm_ids_helper(
         for (int it = it_dumped; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_expert_found(ids, it*si1 + iex, iex < n_expert_used);
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
@@ -162,8 +170,8 @@ static __global__ void mm_ids_helper(
 #pragma unroll
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
-                const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_expert_found(ids, it*si1 + iex,
+                    (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
@@ -176,8 +184,8 @@ static __global__ void mm_ids_helper(
 #pragma unroll
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
-                const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_expert_found(ids, it*si1 + iex,
+                    (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens);
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
@@ -195,8 +203,8 @@ static __global__ void mm_ids_helper(
 #pragma unroll
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
-                const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = mm_ids_expert_found(ids, it*si1 + iex,
+                    (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens);
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
@@ -232,8 +240,19 @@ static __global__ void mm_ids_helper(
     }
 
     // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width) + expert]
-        = {expert, col_low, col_high, /*padding =*/ 0};
+    const int n_seams = fastdiv(n_tokens*n_expert_used + tile_width.z - 1, tile_width);
+    tile_spec[n_seams + expert] = {expert, col_low, col_high, /*padding =*/ 0};
+
+    // Slots skipped by an id of -1 shorten the compact tensors, so no expert group covers the last seams:
+    //   mark those tiles empty (col_low == col_high), the matmul CUDA blocks then return immediately.
+    //   The tiles written above all have an index below the first one filled here, and only the block of the
+    //   last expert knows the total number of columns nex_prev + n_dumped that are not skipped.
+    if (expert == gridDim.x - 1) {
+        const int n_cols = nex_prev + n_dumped;
+        for (int i = fastdiv(n_cols + tile_width.z - 1, tile_width); i < n_seams; ++i) {
+            tile_spec[i] = {expert, n_cols, n_cols, /*padding =*/ 0};
+        }
+    }
 }
 
 template <int n_expert_used_template>
@@ -301,4 +320,39 @@ void ggml_cuda_launch_mm_ids_helper(
                 n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
             break;
     }
+}
+
+// Zero the dst rows of the slots that an id of -1 skipped: they take part in no matrix multiplication,
+//   the result of the skipped slot is zero (upstream MUL_MAT_ID semantics).
+// One CUDA block per (token, slot) pair, the blocks of the slots that are not skipped exit immediately.
+static __global__ void mm_ids_zero_kernel(
+        float * __restrict__ dst, const int32_t * __restrict__ ids,
+        const int n_expert_used, const int si1, const int64_t ne0, const int64_t s1, const int64_t s2) {
+    const int slot = blockIdx.x; // the flattened (token, slot) index, as in ids_dst
+    const int it   = slot / n_expert_used;
+    const int iex  = slot % n_expert_used;
+
+    if (ids[int64_t(it)*si1 + iex] >= 0) {
+        return;
+    }
+
+    float * dst_row = dst + int64_t(it)*s2 + int64_t(iex)*s1;
+    for (int64_t i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+        dst_row[i0] = 0.0f;
+    }
+}
+
+void ggml_cuda_mul_mat_id_zero_skipped(const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream) {
+    GGML_ASSERT(ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(ids->nb[0] == sizeof(int32_t));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->ne[1] == ids->ne[0] && dst->ne[2] == ids->ne[1]);
+
+    static constexpr int block_size = 256;
+
+    const dim3 num_blocks(ids->ne[0]*ids->ne[1], 1, 1);
+    const dim3 block_dims(block_size, 1, 1);
+    mm_ids_zero_kernel<<<num_blocks, block_dims, 0, stream>>>(
+        (float *) dst->data, (const int32_t *) ids->data, ids->ne[0], ids->nb[1]/sizeof(int32_t),
+        dst->ne[0], dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
 }

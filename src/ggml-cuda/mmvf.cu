@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "common.cuh"
+#include "mmid.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
 #include "mmf.cuh"
@@ -51,6 +52,12 @@ static __global__ void mul_mat_vec_f(
         channel_x  = ids ? ids[blockIdx.y + token_idx * ids_stride]            : fastdiv((uint32_t) channel_dst, channel_ratio);
         channel_y  = ids ? fastmodulo(blockIdx.y, nchannels_y)                 : channel_dst;
         sample_dst = ids ? 0                                                   : blockIdx.z;
+    }
+
+    // A slot that an id of -1 skips selects no matrix, its dst row is zeroed by ggml_cuda_mul_mat_id_zero_skipped.
+    // The whole CUDA block takes this exit, channel_x only depends on the block index.
+    if (channel_x < 0) {
+        return;
     }
 
     const int sample_x    = fastdiv((uint32_t) sample_dst, sample_ratio);
@@ -724,6 +731,10 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const float   * src1_d =       (const float   *) src1->data;
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;
+
+    if (ids) {
+        ggml_cuda_mul_mat_id_zero_skipped(ids, dst, ctx.stream());
+    }
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
 

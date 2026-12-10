@@ -302,7 +302,11 @@ static __global__ void quantize_mmq_nvfp4(
     } else {
         const int64_t i2  = blockIdx.y % ne2;
         const int64_t i3  = blockIdx.y / ne2;
-        const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+        // ids holds the compact row -> src1 row map, skipped slots (id = -1) are -1: their compact row is
+        //   never read, quantize src1 row 0 into it to keep the access in bounds
+        // cast to a signed type: blockIdx.x is unsigned and would otherwise make the whole expression unsigned
+        const int32_t i01_src = ids ? ids[blockIdx.x] : (int32_t) blockIdx.x;
+        const int64_t i01     = i01_src < 0 ? 0 : i01_src;
         base_idx = i3 * s03 + i2 * s02 + i01 * s01;
     }
     const src_t * __restrict__  x_row = x + base_idx;
@@ -346,6 +350,9 @@ static __global__ void quantize_mmq_nvfp4(
 #pragma unroll
                 for (int slot = 0; slot < n_expert_used; ++slot) {
                     const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
+                    if (i < 0) { // a skipped slot (id = -1) has no compact row
+                        continue;
+                    }
                     scale[i] = warp_amax[0];
                 }
             } else {
@@ -390,6 +397,9 @@ static __global__ void quantize_mmq_nvfp4(
 #pragma unroll
             for (int slot = 0; slot < n_expert_used; ++slot) {
                 const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
+                if (i < 0) { // a skipped slot (id = -1) has no compact row
+                    continue;
+                }
                 block_fp4_mmq * yb = y + (k_block * ne1 + i);
                 uint32_t * yqs = reinterpret_cast<uint32_t *>(yb->qs);
                 yqs[2 * sub + 0] = q0;
@@ -456,7 +466,11 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
     } else {
         const int64_t i2  = blockIdx.z % ne2;
         const int64_t i3  = blockIdx.z / ne2;
-        const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+        // ids holds the compact row -> src1 row map, skipped slots (id = -1) are -1: their compact row is
+        //   never read, quantize src1 row 0 into it to keep the access in bounds
+        // cast to a signed type: blockIdx.x is unsigned and would otherwise make the whole expression unsigned
+        const int32_t i01_src = ids ? ids[blockIdx.x] : (int32_t) blockIdx.x;
+        const int64_t i01     = i01_src < 0 ? 0 : i01_src;
         base_pos = i3 * s03 + i2 * s02 + i01 * s01;
     }
 
@@ -509,6 +523,9 @@ static __global__ void quantize_mmq_mxfp4(const src_t * __restrict__ x,
 #pragma unroll
         for (int slot = 0; slot < n_expert_used; ++slot) {
             const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
+            if (i < 0) { // a skipped slot (id = -1) has no compact row
+                continue;
+            }
             block_fp4_mmq * yb = y + (k_block * ne1 + i);
             char2 * yqs2 = (char2 *) yb->qs;
             if (lane_in_group == 0) {
@@ -559,7 +576,11 @@ static __global__ void quantize_mmq_q8_1(
     } else {
         const int64_t i2  = blockIdx.z % ne2;
         const int64_t i3  = blockIdx.z / ne2;
-        const int64_t i01 = ids ? ids[blockIdx.x] : blockIdx.x;
+        // ids holds the compact row -> src1 row map, skipped slots (id = -1) are -1: their compact row is
+        //   never read, quantize src1 row 0 into it to keep the access in bounds
+        // cast to a signed type: blockIdx.x is unsigned and would otherwise make the whole expression unsigned
+        const int32_t i01_src = ids ? ids[blockIdx.x] : (int32_t) blockIdx.x;
+        const int64_t i01     = i01_src < 0 ? 0 : i01_src;
         base_idx = i3*s03 + i2*s02 + i01*s01;
     }
 
@@ -609,6 +630,9 @@ static __global__ void quantize_mmq_q8_1(
         int64_t ib;
         if constexpr (scatter) {
             const int64_t i = ids[(int64_t) blockIdx.x * n_expert_used + slot];
+            if (i < 0) { // a skipped slot (id = -1) has no compact row
+                continue;
+            }
             ib = k_block*ne1 + i;
         } else {
             const int64_t ib0 = blockIdx.z*((int64_t)gridDim.x*gridDim.y*blockDim.x/QK8_1); // first block of channel

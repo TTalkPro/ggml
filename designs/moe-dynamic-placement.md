@@ -1,6 +1,6 @@
 # 设计：MoE 专家按需放置（本 fork 的 G1–G4）
 
-- 状态：**设计，未开工**（2026-12-09）。所有 CUDA 项要在 linux01（2 × RTX 5060 Ti，sm_120，CUDA 13.x）上做。
+- 状态：**G1 已完成**（2026-12-10，linux01 / sm_120 / CUDA 13.5）；G2–G4 仍是设计，未开工。
 - 问题陈述：[feedbacks/2026-12-09-moe-dynamic-placement.md](../feedbacks/2026-12-09-moe-dynamic-placement.md)
 - 使用方：Keelson sextant S-57（专家槽池）/ S-58（basalt 借鉴）。
 - 原则：
@@ -9,7 +9,7 @@
   3. **每项独立可回退**：编译开关或运行时开关，关掉即回到现状；`test-backend-ops` 全过。
   4. 不搬 basalt 代码（自研引擎、与 ggml 结构不同）；只借「按路由结果分流」「旁路流换专家」的思路。
 
-## G1 CUDA `MUL_MAT_ID` 支持 `id = -1`（上游 TODO，优先）
+## G1 CUDA `MUL_MAT_ID` 支持 `id = -1`（上游 TODO，优先）—— **已完成**
 
 - 语义照上游 `ggml.h`：「an id of -1 skips the slot and zeroes the matching row of the result」；`ADD_ID` 同样跳过（上游其他后端已改 `add_id`）。
 - 涉及路径（逐个对齐 CPU 的行为）：
@@ -21,6 +21,25 @@
 - 验收：`test-backend-ops -o MUL_MAT_ID`、`-o ADD_ID` 在 CUDA 上 `skip = true` 的用例全过，删掉 `TAG_MUL_MAT_ID_SKIP` 的跳过；量化类型至少 Q4_K / Q5_K / IQ4_XS / Q8_0 / NVFP4 / F16 / BF16。
 - 对 sextant 的收益：S-57 去掉零槽 / 零专家扩充（主机省 18 GB 那份零扩充早已不分配，这里再省 GPU 每层的零槽计算），CPU 侧稀疏算子可以退回上游 `mul_mat_id`（上游 CPU 已支持 -1，且有 repack / tiled 路径）。
 - 估计：中等（MMQ 的 ids 整理是主要改动）。可回馈上游。
+
+### G1 完成情况（2026-12-10）
+
+实现（都在 `src/ggml-cuda/`）：
+
+- `mmid.cu`：`mm_ids_helper` 的 6 处取 id 统一走 `mm_ids_expert_found()`，`-1`（以及越界 id）映射成 `INT_MAX`，不入任何专家组 ⇒ 紧凑张量比 `n_tokens*n_expert_used` 短。
+- 置零：**没有**按设计里「整理时生成待置零行列表」，而是加了独立小核 `mm_ids_zero_kernel`（`ggml_cuda_mul_mat_id_zero_skipped`）：每个 (token, slot) 一个 block，直接读 ids，`< 0` 就把对应 dst 行写 0，其余 block 立即返回。理由：行列表要额外设备缓冲 + 一次 compact，小核在没有跳过时开销也接近 0，且能在任意路径（含融合输出）复用。
+- 调用点：MMQ、MMF、MMVQ、MMVF、few-row MMQ、per-expert 回退路径，以及稠密 scale 之后（见下）。
+- MMQ 的 `ids_src1`（紧凑行 → src1 行）尾部由 `cudaMemsetAsync(0xFF)` 标成 `-1`；`quantize.cu` 三个 src1 量化核对 `-1` 取 src1 第 0 行（这些紧凑行不会被读，只要访问在界内），四个 scatter 分支直接 `continue`。
+  - 坑：`ids ? ids[blockIdx.x] : blockIdx.x` 会因 `blockIdx.x` 是 `unsigned` 把整个三元式提升为无符号，`-1` 变 `0xFFFFFFFF`，判断 `< 0` 永不成立 ⇒ 必须显式转 `int32_t`。
+- `mm_ids_helper` 由**最后一个 expert block** 把没人覆盖的尾部 `tile_spec` 写成空 tile（`col_low == col_high`，matmul block 直接返回）；它用 `nex_prev + n_dumped` 得到有效列总数。写成空 tile 的下标一定大于任何 expert 实际写过的下标，无竞争；没有跳过时循环为空，零开销。
+- `add-id.cu`：`i11 < 0` 时只拷 src0 行（等价于加 0）。
+- 稠密 scale（`scale_gran = 3`，整张量 scale）：CUDA 是在 MUL_MAT_ID 之后用 `mul_mat_scale_dense` 乘整块 dst，`0 * inf = NaN`，所以 `is_id` 时乘完再置零一次（per-expert 的 `mul_mat_scale_id` 本来就跳过 `-1`，不用改）。
+- per-expert 回退路径（`ggml-cuda.cu`）：`expert_to_use == -1` 直接 `continue`，`ids_to_sorted` 用 0 补齐到 `ne_get_rows`（scatter 会往跳过行写垃圾），最后统一置零覆盖。
+
+融合判定结论：topk-moe 融合要求 ids 节点是 gating 链上的 ARGSORT/VIEW，带 `-1` 的 ids（例如 G2 的 `GET_ROWS` 映射结果）不会被误判为可融合；shared-expert 融合（`MUL_MAT_ID_SHARED`）里 `dst` 是 swiglu 输出，行数仍是 (n_used, n_tokens)，置零照常成立。
+
+测试：删掉了 `tests/test-backend-ops.cpp` 里的 `TAG_MUL_MAT_ID_SKIP` 跳过；新增 few-row MMQ 的 skip 用例（Q8_0 / Q4_K / IQ4_XS × 两种形状）和 shared-expert 融合的 skip 用例（Q4_K / Q8_0 × n = 1, 4）。
+验收（linux01，CUDA0 与 CUDA1 一致）：`MUL_MAT_ID` 1323/1323（其中 `skip=1` 209 个）、`ADD_ID` 73/73、`MUL_MAT_ID_SHARED` 16/16、`MUL_MAT_ID_FUSION` 14/14、`MUL_MAT` 2845/2845；`compute-sanitizer --tool memcheck` 对上述 skip 用例 0 error。量化类型覆盖 Q8_0 / Q4_K / Q5_K / Q6_K / IQ4_XS / IQ3_S / MXFP4 / NVFP4 / F16 / BF16 / F8_E4M3 / F32。
 
 ## G2 「映射 + mul_mat_id」融合，不打断 topk-moe 融合
 
