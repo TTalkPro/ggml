@@ -13,8 +13,10 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -418,18 +420,47 @@ struct ggml_backend_meta_simple_tensor_container {
     ggml_backend_meta_simple_tensor_container() {}
 };
 
+// The "compute" containers of one thread, see ggml_backend_meta_buffer_context.
+struct ggml_backend_meta_compute_state {
+    static constexpr int n_stc = 2;
+
+    ggml_backend_meta_simple_tensor_container stc[n_stc];
+    int index      = 0; // container that holds the views of the graph that was allocated last
+    int index_next = 0; // container that will hold the views of the graph that is allocated after the next rebuild
+
+    ggml_backend_meta_compute_state(const ggml_init_params & params, const int n_simple) {
+        for (int i = 0; i < n_stc; i++) {
+            stc[i] = ggml_backend_meta_simple_tensor_container(params, n_simple);
+        }
+    }
+};
+
+// The compute states of the meta buffers that were used by the calling thread.
+// Only weak references: the buffer owns the states, a freed buffer cannot be mistaken for a new one at the same address.
+static std::map<const struct ggml_backend_meta_buffer_context *, std::weak_ptr<ggml_backend_meta_compute_state>> &
+        ggml_backend_meta_thread_compute_states() {
+    thread_local std::map<const ggml_backend_meta_buffer_context *, std::weak_ptr<ggml_backend_meta_compute_state>> states;
+    return states;
+}
+
 struct ggml_backend_meta_buffer_context {
     // FIXME
     // Most tensors can simply be stored statically in their own buffer.
     // Externally created views however also need a mapping to simple tensors but they use the buffer of the view source.
     // If external views are simply using that buffer they will slowly deplete its memory.
     // Current solution: rotating set of 2 "compute" containers to hold external views, works correctly for llama.cpp.
+    //     The containers belong to the thread that created the views (one meta backend/buffer can be used by several
+    //     schedulers on several threads, e.g. one generator per thread on the same model): a thread must not reset the
+    //     containers another thread is still mapping its graph with.
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute[2];
-    int stc_compute_index      = 0;
-    int stc_compute_index_next = 0;
+    // Guards compute_states and the simple_tensors of all compute containers (a thread may look up a view
+    //     that another thread created while that thread adds or removes mappings).
+    std::mutex                                                     compute_mu;
+    std::vector<std::shared_ptr<ggml_backend_meta_compute_state>> compute_states;
+    ggml_init_params                                               compute_params;
+    int                                                            n_simple;
     std::vector<ggml_backend_buffer_ptr> bufs;
 
     // FIXME
@@ -437,15 +468,17 @@ struct ggml_backend_meta_buffer_context {
     // However, it is also expensive to build and clearing it on every rebuild in ggml_backend_meta_graph_compute is too expensive.
     static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
     std::map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>> split_state_cache;
+    // Guards split_state_cache (recursive: the split state of a tensor is derived from the split states of its sources).
+    std::recursive_mutex split_state_mu;
 
     int debug;
 
     ggml_backend_meta_buffer_context(
-            ggml_backend_meta_simple_tensor_container & stc_static,
-            ggml_backend_meta_simple_tensor_container & stc_compute_0,
-            ggml_backend_meta_simple_tensor_container & stc_compute_1,
+            ggml_backend_meta_simple_tensor_container && stc_static,
+            const ggml_init_params & compute_params,
+            const int n_simple,
             const std::vector<ggml_backend_buffer_t> & bufs)
-            : stc_static(std::move(stc_static)), stc_compute{std::move(stc_compute_0), std::move(stc_compute_1)} {
+            : stc_static(std::move(stc_static)), compute_params(compute_params), n_simple(n_simple) {
         this->bufs.reserve(bufs.size());
         for (ggml_backend_buffer_t buf : bufs) {
             this->bufs.emplace_back(buf);
@@ -454,11 +487,43 @@ struct ggml_backend_meta_buffer_context {
         debug = GGML_META_DEBUG ? atoi(GGML_META_DEBUG) : 0;
     }
 
-    ggml_backend_meta_simple_tensor_container & get_simple_tensor_container(const ggml_tensor * tensor) {
-        if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
-            return stc_static;
+    // The compute containers of the calling thread, created on first use.
+    ggml_backend_meta_compute_state & get_compute_state() {
+        std::weak_ptr<ggml_backend_meta_compute_state> & thread_state = ggml_backend_meta_thread_compute_states()[this];
+        std::shared_ptr<ggml_backend_meta_compute_state> state = thread_state.lock();
+        if (!state) {
+            state = std::make_shared<ggml_backend_meta_compute_state>(compute_params, n_simple);
+            std::lock_guard<std::mutex> lock(compute_mu);
+            compute_states.emplace_back(state);
+            thread_state = state;
         }
-        return stc_compute[stc_compute_index];
+        return *state;
+    }
+
+    // The container that holds the mapping of a tensor, the current compute container of the calling thread if there is none.
+    ggml_backend_meta_simple_tensor_container * find_simple_tensor_container(const ggml_tensor * tensor) {
+        if (stc_static.simple_tensors.find(tensor) != stc_static.simple_tensors.end()) {
+            return &stc_static;
+        }
+        ggml_backend_meta_compute_state & state = get_compute_state();
+        for (int i = 0; i < ggml_backend_meta_compute_state::n_stc; i++) {
+            if (state.stc[i].simple_tensors.find(tensor) != state.stc[i].simple_tensors.end()) {
+                return &state.stc[i];
+            }
+        }
+        // The view was created by another thread (e.g. a graph that was allocated elsewhere).
+        std::lock_guard<std::mutex> lock(compute_mu);
+        for (auto & other : compute_states) {
+            if (other.get() == &state) {
+                continue;
+            }
+            for (int i = 0; i < ggml_backend_meta_compute_state::n_stc; i++) {
+                if (other->stc[i].simple_tensors.find(tensor) != other->stc[i].simple_tensors.end()) {
+                    return &other->stc[i];
+                }
+            }
+        }
+        return &state.stc[state.index];
     }
 };
 
@@ -486,7 +551,9 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
     GGML_ASSERT(index < buf_ctx->bufs.size());
 
-    ggml_backend_meta_simple_tensor_container & stc = buf_ctx->get_simple_tensor_container(tensor);
+    // the container may belong to another thread that adds or removes mappings, see find_simple_tensor_container
+    std::lock_guard<std::mutex> lock(buf_ctx->compute_mu);
+    ggml_backend_meta_simple_tensor_container & stc = *buf_ctx->find_simple_tensor_container(tensor);
     auto it = stc.simple_tensors.find(tensor);
     if (it == stc.simple_tensors.end()) {
         return nullptr;
@@ -1260,6 +1327,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         return split_state;
     };
 
+    std::lock_guard<std::recursive_mutex> lock(buf_ctx->split_state_mu);
+
+    // Nothing below waits on another thread, the recursive calls of calculate_split_state come from this thread:
+    //     the cache is guarded until the state is returned, another thread cannot clear it in between.
     const std::pair key = std::make_pair(tensor, assume_sync);
     auto it = buf_ctx->split_state_cache.find(key);
     if (it != buf_ctx->split_state_cache.end() && memcmp(it->second.second, (const char *) tensor, sizeof(it->second.second)) != 0) {
@@ -1337,7 +1408,7 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(co
     }
 
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
-    return ggml_backend_meta_get_split_state(buf_ctx->get_simple_tensor_container(tensor), tensor, assume_sync);
+    return ggml_backend_meta_get_split_state(*buf_ctx->find_simple_tensor_container(tensor), tensor, assume_sync);
 }
 
 static void * ggml_backend_meta_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -1495,7 +1566,11 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         }
     }
 
-    stc.simple_tensors[tensor] = simple_tensors;
+    {
+        // a view of a compute container can be looked up from another thread, see find_simple_tensor_container
+        std::lock_guard<std::mutex> lock(buf_ctx->compute_mu);
+        stc.simple_tensors[tensor] = simple_tensors;
+    }
 
     return GGML_STATUS_SUCCESS;
 }
@@ -1503,8 +1578,9 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
-    return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
+    ggml_backend_meta_compute_state & state = buf_ctx->get_compute_state();
+    state.index = state.index_next;
+    return ggml_backend_meta_buffer_init_tensor_impl(*buf_ctx->find_simple_tensor_container(tensor), tensor);
 }
 
 static void ggml_backend_meta_buffer_memset_tensor(
@@ -1917,8 +1993,6 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         /*.no_alloc   =*/ true,
     };
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute_0(params, n_simple_bufts);
-    ggml_backend_meta_simple_tensor_container stc_compute_1(params, n_simple_bufts);
 
     size_t max_size = 0;
     std::vector<ggml_backend_buffer_t> bufs;
@@ -1928,7 +2002,7 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer(ggml_bac
         GGML_ASSERT(bufs.back() != nullptr);
         max_size = std::max(max_size, ggml_backend_buffer_get_size(bufs.back()));
     }
-    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    ggml_backend_meta_buffer_context * buf_ctx = new ggml_backend_meta_buffer_context(std::move(stc_static), params, n_simple_bufts, bufs);
 
     return ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, buf_ctx, max_size);
 }
@@ -1949,11 +2023,9 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_type_alloc_buffer_n(ggml_b
         /*.no_alloc   =*/ true,
     };
     ggml_backend_meta_simple_tensor_container stc_static   (params_static,  n_simple_bufts);
-    ggml_backend_meta_simple_tensor_container stc_compute_0(params_compute, n_simple_bufts);
-    ggml_backend_meta_simple_tensor_container stc_compute_1(params_compute, n_simple_bufts);
 
     std::vector<ggml_backend_buffer_t> bufs(n_simple_bufts, nullptr);
-    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(stc_static, stc_compute_0, stc_compute_1, bufs);
+    ggml_backend_meta_buffer_context * meta_buf_ctx = new ggml_backend_meta_buffer_context(std::move(stc_static), params_compute, n_simple_bufts, bufs);
 
     ggml_backend_buffer_t meta_buf = ggml_backend_buffer_init(buft, ggml_backend_meta_buffer_iface, meta_buf_ctx, 0);
     for (int i = 0; i < n_tensors; i++) {
@@ -2027,6 +2099,11 @@ struct ggml_backend_meta_context {
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
+
+    // Guards everything below (and above) that a graph compute writes: the sub-graphs, their nodes, the aux tensors.
+    //     A meta backend can be shared by several schedulers on several threads. The collectives of one graph must also be
+    //     enqueued as a whole, before another graph uses the communicators.
+    std::mutex                  compute_mu;
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
@@ -2200,6 +2277,9 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
 
 static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
+    ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    // the simple backends are not reentrant: do not touch their streams while another thread is computing a graph
+    std::lock_guard<std::mutex> lock(backend_ctx->compute_mu);
     for (size_t i = 0; i < n_backends; i++) {
         ggml_backend_synchronize(ggml_backend_meta_simple_backend(backend, i));
     }
@@ -2209,6 +2289,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
+    std::lock_guard<std::mutex> lock(backend_ctx->compute_mu);
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
@@ -2239,12 +2320,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
-            buf_ctx->stc_compute_index_next = buf_ctx->stc_compute_index ^ 1;
-            ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[buf_ctx->stc_compute_index_next];
-            for (ggml_context_ptr & ctx : stc.ctxs) {
-                ggml_reset(ctx.get());
+            ggml_backend_meta_compute_state & state = buf_ctx->get_compute_state();
+            state.index_next = state.index ^ 1;
+            ggml_backend_meta_simple_tensor_container & stc = state.stc[state.index_next];
+            {
+                std::lock_guard<std::mutex> lock(buf_ctx->compute_mu);
+                for (ggml_context_ptr & ctx : stc.ctxs) {
+                    ggml_reset(ctx.get());
+                }
+                stc.simple_tensors.clear();
             }
-            stc.simple_tensors.clear();
         }
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
