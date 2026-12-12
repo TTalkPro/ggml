@@ -589,6 +589,7 @@ static ggml_backend_i ggml_backend_zdnn_i = {
     /* .graph_compute          = */ ggml_backend_zdnn_graph_compute,
     /* .event_record           = */ NULL,
     /* .event_wait             = */ NULL,
+    /* .cpy_host_weight_async   = */ NULL,
     /* .graph_optimize         = */ NULL,
 };
 

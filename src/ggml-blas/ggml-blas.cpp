@@ -275,6 +275,7 @@ static struct ggml_backend_i blas_backend_i = {
     /* .graph_compute           = */ ggml_backend_blas_graph_compute,
     /* .event_record            = */ NULL,
     /* .event_wait              = */ NULL,
+    /* .cpy_host_weight_async   = */ NULL,
     /* .graph_optimize          = */ NULL,
 };
 

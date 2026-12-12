@@ -170,6 +170,12 @@ extern "C" {
         // wait for an event on on a different stream
         void (*event_wait)  (ggml_backend_t backend, ggml_backend_event_t event);
 
+        // (optional) copy a host-resident weight on a copy stream, ordered after `wait_event`;
+        // record `done_event` on that stream after the copy. The caller orders the consuming graph_compute
+        // after `done_event` with event_wait, and must only overwrite memory that is not in use meanwhile.
+        void (*cpy_host_weight_async)(ggml_backend_t backend, const struct ggml_tensor * src,
+            struct ggml_tensor * dst, ggml_backend_event_t wait_event, ggml_backend_event_t done_event);
+
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
     };

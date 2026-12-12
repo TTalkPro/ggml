@@ -1001,6 +1001,9 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    if (host_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamDestroy(host_copy_stream));
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -3015,6 +3018,28 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
+static void ggml_backend_cuda_cpy_host_weight_async(ggml_backend_t backend, const ggml_tensor * src,
+        ggml_tensor * dst, ggml_backend_event_t wait_event, ggml_backend_event_t done_event) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
+
+    GGML_ASSERT(ggml_backend_buffer_is_host(buf_src) && "host weight prefetch requires a host source");
+    GGML_ASSERT(ggml_backend_buffer_is_cuda(buf_dst) && "host weight prefetch requires a CUDA destination");
+    GGML_ASSERT(wait_event != NULL && wait_event->context != NULL);
+    GGML_ASSERT(done_event != NULL && done_event->context != NULL);
+
+    if (cuda_ctx->host_copy_stream == nullptr) {
+        ggml_cuda_set_device(cuda_ctx->device);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&cuda_ctx->host_copy_stream, cudaStreamNonBlocking));
+    }
+    // wait until whatever was computed before the split that hides this copy is done (the slot's previous readers)
+    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->host_copy_stream, (cudaEvent_t) wait_event->context, 0));
+    CUDA_CHECK(cudaMemcpyAsync(dst->data, src->data, ggml_nbytes(dst), cudaMemcpyHostToDevice, cuda_ctx->host_copy_stream));
+    // the scheduler makes the consuming split wait for this on the compute stream
+    CUDA_CHECK(cudaEventRecord((cudaEvent_t) done_event->context, cuda_ctx->host_copy_stream));
+}
+
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
@@ -3117,6 +3142,11 @@ static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+
+    // host weight uploads run on their own stream; for the caller "synchronized" means they are done too
+    if (cuda_ctx->host_copy_stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->host_copy_stream));
+    }
 
     GGML_UNUSED(backend);
 }
@@ -3915,6 +3945,7 @@ static const ggml_backend_i ggml_backend_cuda_interface = {
     /* .graph_compute           = */ ggml_backend_cuda_graph_compute,
     /* .event_record            = */ ggml_backend_cuda_event_record,
     /* .event_wait              = */ ggml_backend_cuda_event_wait,
+    /* .cpy_host_weight_async   = */ ggml_backend_cuda_cpy_host_weight_async,
     /* .graph_optimize          = */ ggml_backend_cuda_graph_optimize,
 };
 

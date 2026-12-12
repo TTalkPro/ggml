@@ -361,6 +361,17 @@ extern "C" {
     // This is for host-resident model blocks whose small non-matmul operations must also stay on the accelerator.
     GGML_API void                 ggml_backend_sched_set_op_offload_all(ggml_backend_sched_t sched, bool op_offload_all);
 
+    // Overlap the host-to-device copy of host-resident weights with the compute of the split before them on the same
+    // device. The copy of a split's weights is ordered after everything computed before the preceding split, and the
+    // split waits for it on its compute stream, so the result is unchanged.
+    // The copy slots of a split are allocated one split ahead, which can raise the peak memory of the scheduler
+    // buffers by the host weights of one split. Only without pipeline parallelism (parallel = false); a weight that
+    // the preceding split reads as well keeps the synchronous copy. Uploads only overlap with compute when the host
+    // weights are in a host buffer of the device (e.g. pinned memory); plain CPU memory is copied through staging.
+    // Takes effect when a graph is next split. This is currently implemented by the CUDA backend; other backends
+    // keep the synchronous copy behavior.
+    GGML_API void                 ggml_backend_sched_set_weight_prefetch(ggml_backend_sched_t sched, bool weight_prefetch);
+
     // Initialize backend buffers from a measure graph
     GGML_API void                 ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes);
     GGML_API bool                 ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph); // returns success

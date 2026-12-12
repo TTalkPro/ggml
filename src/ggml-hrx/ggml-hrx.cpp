@@ -633,6 +633,7 @@ static const ggml_backend_i ggml_backend_hrx_interface = {
     /* .graph_compute       = */ ggml_backend_hrx_graph_compute,
     /* .event_record        = */ ggml_backend_hrx_event_record,
     /* .event_wait          = */ ggml_backend_hrx_event_wait,
+    /* .cpy_host_weight_async   = */ NULL,
     /* .graph_optimize      = */ nullptr,
 };
 

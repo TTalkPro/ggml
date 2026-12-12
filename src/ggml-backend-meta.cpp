@@ -2819,6 +2819,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ nullptr,
     /* .event_wait              = */ nullptr,
+    /* .cpy_host_weight_async   = */ NULL,
     /* .graph_optimize          = */ nullptr,
 };
 
