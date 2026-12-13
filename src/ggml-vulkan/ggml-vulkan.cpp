@@ -15532,6 +15532,44 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
     return false;
 }
 
+static void ggml_backend_vk_cpy_host_weight_async(ggml_backend_t backend, const ggml_tensor * src,
+        ggml_tensor * dst, ggml_backend_event_t wait_event, ggml_backend_event_t done_event) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+
+    const ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
+    GGML_ASSERT(ggml_backend_buffer_is_host(buf_src) && "host weight prefetch requires a host source");
+    GGML_ASSERT(dst->buffer->buft == ggml_backend_vk_get_default_buffer_type(backend) && "host weight prefetch requires a Vulkan destination");
+    GGML_ASSERT(wait_event != NULL && wait_event->context != NULL);
+    GGML_ASSERT(done_event != NULL && done_event->context != NULL);
+
+    vk_event * const vkev_wait = (vk_event *)wait_event->context;
+    vk_event * const vkev_done = (vk_event *)done_event->context;
+    GGML_ASSERT((vkev_wait->has_event || vkev_wait->tl_only) && "prefetch wait event has not been recorded");
+    GGML_ASSERT(!vkev_done->has_event && "prefetch done event is already in use");
+
+    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
+    vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
+
+    vk_context cpy_ctx;
+    if (ctx->device->async_use_transfer_queue) {
+        cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
+    } else {
+        cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+    }
+
+    // Order the upload after the previous readers of this slot on the compute queue.
+    cpy_ctx->s->wait_semaphores.push_back(vkev_wait->tl_semaphore);
+
+    GGML_ASSERT(ggml_vk_buffer_write_async(cpy_ctx, dst_buf, vk_tensor_offset(dst) + dst->view_offs,
+                                          src->data, ggml_nbytes(src)) && "Vulkan host weight prefetch requires pinned host memory");
+
+    // The consuming split waits for this on its compute queue. A timeline-only event avoids having to
+    // reset/reuse a vk::Event across scheduler steps.
+    vkev_done->tl_only = true;
+    vkev_done->tl_semaphore.value++;
+    cpy_ctx->s->signal_semaphores.push_back(vkev_done->tl_semaphore);
+}
+
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
@@ -17349,6 +17387,11 @@ static void ggml_backend_vk_event_wait(ggml_backend_t backend, ggml_backend_even
 
     vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
 
+    if (vkev->tl_only || vkev->has_event) {
+        // A timeline semaphore is sufficient for queue ordering; tl_only events do not have a vk::Event to wait on.
+        compute_ctx->s->wait_semaphores.push_back(vkev->tl_semaphore);
+    }
+
     if (vkev->has_event) {
         // Wait for latest event
         ggml_vk_wait_events(compute_ctx, { vkev->event });
@@ -17376,7 +17419,7 @@ static ggml_backend_i ggml_backend_vk_interface = {
     /* .graph_compute           = */ ggml_backend_vk_graph_compute,
     /* .event_record            = */ ggml_backend_vk_event_record,
     /* .event_wait              = */ ggml_backend_vk_event_wait,
-    /* .cpy_host_weight_async   = */ NULL,
+    /* .cpy_host_weight_async   = */ ggml_backend_vk_cpy_host_weight_async,
     /* .graph_optimize          = */ ggml_vk_graph_optimize,
 };
 

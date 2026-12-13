@@ -1174,6 +1174,8 @@ struct vk_event {
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
     vk::Event event;
     bool has_event;
+    // Timeline-only events do not own a vk::Event; they are recorded and waited through tl_semaphore.
+    bool tl_only = false;
 
     vk_semaphore tl_semaphore;
     vk_command_buffer* cmd_buffer = nullptr;
