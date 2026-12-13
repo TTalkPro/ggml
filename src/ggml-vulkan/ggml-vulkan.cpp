@@ -15544,24 +15544,40 @@ static void ggml_backend_vk_cpy_host_weight_async(ggml_backend_t backend, const 
 
     vk_event * const vkev_wait = (vk_event *)wait_event->context;
     vk_event * const vkev_done = (vk_event *)done_event->context;
-    GGML_ASSERT((vkev_wait->has_event || vkev_wait->tl_only) && "prefetch wait event has not been recorded");
     GGML_ASSERT(!vkev_done->has_event && "prefetch done event is already in use");
 
     ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
     vk_buffer dst_buf = dst_buf_ctx->dev_buffer;
+    const size_t offset = vk_tensor_offset(dst) + dst->view_offs;
+    const size_t nbytes = ggml_nbytes(src);
 
-    vk_context cpy_ctx;
-    if (ctx->device->async_use_transfer_queue) {
-        cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
-    } else {
-        cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+    if (!ctx->device->async_use_transfer_queue) {
+        // No separate transfer queue on this device (NVIDIA by default): the upload cannot overlap with the
+        // compute queue. Queue it into the compute context, like ggml_backend_vk_cpy_tensor_async does for
+        // pinned host memory: it is submitted together with the graph compute of the split that follows, on the
+        // same queue, after everything the backend computed before. The upload is done when that split's compute
+        // is done, so the done event is left untouched and the consuming split's event wait is a no-op.
+        vk_context cpy_ctx = ggml_vk_get_compute_ctx(ctx);
+        if (vkev_wait->has_event || vkev_wait->tl_only) {
+            cpy_ctx->s->wait_semaphores.push_back(vkev_wait->tl_semaphore);
+        }
+        GGML_ASSERT(ggml_vk_buffer_write_async(cpy_ctx, dst_buf, offset, src->data, nbytes) && "Vulkan host weight prefetch requires pinned host memory");
+        return;
     }
 
-    // Order the upload after the previous readers of this slot on the compute queue.
-    cpy_ctx->s->wait_semaphores.push_back(vkev_wait->tl_semaphore);
+    vk_context cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
 
-    GGML_ASSERT(ggml_vk_buffer_write_async(cpy_ctx, dst_buf, vk_tensor_offset(dst) + dst->view_offs,
-                                          src->data, ggml_nbytes(src)) && "Vulkan host weight prefetch requires pinned host memory");
+    // Order the upload after the previous readers of this slot on the compute queue.
+    // The wait event is recorded after a split finished, so on the very first prefetch of a graph it has
+    // never been recorded. That is the same situation as CUDA's cudaStreamWaitEvent on an event that was
+    // never recorded: a no-op (nothing has read the slot yet). Waiting on an unsignalled semaphore would
+    // hang instead, hence the check.
+    if (vkev_wait->has_event || vkev_wait->tl_only) {
+        cpy_ctx->s->wait_semaphores.push_back(vkev_wait->tl_semaphore);
+    }
+
+    GGML_ASSERT(ggml_vk_buffer_write_async(cpy_ctx, dst_buf, offset,
+                                          src->data, nbytes) && "Vulkan host weight prefetch requires pinned host memory");
 
     // The consuming split waits for this on its compute queue. A timeline-only event avoids having to
     // reset/reuse a vk::Event across scheduler steps.
