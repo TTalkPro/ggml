@@ -231,7 +231,13 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
 
 template <typename T>
 static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, int dim, cudaStream_t stream) {
-    if (dim != 3 && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
+    // The contiguous path launches one kernel per ne[3] slice; with many tiny slices that is pure launch
+    // overhead (multi-axis RoPE concatenates {2, hd/2, H, L·N}: ~1k slices of ~1 µs each, 2026-12-13
+    // Z-Image on RTX 5060 Ti — the CPU spent ~150 ms/step inside launches and starved the GPU, which
+    // also killed the scheduler's weight-prefetch overlap). Past a slice-count threshold a single
+    // general-path launch wins; the copy semantics are identical, so results are bitwise unchanged.
+    constexpr int64_t CONCAT_MAX_SLICE_LAUNCHES = 32;
+    if (dim != 3 && dst->ne[3] <= CONCAT_MAX_SLICE_LAUNCHES && ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1)) {
         const T * src0_d = (const T *) src0->data;
         const T * src1_d = (const T *) src1->data;
         T *       dst_d  = (T *) dst->data;
