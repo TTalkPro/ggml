@@ -1,0 +1,399 @@
+# 设计：本 fork 的私有算子（原则与清单）
+
+- 状态：**原则已定（2026-12-14，仓主定 Keelson【问 S-63b】）**；清单里的算子都是设计，未开工。
+- 问题陈述：[feedbacks/2026-12-14-qwen4exp-private-ops.md](../feedbacks/2026-12-14-qwen4exp-private-ops.md)
+- 使用方：Keelson sextant S-64～S-69（总任务 S-63：basalt 主干研究，Qwen4-35B-A3B NVFP4 解码优化）。
+- 与 [moe-dynamic-placement.md](moe-dynamic-placement.md) 的关系：G1 已完成且留用；G2–G4 由本稿 §3.3 的专家池门铃算子取代。
+
+## 1. 定位
+
+本 fork **不再以「可回馈上游」为目标**：私有算子不给 ggml / llama.cpp 提 PR。但**要持续合并上游**（S-56 那种整批合并照旧做），所以私有部分必须让合并便宜。
+这改写了 `moe-dynamic-placement.md` 的原则 2（「先上游语义、后自有扩展」）——仍然是**上游已有的语义优先用**（例如上游的 `ggml_dsv4_hc_pre_gated` / `ggml_dsv4_hc_post` 已能表达 qwen4exp 的 HC 尾段，就先用它们），
+上游没有的才做私有算子。
+
+## 2. 规则
+
+### 2.1 首选机制：上游的「内部算子」
+
+上游 `d90fb14b`（ggml : add internal ops，llama/33000，2026-12-03，已在本 fork）给了一条不碰算子枚举的路：
+`ggml_custom_4d(ctx, type, ne0..ne3, args, n_args, fun = NULL, n_tasks, userdata = "<算子 id>")` 建出的节点由各后端按 id 实现
+（CPU 表 `ggml_internal_ops[]` 在 `src/ggml-cpu/ops.cpp`；CUDA 表 `ggml_cuda_internal_ops[]`（`{id, supported, forward}`）在 `src/ggml-cuda/internal-ops.cu`；
+参数从 `op_params[GGML_INTERNAL_OP_PARAMS = 8]` 起放；输入最多 `GGML_MAX_SRC` 个；用例范本 `tests/test-backend-ops.cpp` 的 `test_internal_saxpy`）。
+上游注释说得很清楚：内部算子「不属于 API、随时可改可删」——正合私有算子的身份。
+
+⇒ **私有算子一律做成内部算子**：id 前缀 `tt_`（如 `tt_qwen4_hc_read`），不加 `GGML_OP_*` 枚举，`ggml.c` 的名字表与计数断言都不动。
+只有确实需要时才退回真枚举算子，并在 §3 该算子一节写明理由：要进 `ggml_cuda_try_fuse` 的图级融合、要在 meta 后端（张量并行）登记切分规则、或参数超出内部算子能放的大小。
+
+### 2.2 文件与挂接点（只允许这些；新增必须登记在此表）
+
+私有代码的位置：CUDA 核 `src/ggml-cuda/tt-*.cu / .cuh`（`src/ggml-cuda/CMakeLists.txt` 的 `file(GLOB … "*.cu")` 自动收，不改 CMake）；
+CPU 参考 `src/ggml-cpu/tt-ops.cpp / .h`；构造函数（给 sextant 调的薄封装）`include/ggml-tt.h` + `src/ggml-tt.c`；用例 `tests/test-backend-ops-tt.inc`。
+
+| 文件 | 挂接 | 合并时的冲突面 |
+|---|---|---|
+| `src/ggml-cpu/ops.cpp` | 两行：顶部 `#include "tt-ops.h"`（表项引用的函数要先声明）；`ggml_internal_ops[]` 初始化表里 `#include "tt-internal-ops-cpu.inc"` | 低 |
+| `src/ggml-cuda/internal-ops.cu` | 两行：顶部 `#include "tt-ops.cuh"`；`ggml_cuda_internal_ops[]` 表里 `#include "tt-internal-ops-cuda.inc"` | 低 |
+| `src/ggml-cpu/CMakeLists.txt` | 加 `tt-ops.cpp` 一行 | 低 |
+| `src/CMakeLists.txt`（ggml-base） | 加 `ggml-tt.c` 一行 | 低 |
+| `tests/test-backend-ops.cpp` | 一行 `#include "test-backend-ops-tt.inc"` + 用例注册调用一行 | 低 |
+| `src/ggml-cuda/ggml-cuda.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`ggml_cuda_mul_mat_id` 里 `2 ≤ ne2 ≤ 8` 时转 `tt-mmvq-grouped.cu` 的一个分支 + `ggml_cuda_mul_mat_id_needs_sync` 一条（§3.1） | 中（上游常改这个函数）；要吃 `fusion.cu` 的 gate/up/GLU 融合与 tp 切分，所以不能做成内部算子 |
+| 上游核文件（**例外：K2 的 PDL 改动**） | S-69 K2：mmvq / 加权归约 / 非连续 concat 等补 `griddepcontrol` 与 wait 前取权重，逐行登记在 §3.4「K2」一节 | 中；上游有同样改动时以上游为准、删我们的 |
+| 仅限退回真枚举的算子 | `include/ggml.h` 的 `GGML_OP_COUNT` 前私有块、`src/ggml.c` 名字表与计数断言、`ggml-cuda.cu` 分派、`ggml-backend-meta.cpp` 切分规则 | 中；每加一个都要在 §3 写理由（目前**没有**） |
+
+两条机制带来的限制（每个私有算子都受）：
+
+- **CPU 表认全部 `tt_*`** ⇒ 在 Vulkan / Metal 等后端上，调度器会把私有节点**悄悄**甩到 CPU 参考实现上跑（对但很慢）。sextant 必须在建图时确认节点会落在 CUDA 后端、且 `supported` 为真，才发私有算子；否则建通用算子图。
+- **张量并行（meta 后端）对 `GGML_OP_CUSTOM` 只按「全部输入镜像」处理**（`ggml-backend-meta.cpp:1267-1272`），输入被切开时会断言 ⇒ 第一版私有算子都**不在 tp 下发**；要支持时再加一张按 id 查的切分规则表（§3.2「张量并行」）。
+- 内部算子最多 `GGML_MAX_SRC` − 1 个输入、8 个 int32 参数槽；放不下的靠装载时把小常量张量拼成一个合成张量。
+
+其他后端（Vulkan / Metal / SYCL / OpenCL / Hexagon）**不加挂接**：不认识的内部算子 `supports_op` 返回 false，调度器退回 CPU（CPU 参考实现必须有）。
+sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子。
+
+### 2.3 每个私有算子必须有
+
+1. **CPU 参考实现**：语义的唯一定义；数值上与 sextant 现在的通用算子图一致（容差写在用例里）。
+2. **`test-backend-ops` 用例**：CUDA 对 CPU，覆盖量化类型、T = 1..8、边界（id = −1、空集合、keep = 0 / T 等）。
+3. **运行时开关**：环境变量 `GGML_TT_DISABLE=<算子 id,…>|all` 让 CUDA 表的 `supported` 返回 false（调试用）；sextant 侧另有装载选项直接构建通用算子图（产品用）。
+4. **本稿 §3 一节**：签名、语义、文件、挂接、测试、来源（借鉴 basalt / NInfer / ingine-batch 的要写明，`NOTICE` 同步）。
+5. **sm_120 专用路径**（如 `cvt.rn.f16x2.e2m1x2`、FP4 / FP8 块缩放 MMA）放在 `#if` / 运行时架构判断之后，其他架构走通用核或报不支持。
+
+### 2.4 合并上游的流程（补进 S-56 的做法）
+
+1. 照常合并；冲突只应出现在 §2.2 的表里。出现在别处 ⇒ 说明私有改动越界了，先把它挪回私有文件。
+2. 合并后跑 `test-backend-ops` 的全部 `tt_*` 用例 + 上游的 `MUL_MAT_ID / GATED_DELTA_NET / FLASH_ATTN_EXT / DSV4_HC_*`。
+3. 检查上游这批有没有新增与某私有算子同语义的算子（含新的内部算子）：有 ⇒ sextant 改用上游的、私有的标记废弃、下一轮删掉。
+4. 私有核依赖的上游内部接口（`ggml_cuda_pdl_config`、mmq tile 函数等）改了签名 ⇒ 在私有文件里适配，不回头改上游文件。
+
+## 3. 清单
+
+（各节由 Keelson S-64～S-69 的设计稿汇总；签名与细节以各设计稿为准。）
+
+### 3.1 Keelson S-64 / S-65：验证窗分组读核 + DFlash 2 的两个可选算子
+> 2026-12-14。政策（S-63b + 协调方 2026-12-14 补充）：fork 私有算子优先走上游的**内部算子**机制（`d90fb14b ggml : add internal ops (llama/33000)`）——
+> 图里 `ggml_custom_4d(ctx, type, ne0..3, srcs, n_src, fun = NULL, n_tasks, userdata = "tt_<名>")`，参数从 `op_params[GGML_INTERNAL_OP_PARAMS]`（= 8，`include/ggml.h:2667`）起放；
+> CPU 表 `ggml_internal_ops[]`（`src/ggml-cpu/ops.cpp:12250`）、CUDA 表 `ggml_cuda_internal_ops[]`（`src/ggml-cuda/internal-ops.cu`）各加**一行 `#include`**；核放新文件 `tt-*.cu` / `tt-*.cpp`；
+> `test-backend-ops` 照 `test_internal_saxpy`（`tests/test-backend-ops.cpp:11241, 15154`）注册。只有要 `ggml_cuda_try_fuse` 或 meta 后端切分规则的才加枚举 / 改已有算子。
+
+#### 0. 总表
+
+| 任务 | 名 | 形式 | 必需？ | 为什么是这个形式 |
+|---|---|---|---|---|
+| S-64 K11（GDN 只读窗 + 提交） | — | **不需要** | — | 上游 `ggml_gated_delta_net_ext`（回放，`78848c59`）已在 fork，CPU / CUDA 都有；后备的掩码提交用现有 `ggml_gated_delta_net` + `ggml_mul` 拼 |
+| S-64 K12（候选 / 贪心快路径 / MTP 链） | — | **不需要** | — | `ggml_top_k`、`ggml_argmax`、I32 `get_rows`、`soft_max` CUDA 都已有 |
+| S-64 K10b（T ≤ 8 分组 MoE） | `mmvq_moe_grouped` | **已有 `GGML_OP_MUL_MAT_ID` 的一条 CUDA 核路径**（不是新算子） | 是（K10 的主体） | 要吃 `fusion.cu` 的 gate+up+GLU 融合（`fusion.cu:1044`）、NVFP4 per-expert 尺度折叠、meta 后端按 `MUL_MAT_ID` 的切分规则 ⇒ 不能做成内部算子 |
+| S-64 K10d（槽池主机稀疏算子 n ≤ 8） | — | sextant 自己的 `ggml_custom_4d`（带 CPU `fun`），不进 fork | 否 | 只在主机上跑，已有 `ec_miss_*_op` 的推广 |
+| S-65 D7（草稿器减核数） | `tt_dyn_conv2` | 内部算子 | 否（按 nsys：发射占草稿轮 ≥ 40% 才做） | 纯逐元素、无融合 / 切分需求 |
+| S-65 D7 | `tt_candidate_path` | 内部算子 | 否（同上） | 单块顺序走，无融合 / 切分需求 |
+
+#### 1. `mmvq_moe_grouped`（S-64 K10b）
+
+- 文件：`src/ggml-cuda/tt-mmvq-grouped.cu/.cuh`（新）。钩子：`ggml-cuda.cu` 的 `ggml_cuda_mul_mat_id` 在 MMVQ 分支之前一个 `if (ggml_cuda_tt_mmid_grouped_ok(...)) return ggml_cuda_tt_mmid_grouped(...);`，
+  `ggml_cuda_mul_mat_id_needs_sync` 同一条判断回 false（保 CUDA graph 可录）；`fusion.cu` 里 mmvq 的 gate/up 融合入口同样分派（一个钩子）。
+- 适用：`src1` F32、`dst` F32、`2 ≤ ne2(T) ≤ 8`、`src0` ∈ {NVFP4, Q4_K, Q8_0}、`ids` I32 `[k, T]`、开关 `GGML_CUDA_MMID_GROUPED`（缺省 1）。其余回落原路径（行为逐位不变）。
+- 语义：与 `MUL_MAT_ID` 完全相同（含 `id = −1` ⇒ 该槽输出 0，`ggml_cuda_mul_mat_id_zero_skipped`）。
+- 核：网格 `(⌈rows / rpb⌉, min(n_expert, k·T))`，每块先在共享内存把 `ids` 排成「专家 → 行表」（≤ 64 项），取第 `blockIdx.y` 个不同专家，没有则退出；
+  warp 的 K 方向分工与 T=1 的 `mul_mat_vec_q` 相同，权重块读一次进寄存器，对该专家的每一行（q8_1 列）各点积一次；尾声照 `mul_mat_vec_q_moe`：gate·up 的 GLU、NVFP4 尺度、共享专家槽。
+- 不变量：每 (token, 专家, 输出行) 的求和次序与 T=1 核相同 ⇒ 为「起草开 / 关逐位一致」铺路（S-64 §6）。
+- 测试：`test-backend-ops` 加 `MUL_MAT_ID` 用例 T = 2..8 × {NVFP4, Q4_K, Q8_0} × {无重复、全重复、含 −1}；外加 T=1 对 T=k 的逐位比对（自写小测）。
+
+#### 2. `tt_dyn_conv2`（S-65 D7）
+
+- 构建：`ggml_custom_4d(ctx, F32, H, B, 1, 1, {x, dyn, base[, acc]}, n, NULL, n_tasks, "tt_dyn_conv2")`。
+- 输入：`x [H, B]` F32（块的行）；`dyn [4·G, B]` F32（`kernel_projection` 的输出，G = H / group）；`base [H, 4]` F32；`mode = add` 时第 4 个源 `acc [H, B]`（结果加到它上面并作为输出视图）。
+- 参数：`op_params[8] = group`、`[9] = half`（0 = 准备半边：用 dyn 段 0..2G、base 行 0..1；1 = 收尾半边：dyn 段 2G..4G、base 行 2..3）、`[10] = mode`（0 set、1 add）、`[11] = seg_len`（多槽批时每段行数，段首没有 t−1；0 = 整块一段）。
+- 语义：`out[t,c] = (base[c, 2h] + dyn[2hG + c/group, t])·x[c,t] + (t 不是段首 ? (base[c, 2h+1] + dyn[2hG + G + c/group, t])·x[c,t−1] : 0)`，`mode = add` 时再加 `acc[c,t]`。（与 basalt `dense_ops_attn_prep.cuh:181-195` 同式）
+- CPU 参照：同式逐元素；`test-backend-ops` 用例 `H = 2048, B ∈ {1, 8, 16(两段)}`、group 16、两种 half × 两种 mode。
+
+#### 3. `tt_candidate_path`（S-65 D7）
+
+- 构建：`ggml_custom_4d(ctx, F32, P, 2, 1, 1, {lp, cand, h, pred, succ, anchor}, 6, NULL, 1, "tt_candidate_path")`，输出 `[P, 2]`：第 0 列 = 选中的草稿词表行号（F32 存整数，行数 < 2²⁴ 精确），第 1 列 = conf。
+- 输入：`lp [K=16, P=7]` F32（每位候选的原始分数）；`cand [K, P]` I32（候选的草稿词表行号）；`h [R=256, P]` F32（选择器投影）；`pred / succ [R, rows]` BF16（码本短表，行号与草稿词表相同）；`anchor [1]` I32（锚的行号）。
+- 语义：`prev = anchor; for p: v_k = Σ_i pred[i, prev]·h[i, p]·succ[i, cand[k,p]]（i 升序，先乘 pred·h 再 FMA）; score_k = lp[k,p] + v_k; k* = argmax（同分取小 k）; out[p] = (cand[k*,p], 1 / Σ_k exp(score_k − score_k*)); prev = cand[k*,p]`。
+  `cand < 0` 的候选分数为 −∞。（与 basalt `dense_ops_candidates.cuh:19-132` 的贪心分支同式；不做温度抽样）
+- CUDA：一个块、R 个线程，每位两次 barrier（照 basalt 的单块走法）；CPU 参照同序。
+- 测试：随机小码本（rows 64、R 256、K 16、P 7），CPU / CUDA 选中行逐个相同、conf 相对误差 < 1e−5。
+
+#### 4. 合并上游时
+
+- 内部算子：冲突面只有两张表各一行 `#include` 与测试注册；上游若改了内部算子的接口，按 `ggml_internal_saxpy` 的新样子跟。
+- `mmvq_moe_grouped`：冲突面是 `ggml_cuda_mul_mat_id` / `needs_sync` / `fusion.cu` 三处各一个钩子；上游若出了按专家分组的 mmvq，先比读数，择优后删我们的。
+
+### 3.2 Keelson S-66：`tt_qwen4_hc_read`、`tt_q8_head_screen`
+- 状态：**设计**（2026-12-14），未开工。使用方：Keelson sextant S-66（[tasks/S-66.md]、`designs/qwen4exp-hc-head.md`）。
+- 载体：上游的 **internal ops**（`d90fb14b`「ggml : add internal ops (llama/33000)」、CUDA 侧 `d205621e`「CUDA: add internal ops (llama/33600)」）：
+  `ggml_custom_4d(ctx, type, ne0..ne3, args, n_args, fun = NULL, n_tasks, userdata = "<id>")` 建一个 `GGML_OP_CUSTOM` 节点，后端按 id 查表——
+  CPU 表 `ggml_internal_ops[]`（`src/ggml-cpu/ops.cpp:12245-12261`，`supports_op` 见 `ggml-cpu.cpp:448-451`），CUDA 表 `ggml_cuda_internal_ops[]` `{id, supported, forward}`
+  （`src/ggml-cuda/internal-ops.cu`，分发在 `ggml-cuda.cu:2977-2979`、`supports_op` 在 :4741-4742）。参数放在 `op_params[GGML_INTERNAL_OP_PARAMS = 8 …]` ⇒ **8 个 int32 槽**；
+  `n_args < GGML_MAX_SRC` ⇒ **最多 9 个输入**；`ggml_op_desc()` 返回 id（nsys、`test-backend-ops -o` 都按 id 认）；范例 `test_internal_saxpy`。
+- 原则：
+  1. **不加 `GGML_OP_*` 枚举、不碰 `ggml.c` 的名字表与 `static_assert`、不改 `ggml-cuda.cu` / `ggml-cpu.c` 的分发**；id 统一前缀 `tt_`。
+  2. **新文件为主**：构造、CPU、CUDA、测试都在新文件里；上游文件只留下面清单里的钩子，合并上游时逐条核。
+  3. **CPU 参照定语义**：CPU 实现照数学定义写死循环，`test-backend-ops` 用它比 CUDA。
+  4. **调用方可退回**：只有 CUDA 与 CPU 实现。⚠️ CPU 表认识的 internal op，CPU 的 `supports_op` 就返回 true ⇒ 在 Vulkan / Metal 模型上调度器会**静默**把它放到 CPU 上跑。
+     所以 sextant 装载时必须用 CUDA 设备的 `ggml_backend_dev_supports_op` 探测，CUDA 不认就建通用图。
+  5. 先用上游已有的：qwen4exp 的混合尾巴与散回由上游 `ggml_dsv4_hc_pre_gated` / `ggml_dsv4_hc_post`（`7f32c83a`，llama/28901）+ `fusion.cu` 的门链融合覆盖，**不重复造**。
+- 都不需要枚举：两个算子本身就是融合后的粒度，不用接 `ggml_cuda_try_fuse`；以后真要把相邻节点并进来，融合匹配也能按 `GGML_OP_CUSTOM` + id 认，仍不需要枚举。
+- 不搬 basalt / NInfer 代码；头的位平面排法与 basalt `include/basalt/kernels/q80p.cuh`（MIT）相同，按 sextant `NOTICE` 记出处。
+
+#### O1 `tt_qwen4_hc_read`
+
+```c
+// include/ggml-tt.h(薄构造函数;实现在 src/ggml-tt.c,内部调 ggml_custom_4d(..., fun = NULL, GGML_N_TASKS_MAX, "tt_qwen4_hc_read"))
+enum ggml_tt_hc_mode { GGML_TT_HC_NONE = 0, GGML_TT_HC_BLOCK = 1, GGML_TT_HC_PARTS = 2 };
+// r [d, hc, n] F32;b: BLOCK ⇒ bo [d, n],PARTS ⇒ parts [d, k, n](未乘路由权重),NONE ⇒ NULL
+// inj_prev [hc, n](可跨步 view;NONE ⇒ NULL);w [k, n] / shared [d, n] / sg [1, n](PARTS 才用,shared / sg 可同时为 NULL)
+// w_norm [d·hc] F32;w_down [hc·d, r_lo + r_inj];w_up [r_lo, hc·d];权重类型 Q8_0 / BF16 / F16 / F32
+// 返回一维 F32,分块平铺:[mixed d·n | r' hc·d·n | inj hc·n | lo r_lo·n | rs hc·n](后两块是两个核之间的交接区)
+GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
+        struct ggml_tensor * r, struct ggml_tensor * b, struct ggml_tensor * inj_prev,
+        struct ggml_tensor * w, struct ggml_tensor * shared, struct ggml_tensor * sg,
+        struct ggml_tensor * w_norm, struct ggml_tensor * w_down, struct ggml_tensor * w_up,
+        int32_t r_inj, float eps, enum ggml_tt_hc_mode mode);
+```
+
+- **输入按 mode 紧排、不留 NULL 洞**（上游有的地方遇到 NULL src 就停）：
+  NONE `[r, w_norm, w_down, w_up]`（4）；BLOCK `[r, bo, inj_prev, w_norm, w_down, w_up]`（6）；PARTS `[r, parts, inj_prev, w, w_norm, w_down, w_up (, shared, sg)]`（7 或 9）。最多 9 个 ✓。
+- **参数**（`op_params[8 + i]`）：`[0] mode`、`[1] flags`（bit0 = 有共享专家）、`[2] r_inj`、`[3] eps`（f32 位）；hc = `r->ne[1]`、d = `r->ne[0]`、r_lo = `w_up->ne[0]`、k = `parts->ne[1]` 从形状取。**用 4 / 8 槽** ✓。
+- 数学（每 token 独立）：`bo = Σ_j w[j]·parts[j] (+ sg·shared)`；`R' = bo·2σ(inj_prev/hc) + R`；`rs_c = 1/sqrt(mean(R'_c²) + eps)`；`xn = (R'·rs)·w_norm`；
+  `di = W_down·xn`；`lo = silu(di[:r_lo]/hc)`；`inj = di[r_lo:]`；`gate = W_up·lo`；`mixed = (1/hc)·Σ_c xn_c·σ(gate_c)`（c、j 都按下标顺序累加）。
+- CUDA（`src/ggml-cuda/tt-qwen4-hc.cu`）：两核。`hc_down`：每 CTA ROWS 行 W_down，权重在 `ggml_cuda_pdl_sync()` 之前 `cp.async` 进共享内存；每 CTA 自己重算 R′ 与 4 个流的 norm（不做全网格同步），
+  逐 token 在寄存器里算，写 lo / inj / rs 与 R′ 的一段。`hc_up`：PDL 依赖；每 CTA d 方向 D 列 × hc 个流的 W_up 行，wait 前取；写 mixed。W8A32；固定归约次序 ⇒ 结果确定、与窗宽无关。
+  `supported`：类型组合合法、n ≤ 8；共享内存 ≤ 99 KB / block（sm_120）；照 `GGML_CUDA_RESTRICT` 的约定（PDL 与 `__restrict__` 互斥）；发射走 `ggml_cuda_kernel_launch`（带 PDL）。
+- CPU（`src/ggml-cpu/tt-ops.cpp`）：逐 token 循环，权重行 `to_float` 后 f32 累加，按输出行在 `params->ith / nth` 间切。
+
+#### O2 `tt_q8_head_screen`
+
+```c
+// planes:GGML_TYPE_I8 [34·n_in/32, n_rows],q80p 布局(下);x:F32 [n_in, n],n ≤ 8;keep:I32 [n],每列 0..64,0 = 全精算
+// 返回 F32 [n_rows (+1), n]:每列真 top-K 的项是精算值;其余项要么是精算值,要么是严格低于第 K 名的上界;
+// flags bit0 时多一项 = 近似 log-sum-exp(精算行用精确值,其余用区间中心;只给起草的把握度用)
+GGML_API struct ggml_tensor * ggml_tt_q8_head_screen(struct ggml_context * ctx,
+        struct ggml_tensor * planes, struct ggml_tensor * x, struct ggml_tensor * keep, int32_t flags);
+// q80p 重排 / 还原(CPU,原地,行独立):Q8_0 行 ⇄ 平面行,字节数不变
+GGML_API void ggml_tt_q80p_pack_rows  (void * rows, int64_t n_in, int64_t n_rows);
+GGML_API void ggml_tt_q80p_unpack_rows(void * rows, int64_t n_in, int64_t n_rows);
+```
+
+- 输入 `[planes, x, keep]`（3）；参数 `[0] n_in`（与 `planes->ne[0] = 34·n_in/32` 互校）、`[1] flags` ⇒ **2 / 8 槽** ✓。keep 是设备输入张量，K 变不改图。
+- q80p 一行（NB = n_in/32）：`[NB × fp16 尺度 | 每块 16 B：u = q+128 的第 2–5 位 | 每块 8 B：第 6–7 位 | 每块 8 B：第 0–1 位]`；筛选读前 26·NB 字节。存成 I8，通用算子误用时类型不合直接失败。
+- 界：`D_b ∈ [c_b − w_b, c_b + w_b]`，`c_b = 4H_b + 1.5Y_b − 128Y_b`、`w_b = 1.5A_b`（H_b = Σ (u≫2)·y、Y_b = Σ y、A_b = Σ|y|，y 是 q8_1 激活）；
+  行界 `Ĉ_r ± Ŵ_r`，Ŵ 按两侧 fp32 舍入加宽（γ_{NB+2}）⇒ 对精算核**算出来的**值严格成立。τ′ = 各 CTA 本地第 K 大下界的最大值；`U_r ≥ τ′` 的行精算。
+- CUDA（`src/ggml-cuda/tt-head-screen.cu`）：激活量化（与 mmvq 同一口径）→ 筛选（warp 一行，dp4a，写 U_r，CTA 末本地第 K 大 + `atomicMax`）→ 精算（扫 U、warp 投票收拢、覆盖写）。
+  τ′ 暂存走 ggml-cuda 池分配 + `cudaMemsetAsync`（可图捕获）。全接 PDL。精算核的 vec_dot 与归约树是否照搬 mmvq 待定（S-66【问 c】）。
+- CPU：逐行 unpack、全精算（忽略 keep）。
+
+#### 张量并行（meta 后端）
+
+`GGML_OP_CUSTOM` 在 meta 后端一律走 `handle_generic(scalar_only = true)`（`src/ggml-backend-meta.cpp:1266-1271`）：所有输入镜像时得到镜像，否则断言失败。
+⇒ O1 的 BLOCK / PARTS（TP 下 `bo` / 专家输出是 PARTIAL）与 O2（planes 按行切）在 TP 模型上**不能用**。v1：sextant 在 TP 模型上不建 `tt_*`（退回 A0 拼法与通用头）。
+以后要支持时，加一处钩子：meta 的 `GGML_OP_CUSTOM` case 里按 id 查一张 `tt-internal-ops-meta.inc` 的切分规则表（O2 = 同 `MUL_MAT`；O1 = 先要求输入归约成镜像），仍不需要枚举。
+
+#### 新文件
+
+| 文件 | 内容 |
+|---|---|
+| `include/ggml-tt.h` | O1 / O2 薄构造函数、`ggml_tt_hc_mode`、q80p 重排声明、id 常量 |
+| `src/ggml-tt.c` | 构造函数（形状 / 类型断言、紧排输入、写 `op_params[8…]`、id 字符串是静态常量 ⇒ 比图长寿、CUDA graph 的节点属性比较稳定）、q80p 重排 / 还原 |
+| `src/ggml-cpu/tt-ops.cpp` | `ggml_compute_forward_tt_qwen4_hc_read` / `_tt_q8_head_screen` |
+| `src/ggml-cpu/tt-internal-ops-cpu.inc` | CPU 表的条目（X-宏：先展开成函数声明，再展开成 `{ id, fun }`） |
+| `src/ggml-cuda/tt-qwen4-hc.cu`、`src/ggml-cuda/tt-head-screen.cu`（+ `.cuh`） | CUDA 实现与 `supported` 判定（CMake 用 `*.cu` glob，不用改） |
+| `src/ggml-cuda/tt-internal-ops-cuda.inc` | CUDA 表的条目（同一 X-宏写法：声明 + `{ id, supported, forward }`） |
+| `tests/test-backend-ops-tt.inc` | `test_tt_qwen4_hc_read`、`test_tt_q8_head_screen` 用例与注册函数 |
+
+逐位类测试（HC 读的窗宽不变性、头筛选 K 对 K = 0 的 top-K、q80p 往返）放在 sextant 的 `native/sextant/tests/tt_ops_tests.cpp`（只 CUDA，linux01 跑），fork 不加测试目标。
+
+#### 上游文件里的钩子（合并清单）
+
+| # | 文件 | 改什么 |
+|---|---|---|
+| 1 | `src/ggml-cpu/ops.cpp` | `ggml_internal_ops[]` 之前一行 `#define TT_DECL` + `#include "tt-internal-ops-cpu.inc"`（函数声明），表内末尾一行 `#include "tt-internal-ops-cpu.inc"`（条目）。表初始化列表里没法写声明，所以是两行，不是一行 |
+| 2 | `src/ggml-cuda/internal-ops.cu` | 同上：表前一行（声明）+ `ggml_cuda_internal_ops[]` 末尾一行（条目） |
+| 3 | `src/ggml-cpu/CMakeLists.txt` | 源列表加 `ggml-cpu/tt-ops.cpp` |
+| 4 | `src/CMakeLists.txt` | ggml-base 源列表加 `ggml-tt.c`；公共头加 `../include/ggml-tt.h` |
+| 5 | `tests/test-backend-ops.cpp` | `#include "test-backend-ops-tt.inc"` 一行 + `make_test_cases_eval()` 里一行注册调用（放在 `test_internal_saxpy` 之后） |
+
+不改：`include/ggml.h`、`src/ggml.c`、`src/ggml-cpu/ggml-cpu.c`（`GGML_OP_CUSTOM` 的计算与 `n_tasks` 已有）、`src/ggml-cuda/ggml-cuda.cu`（`CUSTOM` 已分发到 internal 表）、
+`src/ggml-backend-meta.cpp`（v1 不支持 TP，见上）、`fusion.cu`、其余后端。合并上游时冲突只可能出在两张表的末尾（上游新增 internal op 时）与两份 CMake 列表。
+
+#### 测试
+
+- `test-backend-ops -o tt_qwen4_hc_read`：d ∈ {2048, 96}、hc = 4、r_lo ∈ {256, 32}、r_inj ∈ {0, 4}、n ∈ {1, 2, 5, 8}、权重 {Q8_0, BF16, F32}、mode {NONE, BLOCK, PARTS k = 8 ± shared}；NMSE ≤ 5e-4。
+- `test-backend-ops -o tt_q8_head_screen`：n_in ∈ {2048, 256}、n_rows ∈ {4096, 248320}、n ∈ {1, 3, 8}、keep ∈ {0, 1, 40, 64}；图里接上游 `top_k` + `get_rows` 只比 top-K 的行号与值（keep = 0 时比整行 NMSE）；随机头取无并列的值。
+- 验收：CUDA0 / CUDA1 全过；`compute-sanitizer --tool memcheck` 0 错；sextant `tt_ops_tests` 全过；`test_internal_saxpy`、`DSV4_HC_*`、`MUL_MAT`、`MUL_MAT_ID` 不受影响。
+
+#### 风险
+
+- 上游注明 internal ops「不是 API，可能随时改或删」：机制本身若改，跟着改两张表的钩子与构造函数（我们的 id 与实现不受影响）。
+- CPU 表会让调度器把 `tt_*` 静默落到 CPU（原则 4）；sextant 的探测是唯一防线，要有测试覆盖（Vulkan 模型上不出现 `tt_*` 节点）。
+
+#### 顺序
+
+O1（S-66 刀 B，mode NONE / BLOCK）→ O1 PARTS（刀 D）；O2（刀 E）与 O1 并行。两者都只碰新文件 + 上表钩子，可分开提交、分开回退。
+
+### 3.3 Keelson S-68：MoE 全局专家池的门铃算子（`tt_moe_*`，取代 G2–G4）
+> 本节进 fork 的 `designs/private-ops.md`。使用方：Keelson sextant S-68（`designs/moe-global-pool-doorbell.md`）。
+> **取代** `designs/moe-dynamic-placement.md` 的 G2–G4（G1「`MUL_MAT_ID` 的 id = −1」已完成，`966cf702`，本节依赖它）：
+> - G2（映射融合）⇒ 不再需要：PUBLISH 直接输出槽号（含 −1），图里没有 `get_rows` 映射，topk-moe 融合不被打断；
+> - G3（层内 GPU / CPU 并行，方案 A 用 `cudaLaunchHostFunc`）⇒ 改成映射内存门铃：host node 会把计算流挡住、回调里不能调 CUDA，门铃不挡流、卡上命中照算；G3-0 探针并入 S-68 P0(b)；
+> - G4（旁路流换专家）⇒ fork 不用改：sextant 在同一张卡上再 `ggml_backend_dev_init` 一个实例做 H2D；路由计数由主机从门铃环里数（门铃图）或 `tt_moe_route_count`（prefill），不改 topk-moe 融合核。
+> `moe-dynamic-placement.md` 顶上改状态：「G2–G4 作废，见 private-ops.md S-68 一节」。
+
+#### 机制：internal op，不改枚举
+
+上游 `d90fb14b`（llama/33000）起，`ggml_custom_4d(ctx, type, ne…, args, n, /*fun*/ NULL, n_tasks, /*userdata*/ "id")` 是 internal op：
+CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA 在 `src/ggml-cuda/internal-ops.cu` 的 `ggml_cuda_internal_ops[]` 找 `supported` / `forward`；
+参数放 `op_params[GGML_INTERNAL_OP_PARAMS = 8 .. 15]`（8 个 int32）。⇒ **`enum ggml_op` 与 `GGML_OP_COUNT` 断言一行不动**；id 字符串一律 `tt_` 前缀（防与上游 `ggml_internal_*` 撞名）；id 指向静态字符串（须活过图）。
+
+#### 算子
+
+| id | 输出 | src | `op_params[8..15]` |
+|---|---|---|---|
+| `tt_moe_route_publish` | `slot [k, T] I32`（槽号或 −1） | 0 `sel [k, T] I32`（可非连续）· 1 `x [d, T] F32` · 2 `res_row [E] I32` · 3 `res_all [(L+1)·E] I32`（仅首环；可空） | 8 环号 r（≥ 1）· 9 标志（b0 首环应用改动表 · b1 写 x 行 · b2 写计时字）· 10 层号 · 12–13 通道指针（u64）· 14 T 上限 |
+| `tt_moe_wait_combine` | 有 `w`：`[d, T] F32`；无：`[d, k, T] F32` | 0 `ex [d, k, T] F32`（池上 down 的输出，−1 行为 0）· 1 `slot [k, T] I32` · 2 `w [1, k, T] F32`（可空）· 3 `rows [d, k, T] F32`（回环测试，可空） | 8 环号 r · 9 标志（b0 带权汇合 · b1 回环）· 10 超时 µs（0 = 200 000）· 11 层号 · 12–13 通道指针 |
+| `tt_moe_route_count` | 1 个元素的 I32 占位（副作用：原地累加 src1 `cnt`；调用方要 `ggml_build_forward_expand` 它） | 0 `sel [k, T] I32` · 1 `cnt`（预分配） | 8 层号 · 9 E |
+
+约束：PUBLISH 要求 `k·T ≤ 256`（一个 256 线程 block，一线程一条）；超过由调用方改走 prefill 路径（`route_count` + 普通 `mul_mat_id`）。WAIT 的 `[d, T]` 汇合按 j = 0..k−1 依次 `acc = acc + w_j·row_j`（fp32，与 `ggml_mul` + 逐个 `ggml_add` 的舍入次序相同）。
+
+**通道**（调用方分配，映射锁页；CUDA 上用 `ggml_backend_dev_host_buffer_type` 即 cudaMallocHost，64 位 UVA 下主机指针 = 设备指针；CUDA 实现首次见到指针时 `cudaPointerGetAttributes` 校验一次并缓存）：
+头（`seq` GPU 写、`done` 主机写、`abort`、改动表序号 / 回执，各占 64 B）+ 环 `[R] {n_tok, layer, n_miss, flags, ids_all[256], ids_cpu[256]}` + x 区 `[R][Tmax][d] f32` + y 区 `[R][256][d] f32` + 改动表 `{n, (u16 层, u16 专家, i32 槽)[4096]}` + 计时字。
+布局常量与访问函数放公开头 `include/ggml-moe-pool.h`（调用方与两端实现共用一份定义）。
+
+**CUDA 语义**（`src/ggml-cuda/moe-pool.cu`）：
+- PUBLISH：① 首环且改动表序号变了 ⇒ 写 `res_all`、`__threadfence_system()`、写回执；② 查 `res_row[sel]` 写 `slot`，写 `ids_all` / `ids_cpu`（未命中 = 专家号，命中 = −1），块内归约 `n_miss`；
+  ③ `n_miss > 0` 且 b1 ⇒ 把 T 行 `x` 写进 x 区；④ 写环头、`__threadfence_system()`、`st.release.sys.u32 seq = r`。门铃每层都响。
+- WAIT_COMBINE：`slot` 无 −1 ⇒ 不等；否则每个 block 的 0 号线程 `ld.acquire.sys.u32` 轮询 `done ≥ r || abort`，`__nanosleep` 退避，`%globaltimer` 计时；
+  超时 ⇒ `atomicCAS(abort, 0, code)` + 诊断字（环、层、ns），未命中行按 0；之后所有 WAIT 见 `abort` 直接过。然后合并 `ex` 与 y 区（零拷贝）里的未命中行。
+- 两个核不作 PDL 早启（首版）；参数在捕获后恒定，CUDA graph 重放不需要更新；`graph_optimize` / 并发流不把它们分进并发组（屏障节点）。
+- `route_count`：每条 `atomicAdd(&cnt[layer·E + e], 1)`。
+
+**CPU 参考**（`src/ggml-cpu/moe-pool.cpp`，所有 internal op 都要有）：语义同上；门铃用 `std::atomic_thread_fence(release)` + 存；等待用 `steady_clock`；通道指针为 0 ⇒ PUBLISH 只查表、WAIT 走 `rows` 回环。
+
+**构造函数**（`include/ggml-moe-pool.h`，header-only，`static inline`，内部调 `ggml_custom_4d(fun = NULL)` 后 `memcpy` 进 `op_params[8..]`）：
+`ggml_moe_route_publish(ctx, sel, x, res_row, res_all, ring, layer, flags, chan)`、`ggml_moe_wait_combine(ctx, ex, slot, w, rows, ring, layer, timeout_us, chan)`、`ggml_moe_route_count(ctx, sel, cnt, layer)`。
+`supported`：CUDA 要求类型 / 连续性（`sel` 可非连续）/ `k·T ≤ 256`；Vulkan 等其它后端不报支持 ⇒ sched 不会把它们放过去（sextant 在非 CUDA 上不建门铃图）。
+
+#### 文件与挂接点（逐个登记）
+
+| 文件 | 新 / 改 | 改动 |
+|---|---|---|
+| `include/ggml-moe-pool.h` | 新 | 通道布局、id 常量、构造函数 |
+| `src/ggml-cuda/moe-pool.cu`、`moe-pool.cuh` | 新 | 三个核 + `supported` / `forward`（CMake 已 glob `*.cu`，不用改） |
+| `src/ggml-cpu/moe-pool.cpp`、`moe-pool.h` | 新 | CPU 参考 |
+| `tests/test-moe-doorbell.cpp` | 新 | 假主机服务线程的集成测试 |
+| `src/ggml-cuda/internal-ops.cu` | **挂接** | `#include "moe-pool.cuh"` + 表里 3 行 |
+| `src/ggml-cpu/ops.cpp` | **挂接** | `#include "moe-pool.h"` + 表里 3 行 |
+| `src/ggml-cpu/CMakeLists.txt` | **挂接** | 源文件列表加 1 行 |
+| `tests/CMakeLists.txt` | **挂接** | 加 1 个测试目标 |
+| `tests/test-backend-ops.cpp` | **挂接** | `make_test_cases_eval` 末尾一个调用 `tt_moe_cases(test_cases)`，用例本身放 `tests/test-moe-pool-cases.inc`（新） |
+
+合并上游时冲突面 = 上面 5 处，各 1–3 行。
+
+#### 测试
+
+- `test-backend-ops`（回环模式，CUDA 对 CPU）：PUBLISH 的 `slot` 逐值相同（T ∈ {1, 2, 4, 8, 16, 32}，k = 8，E = 256，驻留率 0 / 50% / 100%，含重复专家号）；
+  WAIT_COMBINE 带权 / 不带权逐位相同（d = 2048、512）；`route_count` 计数相同。
+- `test-moe-doorbell`（CUDA，起一个假主机服务线程，按环把 CPU 行写成已知值）：正常；全命中不等；服务迟到 50 ms；永不响（超时 ≤ 1.2 × 上限、`abort` 与诊断字正确、后续环不等）；
+  主机释放（`done = 0xFFFFFFFF`）中途放行；改动表应用 + 回执；捕获成 CUDA graph 后重放 1000 次（每次主机清头）；两张卡共用一块映射内存；`compute-sanitizer --tool memcheck / racecheck` 0 error。
+- 验收在 linux01（sm_120，CUDA 13.5）两张卡上各跑一遍；.13 只编 CPU 部分、跑 CPU 回环用例。
+
+### 3.4 Keelson S-69：qwen4exp 单步核（`tt_moe_ffn`、`tt_gdn_step`、`tt_qsa_*`，K2 的 PDL 改动）
+> 汇总进 `designs/private-ops.md` §3。设计细节以 Keelson `designs/qwen4exp-step-kernels.md` 为准；行号按 fork `d0ef2a1c`。
+> **机制：全部用上游的内部算子**（`d90fb14b`「ggml : add internal ops (llama/33000)」）——`ggml_custom_4d(ctx, type, ne0..3, args, n_args, /*fun=*/NULL, n_tasks, /*userdata=*/"tt_…")`。
+> 不加 `enum ggml_op`、不改 `GGML_OP_COUNT` 断言、不碰 `ggml_cuda_compute_forward` / `supports_op` 的 switch（`GGML_OP_CUSTOM` 已接：`ggml-cuda.cu:2977-2978, 4741-4742`；CPU：`ops.cpp:12270-12286`）。
+> 本节**没有**算子需要退回真枚举：都不进 `ggml_cuda_try_fuse`、都不登记 meta 后端切分规则（tp 下 sextant 不发；meta 把 `GGML_OP_CUSTOM` 当「标量 / 镜像」处理，`ggml-backend-meta.cpp:1267-1272`）。
+
+#### 机制的限制（每个算子都受）
+
+- 输入 ≤ 9 个（`ggml_custom_4d` 里 `GGML_ASSERT(n_args < GGML_MAX_SRC)`，`ggml.c:6341`）。
+- 参数放 `op_params[GGML_INTERNAL_OP_PARAMS ..]`（= 8，`include/ggml.h:2667`），`GGML_MAX_OP_PARAMS` = 64 字节 ⇒ **8 个 int32 槽**（第 0–7 槽是 `ggml_custom_op_params`）。
+- id 字符串必须活过图：用字符串字面量。
+- 上游注明内部算子「不属 API、可随时改」（`include/ggml.h:2663-2664`）⇒ 表结构改了就在我们的 `.inc` 里跟着改。
+
+#### 文件（全部新增）
+
+| 文件 | 内容 |
+|---|---|
+| `include/ggml-tt.h` | `static inline` 包装 `ggml_tt_moe_ffn / ggml_tt_gdn_step / ggml_tt_qsa_select / ggml_tt_qsa_attn`：校验形状、打包参数、调 `ggml_custom_4d`；sextant 与用例共用。不进 ggml-base，不改 CMake |
+| `src/ggml-cpu/tt-ops.cpp`、`tt-ops.h`、`tt-internal-ops-cpu.inc` | CPU 参考（语义的唯一定义）；`.inc` = 表项 `{ "tt_moe_ffn", ggml_compute_forward_tt_moe_ffn }, …` |
+| `src/ggml-cuda/tt-ops.cuh`、`tt-internal-ops-cuda.inc` | 声明 + 表项 `{ "tt_moe_ffn", ggml_cuda_tt_moe_ffn_supported, ggml_cuda_tt_moe_ffn }, …`；`supported` 里先查 `GGML_TT_DISABLE` |
+| `src/ggml-cuda/tt-moe-ffn.cu`、`tt-gdn-step.cu`、`tt-qsa.cu` | 核（`tt-qsa.cu` 只在 K7b 立刀后建） |
+| `tests/test-backend-ops-tt.inc` | `test_tt_moe_ffn`、`test_tt_gdn_step`、（`test_tt_qsa_*`），仿 `test_internal_saxpy`（`test-backend-ops.cpp:11241`） |
+
+#### 挂接（上游文件里的行；登记进 §2.2）
+
+| 文件 | 行 | 冲突面 |
+|---|---|---|
+| `src/ggml-cpu/ops.cpp` | 顶部 `#include "tt-ops.h"`；`ggml_internal_ops[]`（`:12250-12252`）里 `#include "tt-internal-ops-cpu.inc"` | 低（表里只有 saxpy 一项） |
+| `src/ggml-cpu/CMakeLists.txt` | 源列表加 `ggml-cpu/tt-ops.cpp`（`:51-58` 那一组） | 低 |
+| `src/ggml-cuda/internal-ops.cu` | 顶部 `#include "tt-ops.cuh"`；`ggml_cuda_internal_ops[]`（`:44-46`）里 `#include "tt-internal-ops-cuda.inc"` | 低 |
+| `tests/test-backend-ops.cpp` | 一行 `#include "test-backend-ops-tt.inc"`；注册处（`:15154` 附近）一行 `tt_register_tests(test_cases);` | 低 |
+
+（表项要引用的函数得先声明，`.inc` 放在数组初始化里做不到，所以表文件各多一行声明头的 include。CUDA 的 `.cu` 由 `file(GLOB "*.cu")` 收进来，`src/ggml-cuda/CMakeLists.txt:118`。）
+
+#### `tt_moe_ffn`（K4：NVFP4 W4A16 路由专家 FFN，T ≤ 8）
+
+```
+ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh /*nullable*/, sh_gate /*nullable*/) -> [d, T] F32
+  x [d,T] F32 · ids [k,T] I32（-1 跳过）· wts [1,k,T] F32 · gate/up [d,ff,E] NVFP4 · down [ff,d,E] NVFP4
+  scales [3,E] F32 {gate, up, down}（nullable ⇒ 1）· sh [d,T] F32 · sh_gate [1,T] F32
+  y[:,t] = Σ_{j=0..k-1} wts[j,t] · s_d[e] · down_e · f16( silu(s_g[e]·gate_e·f16(x_t)) · s_u[e]·up_e·f16(x_t) )  (+ sh[:,t]·σ(sh_gate[t]))
+  params[0] = T 上限（8）; params[1] = 标志（bit0 有 sh）
+```
+
+- 输入 9 个（满）。CUDA：三个核（gate_up：`cvt.rn.f16x2.e2m1x2` + `mma.sync m16n8k16 f16`，gate/up 同 tile、SwiGLU 尾声、h 写 f16；down；固定次序加权求和）；4 级 `cp.async.cg` 16 B + mbarrier 流水，常驻 block，按 (专家, 32+32 行) 切项；每个 CTA 自己按专家去重 ids，不另起计划核。
+- `supported`：cc 12.x 且 `ggml_cuda_highest_compiled_arch(cc)` 是 120a / 121a；类型 NVFP4；`d % 256 == 0`、`ff % 256 == 0`；T ≤ 8；张量连续。核体在 `#if defined(BLACKWELL_MMA_AVAILABLE)` 里。
+- PDL：gate_up wait 前只初始化 mbarrier、wait 后立刻放行；down 在 wait 前发第一项权重（专家号来自两核之前，依赖「gate_up 先 wait 再放行」）。不用带 L2 提示的 `cp.async`（sm_120 trap）。
+- 来源：设计照 basalt `src/kernels/cuda/expert_tma.cuh`、`expert_tile.cuh`、`moe_tile.cu`（MIT；其调度照 NInfer TMA 专家核、tile 改自 ingine-batch `batch/moe.cu`，均 Apache-2.0）。重写不搬码；文件头注明。
+- 用例：T = 1..8；ids 含 −1、重复专家、全不同；有 / 无 scales、sh；NMSE ≤ 5e-4（同 `MUL_MAT_ID`）。外加**T 不变性逐位**：同一 token 在不同 T / 不同位置 / 不同同伴下输出逐位相同（只比 CUDA）。CPU 参考：`to_float` 反量化、激活与 h 舍入 f16、求和次序按定义。
+
+#### `tt_gdn_step`（K5：GDN 单步融合，T ≤ 8）
+
+```
+ggml_tt_gdn_step(ctx, qkvz, ba, conv_w, consts, conv_state, ssm_state, pend /*nullable*/, n_rep /*nullable*/) -> [vd·hv, T] F32
+  qkvz [conv_dim + hv·vd, T] F32（q|k|v|z）· ba [2·hv, T] F32（β|α）· conv_w [conv_k, conv_dim]
+  consts [2·hv + vd] F32 = dt_bias | a_log(=−exp(A_log)) | norm_w（装载时拼）
+  conv_state [(conv_k−1)·conv_dim] F32、ssm_state [vd,vd,hv] F32：mode=inplace 就地读写；mode=window 只读
+  pend [?] F32 + n_rep [n_seqs] I32：inplace 时先重放 n_rep 个挂起行（同 ggml_gated_delta_net_ext）；window 时写出本窗每行中间量（布局由 Keelson S-64 定）
+  params[0..7] = hk, hv, kd, conv_k, eps_l2(f32), eps_norm(f32), gate(0 sigmoid / 1 silu), mode(0 inplace / 1 window)
+  out = rmsnorm_vd( GDN( l2(silu(conv(q))), l2(silu(conv(k))), silu(conv(v)), g = softplus(α+dt)·a, β = σ(b) ) ) · norm_w · gate(z)
+```
+
+- 输入 8 个；参数 8 槽（满）。就地写输入张量：conv_state / ssm_state 是递归态缓冲里的持久张量（不归图分配器管），图里只有本节点碰它们。
+- CUDA v1：两个核——前段（block 管 128 通道：conv + SiLU + q/k L2；block 0 顺带算门）→ 递推 + 输出 norm（block 管一个 value 头，512 线程，态在寄存器）；两核间 PDL。v2（可选）：每个 k 头一个 2-CTA cluster 的单核（cluster 屏障，不是跨 CTA 全局计数器）。
+- `supported`：S_v = 128、conv_k = 4、hv % hk == 0、F32、T ≤ 8；全 CUDA 架构（不依赖 sm_120 指令）。
+- 来源：切法照 basalt `include/basalt/models/qwen4exp/kernels/fused_gdn.hpp`、`src/models/qwen4exp/kernels/fused_gdn.cu`（basalt 自己的，MIT）；递推数值同 fork 的 `gated_delta_net.cu`。
+- 用例：T = 1..8、两种门、inplace / window / 带 n_rep 重放；比 out、写回后的 conv_state / ssm_state、pend；NMSE ≤ 5e-4（同 GDN 用例）。
+
+#### `tt_qsa_select` / `tt_qsa_attn`（K7b，条件立：Keelson【问 S-69a】定做 QSA、且 K7a 读数触发后）
+
+```
+ggml_tt_qsa_select(ctx, q_idx [128,4,T], k_pool [128,n_blk], w_head [4,T] /*nullable*/, n_valid [n_seqs] I32) -> [n_pick, T] I32
+  params: n_pick(=512 块), block(=4 格), 打分形式（每头 relu 后加权求和）
+ggml_tt_qsa_attn(ctx, q [hd,n_head,T], k [hd,n_kv_head,n_kv], v [..], picks [n_pick,T] I32, gate [hd·n_head,T], extra [n_extra,T] I32 /*nullable*/) -> [hd·n_head, T] F32
+  = σ(gate) ⊙ softmax-attn over cells of picks ∪ extra; params: scale, block
+```
+
+- 先做 K7a：用上游已有的 `ggml_lightning_indexer`（CUDA 认 128 × 4 头，`lightning-indexer.cu:723-729`）+ `GGML_OP_TOP_K` + `ggml_top_k_mask(blocks)` + `ggml_flash_attn_ext_set_n_kv_max` 拼出同语义，**不加私有算子**；K7b 只在那条链占步长 ≥ 5% 时做。
+- 来源：basalt `qk/qsa_select_seg.cuh`、`qsa_select_cluster.cuh`（MIT）；`qsa_dec_attn_body.inc`（改自 NInfer sparse_gqa，Apache-2.0）。
+- 用例：n_kv ≤ 2,051 时与稠密 FA 一致；随机块分布、未满块、T = 1..8。
+
+#### K2：上游核文件里的改动（不是算子；逐行登记进 §2.2，上游有同样改动时以上游为准）
+
+| 文件 | 改动 |
+|---|---|
+| `src/ggml-cuda/moe-weighted-reduction.cu:38` | `<<<>>>` → `ggml_cuda_kernel_launch`；核内 `pdl_sync` / `pdl_lc` |
+| `src/ggml-cuda/concat.cu:76-79, 274-283` | 同上（非连续 / 连续 concat） |
+| `src/ggml-cuda/mmvq.cu`（`mul_mat_vec_q`，`:717-…`） | 常量权重（判据同 `mmq_few_is_constant`，`mmq-few.cu:1203-1206`）时 wait 前对本 block 的行 `prefetch.global.L2`；主循环后 `pdl_lc` |
+| `src/ggml-cuda/mmvf.cu`（`mul_mat_vec_f`） | 同 mmvq |
+| `src/ggml-cuda/topk-moe.cu:192, 266` | `pdl_lc` 挪到 `pdl_sync` 之后 |
+| `src/ggml-cuda/gated_delta_net.cu:87-` | 态读进寄存器后 `pdl_lc` |
+| `src/ggml-cuda/top-k.cu`、`lightning-indexer.cu:492` | 随 K7a：改 `ggml_cuda_kernel_launch` + 核内 PDL |
+| `src/ggml-cuda/ggml-cuda.cu:3281, 3308, 3333`（可选） | 实例化加 `cudaGraphInstantiateFlagUseNodePriority`，只在有旁路流时 |
+
+图分块（`GGML_CUDA_GRAPH_CHUNK_SIZE`，缺省 512，`ggml-cuda.cu:3315-3321`）由 sextant 设环境变量，不改 fork。
+
+#### 合并上游后的回归（补进 §2.4 第 2 步）
+
+`test-backend-ops -o CUSTOM`（含全部 `tt_*` 用例与 `test_internal_saxpy`）+ `MUL_MAT_ID`、`GATED_DELTA_NET`、`FLASH_ATTN_EXT`、`TOP_K`、`TOP_K_MASK`、`LIGHTNING_INDEXER`；
+检查上游这批有没有与 `tt_*` 同语义的新算子（尤其 GDN 融合、MoE FFN 融合）——有就改用上游的、私有的标废弃。
+

@@ -1,6 +1,6 @@
 # 设计：MoE 专家按需放置（本 fork 的 G1–G4）
 
-- 状态：**G1 已完成**（2026-12-10，linux01 / sm_120 / CUDA 13.5）；G2–G4 仍是设计，未开工。
+- 状态：**G1 已完成**（2026-12-10，linux01 / sm_120 / CUDA 13.5）；**G2–G4 已被取代**（2026-12-14）：改由 Keelson S-68 的全局专家池 + 图内门铃实现，fork 侧算子见 [private-ops.md](private-ops.md) §3.3；下文 G2–G4 只留作记录。
 - 问题陈述：[feedbacks/2026-12-09-moe-dynamic-placement.md](../feedbacks/2026-12-09-moe-dynamic-placement.md)
 - 使用方：Keelson sextant S-57（专家槽池）/ S-58（basalt 借鉴）。
 - 原则：
