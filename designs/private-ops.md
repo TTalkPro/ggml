@@ -35,8 +35,9 @@ CPU 参考 `src/ggml-cpu/tt-ops.cpp / .h`；构造函数（给 sextant 调的薄
 | `src/ggml-cuda/internal-ops.cu` | 两行：顶部 `#include "tt-ops.cuh"`；`ggml_cuda_internal_ops[]` 表里 `#include "tt-internal-ops-cuda.inc"` | 低 |
 | `src/ggml-cpu/CMakeLists.txt` | 加 `tt-ops.cpp` 一行 | 低 |
 | `src/CMakeLists.txt`（ggml-base） | 加 `ggml-tt.c` 一行 | 低 |
-| `tests/test-backend-ops.cpp` | 一行 `#include "test-backend-ops-tt.inc"` + 用例注册调用一行 | 低 |
-| `src/ggml-cuda/ggml-cuda.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`ggml_cuda_mul_mat_id` 里 `2 ≤ ne2 ≤ 8` 时转 `tt-mmvq-grouped.cu` 的一个分支 + `ggml_cuda_mul_mat_id_needs_sync` 一条（§3.1） | 中（上游常改这个函数）；要吃 `fusion.cu` 的 gate/up/GLU 融合与 tp 切分，所以不能做成内部算子 |
+| `tests/test-backend-ops.cpp` | 一行 `#include "test-backend-ops-tt.inc"` + 用例注册调用一行；另有 S-64 K10b 的 `MUL_MAT_ID_GROUPED` / `_TINV` 用例（§3.1） | 低 |
+| `src/ggml-cuda/ggml-cuda.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`ggml_cuda_mul_mat_id_needs_sync` 一条 `ok()` 判断 + `tt-mmvq-grouped.cuh` include（§3.1） | 中（上游常改这个函数）；要吃 `fusion.cu` 的 gate/up/GLU 融合与 tp 切分，所以不能做成内部算子 |
+| `src/ggml-cuda/mmvq.cuh / mmvq.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`get_vdr_mmvq` 移入头文件给分组核共用；`ggml_cuda_mul_mat_vec_q` 尾部一个 `ok()` 分派（普通 MUL_MAT_ID 与 fusion 入口都经它） | 中；上游若出了按专家分组的 mmvq，优先用上游、删我们的 |
 | 上游核文件（**例外：K2 的 PDL 改动**） | S-69 K2：mmvq / 加权归约 / 非连续 concat 等补 `griddepcontrol` 与 wait 前取权重，逐行登记在 §3.4「K2」一节 | 中；上游有同样改动时以上游为准、删我们的 |
 | 仅限退回真枚举的算子 | `include/ggml.h` 的 `GGML_OP_COUNT` 前私有块、`src/ggml.c` 名字表与计数断言、`ggml-cuda.cu` 分派、`ggml-backend-meta.cpp` 切分规则 | 中；每加一个都要在 §3 写理由（目前**没有**） |
 
@@ -96,6 +97,27 @@ sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子
 - 不变量：每 (token, 专家, 输出行) 的求和次序与 T=1 核相同 ⇒ 为「起草开 / 关逐位一致」铺路（S-64 §6）。
 - 测试：`test-backend-ops` 加 `MUL_MAT_ID` 用例 T = 2..8 × {NVFP4, Q4_K, Q8_0} × {无重复、全重复、含 −1}；外加 T=1 对 T=k 的逐位比对（自写小测）。
 
+**K10b 实施状态（2026-12-14）**
+
+- 落点：`src/ggml-cuda/tt-mmvq-grouped.cu/.cuh`。**与设计的偏差**：分派只在 `mmvq.cu` 的
+  `ggml_cuda_mul_mat_vec_q` 尾部一处，不直接钩 `ggml_cuda_mul_mat_id` 与 `fusion.cu`——两者的 MMVQ 路径都经过这里；
+  `ggml-cuda.cu` 只改 `needs_sync`。`get_vdr_mmvq` 从 `mmvq.cu` 移到 `mmvq.cuh` 给私有核复用。ids 允许 `[n_used, T]` 视图
+  （行 stride ≥ k），不再要求连续；`ok()` 检查 `src0->ne[2] < 2^26`（expert 与 slot 打包进 32 位）。
+- 核：grid `(ceil(rows / 8), min(E, k·T) [+ shared])`、block `(32, 4)`；每个 warp 处理 2 个输出行，`TT_MMID_GROUPED_CHUNK = 2`
+  个槽一趟能复用同一批权重块。PDL：table 核与主核都 `pdl_sync` 开头，table 建完即 `pdl_lc`，主核读完权重后 `pdl_lc`。
+- **表只算一次**：1-block setup 核（双调排序 + 串行扫描）把「专家 → 槽表」写入 pool 里的 193 个 `uint32`
+  （graph-safe），主核每 block 只读进 shared。若每 block 自己建表，表构建实测占大头（旧 v3：只建表即 28–142 µs）。
+- T 不变性：为复现 T=1 核的求和次序，每个 lane 保留 `4 × 2 × 2` 个累加器（4 warp 的 partial、2 槽、2 行），
+  权重块 n 加到 `tmp[n % 4]`，随后按 warp 0..3 相加再 `warp_reduce_sum`。NVFP4 的 scale 融合独立于 gate 融合模板
+  （scale-only 路径不为 gate 保留 `tmp_gate`）。
+- 性能（RTX 5060 Ti，`/tmp/bench/bench_mmid`，同图总时）：NVFP4 `kc2880 m2880 E32 k4`
+  T2 / T4 / T6 = 46 / 132 / 196 µs（moe 42 / 108 / 196）；NVFP4 E8 T8 = 170 µs（moe 154）；
+  Q4_K `kc3072 m2880` T4 / T8 = 138 / 170 µs（moe 116 / 142）；Q8_0 T8 形状 = 90 / 64 µs（moe 62 / 52）。
+  大多数形状已接近 moe；T ≤ 2 的小窗口只慢 ~11%，但整体不保证每处更快。
+- 测试：pattern 36/36、TINV 3/3；全量 `MUL_MAT_ID.*` CUDA0 1399/1399。TINV 已把 K 提到 65536：
+  grouped（T=8）与 T=1 fallback 逐位为 0；关掉 grouped 时三个类型的 old moe 核分别偏差
+  6.9e-5 / 8.0e-5 / 1.1e-4，实证 K10b 的存在意义。sanitizer memcheck / racecheck / synccheck / initcheck 0 error。
+
 #### 2. `tt_dyn_conv2`（S-65 D7）
 
 - 构建：`ggml_custom_4d(ctx, F32, H, B, 1, 1, {x, dyn, base[, acc]}, n, NULL, n_tasks, "tt_dyn_conv2")`。
@@ -112,6 +134,15 @@ sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子
   `cand < 0` 的候选分数为 −∞。（与 basalt `dense_ops_candidates.cuh:19-132` 的贪心分支同式；不做温度抽样）
 - CUDA：一个块、R 个线程，每位两次 barrier（照 basalt 的单块走法）；CPU 参照同序。
 - 测试：随机小码本（rows 64、R 256、K 16、P 7），CPU / CUDA 选中行逐个相同、conf 相对误差 < 1e−5。
+
+**S-65 D7 实施状态（2026-12-14）**
+
+- `tt_dyn_conv2`：`3e932a09`。同一提交先落地内部算子机制（`ggml-tt.h` / `tt-ops.*` / CPU + CUDA 表 /
+  `GGML_TT_DISABLE`），CUDA 核走 PDL 与 `GGML_CUDA_RESTRICT`；用例 H / B / group / half / mode / seg_len 组合，
+  两张 sm_120 卡 28/28。
+- `tt_candidate_path`：`122ddd05`。CPU 参考定语义；CUDA 一块、R 线程、每位置两次同步，`pred·h` 只算一次且 i 升序 FMA，
+  与 CPU 逐位一致；pred/succ 支持 BF16 / F32。用例 rows/R/K/P × 两种类型 × 负候选，两卡 20/20。
+  模板核签名不能用 `GGML_CUDA_RESTRICT`（host/device 两遍签名不一致），改为函数体内局部指针限定。
 
 #### 4. 合并上游时
 
