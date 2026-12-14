@@ -22,3 +22,6 @@ void ggml_cuda_tt_dyn_conv2(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 bool ggml_cuda_tt_candidate_path_supported(const ggml_tensor * op);
 void ggml_cuda_tt_candidate_path(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+bool ggml_cuda_tt_qwen4_hc_read_supported(const ggml_tensor * op);
+void ggml_cuda_tt_qwen4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

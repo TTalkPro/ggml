@@ -1,0 +1,637 @@
+#include "tt-ops.cuh"
+
+#include "ggml-tt.h"
+
+#include <cstdint>
+
+// tt_qwen4_hc_read: the read side of the hyper connection head of qwen4exp
+// (designs/private-ops.md §3.2 O1, the semantics are defined by the CPU reference in
+// src/ggml-cpu/tt-ops.cpp).
+//
+// Two kernels, the second one depends on the first through PDL:
+//
+//   tt_hc_read_down  one CTA = 8 rows of W_down for one token. The CTA recomputes R' of the token
+//                    (the block output, gated by the injection of the previous read, is added to the
+//                    residual streams), the norm of every stream and xn in shared memory, then does
+//                    its rows. The first CTA of a token writes R' and rs, every CTA writes its part
+//                    of lo / inj.
+//   tt_hc_read_up    one CTA = 8 columns for one token. It reads lo, rs and R' from the output
+//                    tensor and writes mixed.
+//
+// The output is one flat F32 tensor with per token contiguous blocks:
+//
+//   [ mixed d*n | r' hc*d*n | inj hc*n | lo r_lo*n | rs hc*n ]
+//
+// Every token is computed on its own, so the result does not depend on n. The reduction order of
+// the dot products is fixed (lane strided, warp tree), so the result is deterministic.
+//
+// The weights are constant (no preceding kernel writes them), they are prefetched into L2 before
+// the PDL wait.
+
+#define CUDA_TT_HC_NWARPS   8
+#define CUDA_TT_HC_MAX_HC   8
+#define CUDA_TT_HC_LO_CHUNK 2048 // floats of lo staged in shared memory per pass
+
+// A weight type: the bytes of a row of n elements and the dot product of a row with x[0..n),
+// split over the lanes of a warp (lane strided loads, the lanes reduce with a warp tree).
+template <ggml_type T>
+struct tt_hc_w;
+
+template <>
+struct tt_hc_w<GGML_TYPE_Q8_0> {
+    static __host__ __device__ __forceinline__ int row_bytes(int n) {
+        return n/QK8_0*sizeof(block_q8_0);
+    }
+
+    // the byte offset of the element n of a row (n is a multiple of QK8_0)
+    static __host__ __device__ __forceinline__ int elem_offset(int n) {
+        return n/QK8_0*sizeof(block_q8_0);
+    }
+
+    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
+        constexpr int lanes_per_block = 16;                     // 2 quants per lane
+        const int nb = n/QK8_0;
+
+        float acc = 0.0f;
+
+        for (int it = 0;; ++it) {
+            const int b = it*(warp_size/lanes_per_block) + lane/lanes_per_block;
+            if (b >= nb) {
+                break;
+            }
+            const block_q8_0 * blk = (const block_q8_0 *) (w + b*sizeof(block_q8_0));
+            const float d  = __half2float(blk->d);
+            const int   o  = 2*(lane % lanes_per_block);
+            const int   xi = b*QK8_0 + o;
+
+            acc = fmaf(d*blk->qs[o], x[xi],     acc);
+            acc = fmaf(d*blk->qs[o+1], x[xi+1], acc);
+        }
+        return acc;
+    }
+};
+
+template <>
+struct tt_hc_w<GGML_TYPE_F32> {
+    static __host__ __device__ __forceinline__ int row_bytes(int n) {
+        return 4*n;
+    }
+
+    static __host__ __device__ __forceinline__ int elem_offset(int n) {
+        return 4*n;
+    }
+
+    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
+        const float4 * w4 = (const float4 *) w;
+
+        float acc = 0.0f;
+
+        for (int e = lane; e < n/4; e += warp_size) {
+            const float4 v = w4[e];
+            const int   i = 4*e;
+
+            acc = fmaf(v.x, x[i],     acc);
+            acc = fmaf(v.y, x[i + 1], acc);
+            acc = fmaf(v.z, x[i + 2], acc);
+            acc = fmaf(v.w, x[i + 3], acc);
+        }
+        for (int i = 4*(n/4) + lane; i < n; i += warp_size) {
+            acc = fmaf(((const float *) w)[i], x[i], acc);
+        }
+        return acc;
+    }
+};
+
+// four 16 bit values of a row as two float2
+template <ggml_type T>
+static __device__ __forceinline__ void tt_hc_unpack4(const uint2 v, float2 & a, float2 & b);
+
+template <>
+__device__ __forceinline__ void tt_hc_unpack4<GGML_TYPE_F16>(const uint2 v, float2 & a, float2 & b) {
+    a = __half22float2(*(const half2 *) &v.x);
+    b = __half22float2(*(const half2 *) &v.y);
+}
+
+template <>
+__device__ __forceinline__ void tt_hc_unpack4<GGML_TYPE_BF16>(const uint2 v, float2 & a, float2 & b) {
+    a = __bfloat1622float2(*(const nv_bfloat162 *) &v.x);
+    b = __bfloat1622float2(*(const nv_bfloat162 *) &v.y);
+}
+
+template <ggml_type T>
+struct tt_hc_w16 {
+    static __host__ __device__ __forceinline__ int row_bytes(int n) {
+        return 2*n;
+    }
+
+    static __host__ __device__ __forceinline__ int elem_offset(int n) {
+        return 2*n;
+    }
+
+    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
+        const uint2 * w4 = (const uint2 *) w;
+
+        float acc = 0.0f;
+
+        for (int e = lane; e < n/4; e += warp_size) {
+            const uint2 v = w4[e];
+            const int   i = 4*e;
+            float2 a, b;
+            tt_hc_unpack4<T>(v, a, b);
+
+            acc = fmaf(a.x, x[i],     acc);
+            acc = fmaf(a.y, x[i + 1], acc);
+            acc = fmaf(b.x, x[i + 2], acc);
+            acc = fmaf(b.y, x[i + 3], acc);
+        }
+        for (int i = 4*(n/4) + lane; i < n; i += warp_size) {
+            float v;
+            if constexpr (T == GGML_TYPE_F16) {
+                v = __half2float(((const half *) w)[i]);
+            } else {
+                v = __bfloat162float(((const nv_bfloat16 *) w)[i]);
+            }
+            acc = fmaf(v, x[i], acc);
+        }
+        return acc;
+    }
+};
+
+template <>
+struct tt_hc_w<GGML_TYPE_F16> : tt_hc_w16<GGML_TYPE_F16> {};
+template <>
+struct tt_hc_w<GGML_TYPE_BF16> : tt_hc_w16<GGML_TYPE_BF16> {};
+
+static __device__ __forceinline__ float tt_hc_sigmoid(float x) {
+    return 1.0f/(1.0f + expf(-x));
+}
+
+static __device__ __forceinline__ float tt_hc_silu(float x) {
+    return x/(1.0f + expf(-x));
+}
+
+template <ggml_type T>
+static __global__ void __launch_bounds__(CUDA_TT_HC_NWARPS*ggml_cuda_get_physical_warp_size())
+tt_hc_read_down(
+        const float * r,
+        const float * b,           // bo (BLOCK) or parts (PARTS)
+        const float * inj_prev,
+        const float * w,           // routing weights (PARTS)
+        const float * shared,
+        const float * sg,
+        const float * w_norm,
+        const char  * w_down,
+        float       * dst,
+        const int     mode,
+        const int     has_shared,
+        const int     d,
+        const int     hc,
+        const int     k,
+        const int     r_lo,
+        const int     r_inj,
+        const int     rows,
+        const int64_t n,
+        const int64_t inj_stride,  // floats between the tokens of inj_prev
+        const float   eps) {
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    extern __shared__ float xs[]; // hc*d: R', then xn
+    __shared__ float rs_s[CUDA_TT_HC_MAX_HC];
+    __shared__ float warp_sum[CUDA_TT_HC_MAX_HC][CUDA_TT_HC_NWARPS];
+
+    const int tid      = threadIdx.x;
+    const int nthreads = CUDA_TT_HC_NWARPS*warp_size;
+    const int warp     = tid / warp_size;
+    const int lane     = tid % warp_size;
+    const int t        = blockIdx.y;
+    const int my_row   = blockIdx.x*CUDA_TT_HC_NWARPS + warp;
+    const bool first   = blockIdx.x == 0;
+
+    const int     hcd      = hc*d;
+    const int     row_bytes = tt_hc_w<T>::row_bytes(hcd);
+
+    // the weights are constant, they can be read before the PDL wait
+    if (my_row < rows) {
+        const char * row = w_down + (size_t) my_row*row_bytes;
+        for (int off = 128*lane; off < row_bytes; off += 128*warp_size) {
+            ggml_cuda_prefetch_l2(row + off);
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+
+    // the output blocks
+    float * mixed = dst;
+    float * rp    = mixed + (size_t) d*n;
+    float * inj   = rp    + (size_t) hcd*n;
+    float * lo    = inj   + (size_t) hc*n;
+    float * rs    = lo    + (size_t) r_lo*n;
+
+    // R' = r + bo * 2*sigmoid(inj_prev/hc)
+    for (int s = 0; s < hc; ++s) {
+        const float gate = mode == GGML_TT_HC_NONE ? 0.0f
+            : 2.0f*tt_hc_sigmoid(inj_prev[s + t*inj_stride]/hc);
+
+        for (int c = tid; c < d; c += nthreads) {
+            const int i = c + s*d;
+
+            float v = r[i + (size_t) t*hcd];
+            if (mode == GGML_TT_HC_BLOCK) {
+                v += b[c + (size_t) t*d]*gate;
+            } else if (mode == GGML_TT_HC_PARTS) {
+                float bo = 0.0f;
+                for (int j = 0; j < k; ++j) {
+                    bo += w[j + (size_t) t*k]*b[c + j*d + (size_t) t*d*k];
+                }
+                if (has_shared) {
+                    bo += sg[t]*shared[c + (size_t) t*d];
+                }
+                v += bo*gate;
+            }
+            xs[i] = v;
+            if (first) {
+                rp[i + (size_t) t*hcd] = v;
+            }
+        }
+    }
+
+    // the norm of every stream: rs[s] = 1/sqrt(mean_c(R'^2) + eps)
+    float ss[CUDA_TT_HC_MAX_HC] = { 0.0f };
+    for (int s = 0; s < hc; ++s) {
+        for (int c = tid; c < d; c += nthreads) {
+            const float v = xs[c + s*d];
+            ss[s] = fmaf(v, v, ss[s]);
+        }
+        ss[s] = warp_reduce_sum<warp_size>(ss[s]);
+        if (lane == 0) {
+            warp_sum[s][warp] = ss[s];
+        }
+    }
+    __syncthreads();
+    if (tid < hc) {
+        float sum = 0.0f;
+        for (int i = 0; i < CUDA_TT_HC_NWARPS; ++i) {
+            sum += warp_sum[tid][i];
+        }
+        rs_s[tid] = 1.0f/sqrtf(sum/d + eps);
+        if (first) {
+            rs[tid + (size_t) t*hc] = rs_s[tid];
+        }
+    }
+    __syncthreads();
+
+    // xn[i] = R'[i] * rs[s] * w_norm[i]
+    for (int s = 0; s < hc; ++s) {
+        for (int i = tid; i < d; i += nthreads) {
+            const int j = i + s*d;
+            xs[j] *= rs_s[s]*w_norm[j];
+        }
+    }
+    __syncthreads();
+
+    // the rows of W_down: di[m] = sum_i w_down[m, i]*xn[i]
+    if (my_row >= rows) {
+        return;
+    }
+
+    float acc = tt_hc_w<T>::dot(w_down + (size_t) my_row*row_bytes, xs, hcd, lane, warp_size);
+    acc = warp_reduce_sum<warp_size>(acc);
+
+    ggml_cuda_pdl_lc();
+
+    if (lane == 0) {
+        if (my_row < r_lo) {
+            lo[my_row + (size_t) t*r_lo] = tt_hc_silu(acc/hc);
+        } else {
+            inj[my_row - r_lo + (size_t) t*hc] = acc;
+        }
+    }
+}
+
+template <ggml_type T>
+static __global__ void __launch_bounds__(CUDA_TT_HC_NWARPS*ggml_cuda_get_physical_warp_size())
+tt_hc_read_up(
+        const float * w_norm,
+        const char  * w_up,
+        float       * dst,
+        const int     d,
+        const int     hc,
+        const int     r_lo,
+        const int64_t n) {
+
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    extern __shared__ float lo_s[]; // a chunk of lo
+    __shared__ float rs_s[CUDA_TT_HC_MAX_HC];
+
+    const int tid   = threadIdx.x;
+    const int warp  = tid / warp_size;
+    const int lane  = tid % warp_size;
+    const int t     = blockIdx.y;
+    const int c     = blockIdx.x*CUDA_TT_HC_NWARPS + warp; // the column of this warp
+    const int hcd   = hc*d;
+    const int row_bytes = tt_hc_w<T>::row_bytes(r_lo);
+
+    // the weights are constant, they can be read before the PDL wait
+    if (c < d) {
+        for (int s = 0; s < hc; ++s) {
+            const char * row = w_up + (size_t) (c + s*d)*row_bytes;
+            for (int off = 128*lane; off < row_bytes; off += 128*warp_size) {
+                ggml_cuda_prefetch_l2(row + off);
+            }
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+
+    // the output blocks
+    float       * mixed = dst;
+    const float * rp    = mixed + (size_t) d*n;
+    const float * lo    = rp    + (size_t) hcd*n + (size_t) hc*n;
+    const float * rs    = lo    + (size_t) r_lo*n;
+
+    float part[CUDA_TT_HC_MAX_HC] = { 0.0f };
+
+    for (int l0 = 0; l0 < r_lo; l0 += CUDA_TT_HC_LO_CHUNK) {
+        const int ln = min(r_lo - l0, CUDA_TT_HC_LO_CHUNK);
+
+        __syncthreads(); // lo_s and rs_s are free to be written
+        for (int l = tid; l < ln; l += CUDA_TT_HC_NWARPS*warp_size) {
+            lo_s[l] = lo[l0 + l + (size_t) t*r_lo];
+        }
+        if (l0 == 0 && tid < hc) {
+            rs_s[tid] = rs[tid + (size_t) t*hc];
+        }
+        __syncthreads();
+
+        if (c < d) {
+            for (int s = 0; s < hc; ++s) {
+                const char * row = w_up + (size_t) (c + s*d)*row_bytes + tt_hc_w<T>::elem_offset(l0);
+                part[s] += tt_hc_w<T>::dot(row, lo_s, ln, lane, warp_size);
+            }
+        }
+    }
+
+    if (c >= d) {
+        return;
+    }
+
+    for (int s = 0; s < hc; ++s) {
+        part[s] = warp_reduce_sum<warp_size>(part[s]);
+    }
+
+    ggml_cuda_pdl_lc();
+
+    if (lane == 0) {
+        float acc = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            const int i = c + s*d;
+            const float xn = rp[i + (size_t) t*hcd]*rs_s[s]*w_norm[i];
+            acc += xn*tt_hc_sigmoid(part[s]);
+        }
+        mixed[c + (size_t) t*d] = acc/hc;
+    }
+}
+
+static bool tt_hc_w_type_ok(ggml_type type) {
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32;
+}
+
+bool ggml_cuda_tt_qwen4_hc_read_supported(const ggml_tensor * op) {
+    if (ggml_cuda_tt_op_disabled(GGML_TT_OP_QWEN4_HC_READ)) {
+        return false;
+    }
+
+    const int32_t mode = ggml_tt_get_param_i32(op, GGML_TT_PARAM_HR_MODE);
+    const int32_t r_inj = ggml_tt_get_param_i32(op, GGML_TT_PARAM_HR_R_INJ);
+
+    if (op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+        return false;
+    }
+
+    int idx = 0;
+    const ggml_tensor * r = op->src[idx++];
+    if (r == NULL || r->type != GGML_TYPE_F32 || !ggml_is_contiguous(r) || r->ne[3] != 1) {
+        return false;
+    }
+
+    const int64_t d  = r->ne[0];
+    const int64_t hc = r->ne[1];
+    const int64_t n  = r->ne[2];
+
+    // one CTA keeps R' of a token in shared memory
+    if (hc < 1 || hc > CUDA_TT_HC_MAX_HC || d < 1 || n < 1 || n > 8 || hc*d*4 > 32*1024 || (hc*d) % 4 != 0) {
+        return false;
+    }
+
+    const ggml_tensor * b = NULL;
+    const ggml_tensor * inj_prev = NULL;
+    const ggml_tensor * w = NULL;
+
+    if (mode == GGML_TT_HC_BLOCK) {
+        b        = op->src[idx++];
+        inj_prev = op->src[idx++];
+
+        if (b == NULL || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) ||
+            b->ne[0] != d || b->ne[1] != n || b->ne[2] != 1 || b->ne[3] != 1) {
+            return false;
+        }
+    } else if (mode == GGML_TT_HC_PARTS) {
+        b        = op->src[idx++];
+        inj_prev = op->src[idx++];
+        w        = op->src[idx++];
+
+        if (b == NULL || b->type != GGML_TYPE_F32 || !ggml_is_contiguous(b) ||
+            b->ne[0] != d || b->ne[2] != n || b->ne[3] != 1 || b->ne[1] < 1) {
+            return false;
+        }
+        if (w == NULL || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+            w->ne[0] != b->ne[1] || w->ne[1] != n || w->ne[2] != 1 || w->ne[3] != 1) {
+            return false;
+        }
+    } else if (mode != GGML_TT_HC_NONE) {
+        return false;
+    }
+
+    if (inj_prev != NULL) {
+        // only ne[0] has to be contiguous, the tokens may be strided
+        if (inj_prev->type != GGML_TYPE_F32 || inj_prev->nb[0] != sizeof(float) || inj_prev->nb[1] % sizeof(float) != 0 ||
+            inj_prev->ne[0] != hc || inj_prev->ne[1] != n || inj_prev->ne[2] != 1 || inj_prev->ne[3] != 1) {
+            return false;
+        }
+    } else if (mode != GGML_TT_HC_NONE) {
+        return false;
+    }
+
+    const ggml_tensor * w_norm = op->src[idx++];
+    const ggml_tensor * w_down = op->src[idx++];
+    const ggml_tensor * w_up   = op->src[idx++];
+
+    if (w_norm == NULL || w_norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_norm) || w_norm->ne[0] != d*hc) {
+        return false;
+    }
+    if (w_down == NULL || w_up == NULL || !tt_hc_w_type_ok(w_down->type) || !tt_hc_w_type_ok(w_up->type)) {
+        return false;
+    }
+    if (!ggml_is_contiguous(w_down) || !ggml_is_contiguous(w_up)) {
+        return false;
+    }
+    if (w_down->ne[0] != d*hc || w_up->ne[1] != d*hc) {
+        return false;
+    }
+
+    const int64_t r_lo = w_up->ne[0];
+    const int64_t rows = w_down->ne[1];
+
+    if (r_lo < 1 || rows != r_lo + r_inj || r_inj < 0 || r_inj > hc) {
+        return false;
+    }
+    // the rows are read as 4 elements at a time (16 B for F32, 8 B for F16 / BF16)
+    if (r_lo % 4 != 0 || (w_up->type == GGML_TYPE_Q8_0 && r_lo % QK8_0 != 0) ||
+        (w_down->type == GGML_TYPE_Q8_0 && (hc*d) % QK8_0 != 0)) {
+        return false;
+    }
+
+    const bool has_shared = (ggml_tt_get_param_i32(op, GGML_TT_PARAM_HR_FLAGS) & 1) != 0;
+    if (has_shared) {
+        if (mode != GGML_TT_HC_PARTS) {
+            return false;
+        }
+        const ggml_tensor * shared = op->src[idx++];
+        const ggml_tensor * sg     = op->src[idx++];
+
+        if (shared == NULL || sg == NULL || shared->type != GGML_TYPE_F32 || sg->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(shared) || !ggml_is_contiguous(sg) ||
+            shared->ne[0] != d || shared->ne[1] != n || shared->ne[2] != 1 || shared->ne[3] != 1 ||
+            sg->ne[0] != 1 || sg->ne[1] != n || sg->ne[2] != 1 || sg->ne[3] != 1) {
+            return false;
+        }
+    }
+
+    return op->ne[0] == d*n + hc*d*n + hc*n + r_lo*n + hc*n;
+}
+
+template <ggml_type T>
+static void tt_hc_read_launch_down(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * r, const ggml_tensor * b, const ggml_tensor * inj_prev, const ggml_tensor * w,
+        const ggml_tensor * shared, const ggml_tensor * sg, const ggml_tensor * w_norm, const ggml_tensor * w_down,
+        const int mode, const int has_shared, const int64_t d, const int64_t hc, const int64_t k, const int64_t r_lo,
+        const int64_t r_inj, const int64_t rows, const int64_t n, const float eps) {
+
+    const int device = ggml_cuda_get_device();
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int block_size = CUDA_TT_HC_NWARPS*warp_size;
+
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 block_nums((rows + CUDA_TT_HC_NWARPS - 1)/CUDA_TT_HC_NWARPS, n, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, d*hc*sizeof(float), ctx.stream());
+
+    ggml_cuda_kernel_launch(tt_hc_read_down<T>, launch_params,
+        (const float *) r->data,
+        b ? (const float *) b->data : nullptr,
+        inj_prev ? (const float *) inj_prev->data : nullptr,
+        w ? (const float *) w->data : nullptr,
+        shared ? (const float *) shared->data : nullptr,
+        sg ? (const float *) sg->data : nullptr,
+        (const float *) w_norm->data,
+        (const char *) w_down->data,
+        (float *) dst->data,
+        mode, has_shared,
+        (int) d, (int) hc, (int) k, (int) r_lo, (int) r_inj, (int) rows, n,
+        inj_prev ? inj_prev->nb[1]/sizeof(float) : 0, eps);
+}
+
+template <ggml_type T>
+static void tt_hc_read_launch_up(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * w_norm, const ggml_tensor * w_up,
+        const int64_t d, const int64_t hc, const int64_t r_lo, const int64_t n) {
+
+    const int device = ggml_cuda_get_device();
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const int block_size = CUDA_TT_HC_NWARPS*warp_size;
+
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 block_nums((d + CUDA_TT_HC_NWARPS - 1)/CUDA_TT_HC_NWARPS, n, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, CUDA_TT_HC_LO_CHUNK*sizeof(float), ctx.stream());
+
+    ggml_cuda_kernel_launch(tt_hc_read_up<T>, launch_params,
+        (const float *) w_norm->data,
+        (const char *) w_up->data,
+        (float *) dst->data,
+        (int) d, (int) hc, (int) r_lo, n);
+}
+
+void ggml_cuda_tt_qwen4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const int32_t mode       = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HR_MODE);
+    const int32_t has_shared = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HR_FLAGS) & 1;
+    const int32_t r_inj      = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HR_R_INJ);
+    const float   eps        = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_HR_EPS);
+
+    GGML_ASSERT(ggml_cuda_tt_qwen4_hc_read_supported(dst));
+
+    int idx = 0;
+    const ggml_tensor * r        = dst->src[idx++];
+    const ggml_tensor * b        = nullptr;
+    const ggml_tensor * inj_prev = nullptr;
+    const ggml_tensor * w        = nullptr;
+    if (mode != GGML_TT_HC_NONE) {
+        b        = dst->src[idx++];
+        inj_prev = dst->src[idx++];
+        if (mode == GGML_TT_HC_PARTS) {
+            w = dst->src[idx++];
+        }
+    }
+    const ggml_tensor * w_norm = dst->src[idx++];
+    const ggml_tensor * w_down = dst->src[idx++];
+    const ggml_tensor * w_up   = dst->src[idx++];
+    const ggml_tensor * shared = nullptr;
+    const ggml_tensor * sg     = nullptr;
+    if (has_shared) {
+        shared = dst->src[idx++];
+        sg     = dst->src[idx++];
+    }
+
+    const int64_t d    = r->ne[0];
+    const int64_t hc   = r->ne[1];
+    const int64_t n    = r->ne[2];
+    const int64_t k    = w ? w->ne[0] : 0;
+    const int64_t r_lo = w_up->ne[0];
+    const int64_t rows = w_down->ne[1];
+
+    switch (w_down->type) {
+        case GGML_TYPE_Q8_0:
+            tt_hc_read_launch_down<GGML_TYPE_Q8_0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        case GGML_TYPE_BF16:
+            tt_hc_read_launch_down<GGML_TYPE_BF16>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        case GGML_TYPE_F16:
+            tt_hc_read_launch_down<GGML_TYPE_F16>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        case GGML_TYPE_F32:
+            tt_hc_read_launch_down<GGML_TYPE_F32>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        default:
+            GGML_ABORT("tt_qwen4_hc_read: unsupported weight type %s\n", ggml_type_name(w_down->type));
+    }
+
+    switch (w_up->type) {
+        case GGML_TYPE_Q8_0:
+            tt_hc_read_launch_up<GGML_TYPE_Q8_0>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        case GGML_TYPE_BF16:
+            tt_hc_read_launch_up<GGML_TYPE_BF16>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        case GGML_TYPE_F16:
+            tt_hc_read_launch_up<GGML_TYPE_F16>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        case GGML_TYPE_F32:
+            tt_hc_read_launch_up<GGML_TYPE_F32>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        default:
+            GGML_ABORT("tt_qwen4_hc_read: unsupported weight type %s\n", ggml_type_name(w_up->type));
+    }
+}

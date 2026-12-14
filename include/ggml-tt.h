@@ -24,6 +24,7 @@ extern "C" {
 
 #define GGML_TT_OP_DYN_CONV2     "tt_dyn_conv2"
 #define GGML_TT_OP_CANDIDATE_PATH "tt_candidate_path"
+#define GGML_TT_OP_QWEN4_HC_READ "tt_qwen4_hc_read"
 
 // parameter slots: op_params[GGML_INTERNAL_OP_PARAMS + slot]
 //
@@ -34,6 +35,10 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_HALF    = 1, // tt_dyn_conv2: 0 = prepare half, 1 = finalize half
     GGML_TT_PARAM_MODE    = 2, // tt_dyn_conv2: 0 = set, 1 = add
     GGML_TT_PARAM_SEG_LEN = 3, // tt_dyn_conv2: rows per segment, 0 = the whole block is one segment
+    GGML_TT_PARAM_HR_MODE  = 0, // tt_qwen4_hc_read: enum ggml_tt_hc_mode
+    GGML_TT_PARAM_HR_FLAGS = 1, // tt_qwen4_hc_read: bit 0 = the shared expert is present
+    GGML_TT_PARAM_HR_R_INJ = 2, // tt_qwen4_hc_read: r_inj
+    GGML_TT_PARAM_HR_EPS   = 3, // tt_qwen4_hc_read: eps (f32 bits)
     GGML_TT_PARAM_N_SLOTS = 8, // number of int32 slots available
 };
 
@@ -53,6 +58,18 @@ static inline void ggml_tt_set_param_i32(struct ggml_tensor * t, enum ggml_tt_pa
 static inline int32_t ggml_tt_get_param_i32(const struct ggml_tensor * t, enum ggml_tt_param_slot slot) {
     GGML_ASSERT((int) slot < GGML_TT_PARAM_N_SLOTS);
     int32_t v;
+    memcpy(&v, &t->op_params[GGML_INTERNAL_OP_PARAMS + (int) slot], sizeof(v));
+    return v;
+}
+
+static inline void ggml_tt_set_param_f32(struct ggml_tensor * t, enum ggml_tt_param_slot slot, float v) {
+    GGML_ASSERT((int) slot < GGML_TT_PARAM_N_SLOTS);
+    memcpy(&t->op_params[GGML_INTERNAL_OP_PARAMS + (int) slot], &v, sizeof(v));
+}
+
+static inline float ggml_tt_get_param_f32(const struct ggml_tensor * t, enum ggml_tt_param_slot slot) {
+    GGML_ASSERT((int) slot < GGML_TT_PARAM_N_SLOTS);
+    float v;
     memcpy(&v, &t->op_params[GGML_INTERNAL_OP_PARAMS + (int) slot], sizeof(v));
     return v;
 }
@@ -158,6 +175,123 @@ static inline struct ggml_tensor * ggml_tt_candidate_path(
     return ggml_custom_4d(
             ctx, GGML_TYPE_F32, P, 2, 1, 1,
             args, 6, NULL, 1, ggml_tt_op_id(GGML_TT_OP_CANDIDATE_PATH));
+}
+
+// tt_qwen4_hc_read: the read side of the hyper connection head of qwen4exp
+// (designs/private-ops.md §3.2 O1).
+//
+//   r        [d, hc, n]         F32   the residual streams
+//   b        see mode           F32   BLOCK: bo [d, n], the output of the block
+//                                       PARTS: parts [d, k, n], the outputs of the routed experts
+//                                       NONE: NULL
+//   inj_prev [hc, n]            F32   the injection of the previous read (may be a strided view,
+//                                      only ne[0] has to be contiguous), NONE: NULL
+//   w        [k, n]             F32   the routing weights (PARTS)
+//   shared   [d, n]             F32   the output of the shared expert (PARTS, optional)
+//   sg       [1, n]             F32   the gate of the shared expert (PARTS, optional)
+//   w_norm   [d*hc]             F32   the norm weight, the position i = c + s*d belongs to stream s
+//   w_down   [hc*d, r_lo+r_inj] Q8_0 / BF16 / F16 / F32
+//   w_up     [r_lo, hc*d]       Q8_0 / BF16 / F16 / F32
+//
+// per token (s = stream, c = channel, j = expert, l = 0..r_lo-1, q = 0..r_inj-1):
+//
+//   bo[c]     = sum_j w[j]*parts[c, j] (+ sg*shared[c])           (PARTS)
+//   R'[c, s]  = r[c, s] + bo[c] * 2*sigmoid(inj_prev[s]/hc)
+//   rs[s]     = 1 / sqrt(mean_c(R'[c, s]^2) + eps)
+//   xn[i]     = R'[c, s] * rs[s] * w_norm[i],  i = c + s*d
+//   di[m]     = sum_i w_down[m, i] * xn[i]
+//   lo[l]     = silu(di[l] / hc)
+//   inj[q]    = di[r_lo + q]                                       (written as inj_out[q])
+//   gate[c,s] = sum_l w_up[i, l] * lo[l],  i = c + s*d
+//   mixed[c]  = (1/hc) * sum_s xn[c, s] * sigmoid(gate[c, s])
+//
+// the output is one flat F32 tensor, per token t the blocks are
+//
+//   [ mixed d*n | r' hc*d*n | inj hc*n | lo r_lo*n | rs hc*n ]
+//
+//   mixed[t*d + c]   r'[t*hc*d + c + s*d]   inj[t*hc + q]   lo[t*r_lo + l]   rs[t*hc + s]
+//
+// r_inj <= hc, the injection is one value per stream. Every token is independent, the result
+// does not depend on n.
+
+enum ggml_tt_hc_mode { GGML_TT_HC_NONE = 0, GGML_TT_HC_BLOCK = 1, GGML_TT_HC_PARTS = 2 };
+
+static inline struct ggml_tensor * ggml_tt_qwen4_hc_read(
+        struct ggml_context *     ctx,
+        struct ggml_tensor *      r,
+        struct ggml_tensor *      b,
+        struct ggml_tensor *      inj_prev,
+        struct ggml_tensor *      w,
+        struct ggml_tensor *      shared,
+        struct ggml_tensor *      sg,
+        struct ggml_tensor *      w_norm,
+        struct ggml_tensor *      w_down,
+        struct ggml_tensor *      w_up,
+        int32_t                   r_inj,
+        float                     eps,
+        enum ggml_tt_hc_mode      mode) {
+
+    GGML_ASSERT(r != NULL && w_norm != NULL && w_down != NULL && w_up != NULL);
+    GGML_ASSERT(mode == GGML_TT_HC_NONE || mode == GGML_TT_HC_BLOCK || mode == GGML_TT_HC_PARTS);
+    GGML_ASSERT(r_inj >= 0 && r_inj <= r->ne[1]);
+    GGML_ASSERT(r->type == GGML_TYPE_F32 && w_norm->type == GGML_TYPE_F32 && r->ne[3] == 1);
+    GGML_ASSERT(w_norm->ne[0] == r->ne[0]*r->ne[1]);
+
+    const int64_t d    = r->ne[0];
+    const int64_t hc   = r->ne[1];
+    const int64_t r_lo = w_up->ne[0];
+
+    GGML_ASSERT(w_down->ne[0] == d*hc && w_down->ne[1] == r_lo + r_inj);
+    GGML_ASSERT(w_up->ne[1] == d*hc);
+
+    const bool has_shared = shared != NULL;
+    GGML_ASSERT((shared == NULL) == (sg == NULL));
+    GGML_ASSERT(has_shared ? mode == GGML_TT_HC_PARTS : true);
+
+    // the inputs are packed by mode, there are no NULL holes
+    struct ggml_tensor * args[9] = { 0 };
+    int n_args = 0;
+
+    args[n_args++] = r;
+    if (mode == GGML_TT_HC_BLOCK) {
+        GGML_ASSERT(b != NULL && inj_prev != NULL && b->type == GGML_TYPE_F32);
+        GGML_ASSERT(b->ne[0] == d && b->ne[1] == r->ne[2] && b->ne[2] == 1 && b->ne[3] == 1);
+        args[n_args++] = b;
+        args[n_args++] = inj_prev;
+    } else if (mode == GGML_TT_HC_PARTS) {
+        GGML_ASSERT(b != NULL && inj_prev != NULL && w != NULL);
+        GGML_ASSERT(b->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+        GGML_ASSERT(b->ne[0] == d && b->ne[2] == r->ne[2] && b->ne[3] == 1);
+        GGML_ASSERT(w->ne[0] == b->ne[1] && w->ne[1] == r->ne[2] && w->ne[2] == 1 && w->ne[3] == 1);
+        if (has_shared) {
+            GGML_ASSERT(shared->type == GGML_TYPE_F32 && sg->type == GGML_TYPE_F32);
+            GGML_ASSERT(shared->ne[0] == d && shared->ne[1] == r->ne[2] && shared->ne[2] == 1 && shared->ne[3] == 1);
+            GGML_ASSERT(sg->ne[0] == 1 && sg->ne[1] == r->ne[2] && sg->ne[2] == 1 && sg->ne[3] == 1);
+        }
+        args[n_args++] = b;
+        args[n_args++] = inj_prev;
+        args[n_args++] = w;
+    }
+    args[n_args++] = w_norm;
+    args[n_args++] = w_down;
+    args[n_args++] = w_up;
+    if (has_shared) {
+        args[n_args++] = shared;
+        args[n_args++] = sg;
+    }
+
+    const int64_t n = r->ne[2];
+
+    struct ggml_tensor * out = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, d*n + hc*d*n + hc*n + r_lo*n + hc*n, 1, 1, 1,
+            args, n_args, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_QWEN4_HC_READ));
+
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_HR_MODE,  (int32_t) mode);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_HR_FLAGS, has_shared ? 1 : 0);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_HR_R_INJ, r_inj);
+    ggml_tt_set_param_f32(out, GGML_TT_PARAM_HR_EPS, eps);
+
+    return out;
 }
 
 #ifdef __cplusplus

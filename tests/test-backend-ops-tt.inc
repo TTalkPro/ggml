@@ -113,6 +113,89 @@ struct test_tt_candidate_path : public test_case {
     }
 };
 
+
+// tt_qwen4_hc_read: the fused hyper-connection read of Qwen4
+struct test_tt_qwen4_hc_read : public test_case {
+    const int64_t   d;       // stream dimension
+    const int64_t   hc;      // hyper connections
+    const int64_t   r_lo;    // the low-rank FFN dimension
+    const int64_t   r_inj;   // the injection rows
+    const int64_t   n;       // tokens
+    const int64_t   k;       // number of parts
+    const ggml_type wt_down; // W_down type
+    const ggml_type wt_up;   // W_up type
+    const int64_t   mode;    // enum ggml_tt_hc_mode
+    const bool      shared;  // PARTS + shared expert
+
+    std::string vars() override {
+        return VARS_TO_STR9(d, hc, r_lo, r_inj, n, wt_down, wt_up, mode, shared);
+    }
+
+    test_tt_qwen4_hc_read(int64_t d = 2048, int64_t hc = 4, int64_t r_lo = 256, int64_t r_inj = 0,
+                          int64_t n = 1, int64_t k = 8, ggml_type wt_down = GGML_TYPE_BF16,
+                          ggml_type wt_up = GGML_TYPE_BF16, int64_t mode = GGML_TT_HC_NONE,
+                          bool shared = false)
+        : d(d), hc(hc), r_lo(r_lo), r_inj(r_inj), n(n), k(k), wt_down(wt_down), wt_up(wt_up),
+          mode(mode), shared(shared) {}
+
+    double max_nmse_err() override {
+        return 1e-5;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * r = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, hc, n);
+        ggml_set_name(r, "r");
+
+        ggml_tensor * b        = nullptr;
+        ggml_tensor * inj_prev = nullptr;
+        ggml_tensor * w        = nullptr;
+        ggml_tensor * shared   = nullptr;
+        ggml_tensor * sg       = nullptr;
+
+        if (mode != GGML_TT_HC_NONE) {
+            if (mode == GGML_TT_HC_BLOCK) {
+                b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n);
+                ggml_set_name(b, "b");
+            } else {
+                b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, k, n);
+                ggml_set_name(b, "b");
+                w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+                ggml_set_name(w, "w");
+            }
+
+            // use a strided view in half of the cases
+            const bool strided = (n > 1) && ((d + n + r_lo) % 2 == 0);
+            if (strided) {
+                ggml_tensor * inj_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*hc, n);
+                ggml_set_name(inj_full, "inj_full");
+                inj_prev = ggml_view_2d(ctx, inj_full, hc, n, inj_full->nb[1], 0);
+                ggml_set_name(inj_prev, "inj_prev");
+            } else {
+                inj_prev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n);
+                ggml_set_name(inj_prev, "inj_prev");
+            }
+        }
+
+        if (shared) {
+            shared = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, n);
+            sg     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n);
+            ggml_set_name(shared, "shared");
+            ggml_set_name(sg, "sg");
+        }
+
+        ggml_tensor * w_norm = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d*hc);
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, wt_down, d*hc, r_lo + r_inj);
+        ggml_tensor * w_up   = ggml_new_tensor_2d(ctx, wt_up, r_lo, d*hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_set_name(w_down, "w_down");
+        ggml_set_name(w_up, "w_up");
+
+        return ggml_tt_qwen4_hc_read(ctx, r, b, inj_prev, w, shared, sg,
+            w_norm, w_down, w_up, r_inj, 1e-5f,
+            (enum ggml_tt_hc_mode) mode);
+    }
+};
+
 static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t half = 0; half < 2; half++) {
         for (int64_t mode = 0; mode < 2; mode++) {
@@ -138,6 +221,29 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_tt_candidate_path(16,   32,  4, 2, type, neg));
         }
     }
+
+    // full size, mixed weight types and token counts
+    for (int64_t mode : {GGML_TT_HC_NONE, GGML_TT_HC_BLOCK, GGML_TT_HC_PARTS}) {
+        for (ggml_type wt_down : {GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}) {
+            for (ggml_type wt_up : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+                for (int64_t n : {1, 5}) {
+                    test_cases.emplace_back(new test_tt_qwen4_hc_read(
+                        2048, 4, 256, 4, n, 8, wt_down, wt_up, mode,
+                        mode == GGML_TT_HC_PARTS && n == 5));
+                }
+            }
+        }
+    }
+
+    // small dimensions, both injection extremes, weighted parts
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(96, 2, 32, 0, 2, 4, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TT_HC_BLOCK));
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(96, 2, 32, 2, 2, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TT_HC_PARTS));
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(96, 8, 32, 8, 8, 6, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TT_HC_PARTS, true));
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(2048, 4, 256, 4, 8, 3, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TT_HC_BLOCK));
+
+    // r_lo > the shared memory chunk of lo (2048), the W_up rows are read in several passes
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(2048, 4, 4096, 4, 2, 8, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TT_HC_BLOCK));
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(2048, 4, 2560, 0, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TT_HC_NONE));
 }
 
 #endif // GGML_TEST_BACKEND_OPS_TT_INC

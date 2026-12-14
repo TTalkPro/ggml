@@ -1,7 +1,9 @@
 #include "tt-ops.h"
 
 #include "ggml-tt.h"
+#include "ggml-quants.h"
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -185,4 +187,177 @@ void ggml_compute_forward_tt_candidate_path(
 
         prev = cand_d[best_k + p*K];
     }
+}
+
+// ggml_compute_forward_tt_qwen4_hc_read
+
+static inline float ggml_tt_sigmoid(float x) {
+    return 1.0f/(1.0f + expf(-x));
+}
+
+static inline float ggml_tt_silu(float x) {
+    return x/(1.0f + expf(-x));
+}
+
+// one row of a weight matrix as f32
+static void ggml_tt_row_to_float(const void * row, ggml_type type, float * dst, int64_t n) {
+    switch (type) {
+        case GGML_TYPE_F32:
+            memcpy(dst, row, n*sizeof(float));
+            break;
+        case GGML_TYPE_F16:
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) row, dst, n);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) row, dst, n);
+            break;
+        case GGML_TYPE_Q8_0:
+            dequantize_row_q8_0((const block_q8_0 *) row, dst, n);
+            break;
+        default:
+            GGML_ABORT("tt_qwen4_hc_read: unsupported weight type %s\n", ggml_type_name(type));
+    }
+}
+
+void ggml_compute_forward_tt_qwen4_hc_read(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const int32_t mode = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HR_MODE);
+    const int32_t flags = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HR_FLAGS);
+    const int32_t r_inj = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HR_R_INJ);
+    const float   eps = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_HR_EPS);
+    const bool    has_shared = (flags & 1) != 0;
+
+    GGML_ASSERT(mode == GGML_TT_HC_NONE || mode == GGML_TT_HC_BLOCK || mode == GGML_TT_HC_PARTS);
+
+    int idx = 0;
+    const struct ggml_tensor * r        = dst->src[idx++];
+    const struct ggml_tensor * b        = NULL;       // bo or parts
+    const struct ggml_tensor * inj_prev = NULL;
+    const struct ggml_tensor * w        = NULL;
+    if (mode != GGML_TT_HC_NONE) {
+        b        = dst->src[idx++];
+        inj_prev = dst->src[idx++];
+        if (mode == GGML_TT_HC_PARTS) {
+            w = dst->src[idx++];
+        }
+    }
+    const struct ggml_tensor * w_norm = dst->src[idx++];
+    const struct ggml_tensor * w_down = dst->src[idx++];
+    const struct ggml_tensor * w_up   = dst->src[idx++];
+    const struct ggml_tensor * shared = has_shared ? dst->src[idx++] : NULL;
+    const struct ggml_tensor * sg     = has_shared ? dst->src[idx++] : NULL;
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+    GGML_ASSERT(r->type == GGML_TYPE_F32 && ggml_is_contiguous(r) && r->ne[3] == 1);
+    GGML_ASSERT(w_norm->type == GGML_TYPE_F32 && ggml_is_contiguous(w_norm));
+    GGML_ASSERT(ggml_is_contiguous(w_down) && ggml_is_contiguous(w_up));
+    GGML_ASSERT(b == NULL || (b->type == GGML_TYPE_F32 && ggml_is_contiguous(b)));
+    GGML_ASSERT(w == NULL || (w->type == GGML_TYPE_F32 && ggml_is_contiguous(w)));
+    GGML_ASSERT(inj_prev == NULL || (inj_prev->type == GGML_TYPE_F32 && inj_prev->nb[0] == sizeof(float)));
+
+    const int64_t d    = r->ne[0];
+    const int64_t hc   = r->ne[1];
+    const int64_t n    = r->ne[2];
+    const int64_t k    = w ? w->ne[0] : 0;
+    const int64_t r_lo = w_up->ne[0];
+    const int64_t rows = w_down->ne[1];
+
+    GGML_ASSERT(w_down->ne[0] == d*hc && rows == r_lo + r_inj && w_up->ne[1] == d*hc);
+    GGML_ASSERT(r_inj >= 0 && r_inj <= hc);
+    GGML_ASSERT(inj_prev == NULL || (inj_prev->ne[0] == hc && inj_prev->ne[1] == n && inj_prev->ne[2] == 1 && inj_prev->ne[3] == 1));
+    GGML_ASSERT(w_norm->ne[0] == d*hc);
+    GGML_ASSERT(dst->ne[0] == d*n + hc*d*n + hc*n + r_lo*n + hc*n);
+
+    const float *   r_d        = (const float *) r->data;
+    const float *   b_d        = b ? (const float *) b->data : NULL;
+    const float *   w_d        = w ? (const float *) w->data : NULL;
+    const float *   shared_d   = shared ? (const float *) shared->data : NULL;
+    const float *   sg_d       = sg ? (const float *) sg->data : NULL;
+    const float *   w_norm_d   = (const float *) w_norm->data;
+    const int64_t   inj_stride = inj_prev ? inj_prev->nb[1]/sizeof(float) : 0;
+    float *         dst_d      = (float *) dst->data;
+
+    // the output blocks
+    float * mixed_d = dst_d;
+    float * rp_d    = mixed_d + d*n;
+    float * inj_d   = rp_d + hc*d*n;
+    float * lo_d    = inj_d + hc*n;
+    float * rs_d    = lo_d + r_lo*n;
+
+    // the tokens are independent, they are split over the threads
+    std::vector<float> rp(d*hc), xn(d*hc), lo(r_lo > 0 ? r_lo : 1), wrow(std::max(d*hc, r_lo));
+
+    for (int64_t t = params->ith; t < n; t += params->nth) {
+        // R'
+        for (int64_t s = 0; s < hc; s++) {
+            const float gate = mode == GGML_TT_HC_NONE ? 0.0f
+                : 2.0f*ggml_tt_sigmoid(inj_prev ? ((const float *) inj_prev->data)[s + t*inj_stride]/hc : 0.0f);
+            for (int64_t c = 0; c < d; c++) {
+                const int64_t i = c + s*d;
+                float v = r_d[i + t*d*hc];
+                if (mode == GGML_TT_HC_BLOCK) {
+                    v += b_d[c + t*d]*gate;
+                } else if (mode == GGML_TT_HC_PARTS) {
+                    float sum = 0.0f;
+                    for (int64_t j = 0; j < k; j++) {
+                        sum += w_d[j + t*k]*b_d[c + j*d + t*d*k];
+                    }
+                    if (has_shared) {
+                        sum += sg_d[t]*shared_d[c + t*d];
+                    }
+                    v += sum*gate;
+                }
+                rp[i] = v;
+            }
+        }
+        memcpy(rp_d + t*d*hc, rp.data(), d*hc*sizeof(float));
+
+        // the norm of every stream and xn
+        for (int64_t s = 0; s < hc; s++) {
+            float sum = 0.0f;
+            for (int64_t c = 0; c < d; c++) {
+                const float v = rp[c + s*d];
+                sum += v*v;
+            }
+            const float rss = 1.0f/sqrtf(sum/d + eps);
+            rs_d[s + t*hc] = rss;
+            for (int64_t c = 0; c < d; c++) {
+                const int64_t i = c + s*d;
+                xn[i] = rp[i]*rss*w_norm_d[i];
+            }
+        }
+
+        // W_down: lo and inj
+        for (int64_t m = 0; m < rows; m++) {
+            ggml_tt_row_to_float((const char *) w_down->data + m*w_down->nb[1], w_down->type, wrow.data(), d*hc);
+            float di = 0.0f;
+            for (int64_t i = 0; i < d*hc; i++) {
+                di += wrow[i]*xn[i];
+            }
+            if (m < r_lo) {
+                lo[m] = ggml_tt_silu(di/hc);
+                lo_d[m + t*r_lo] = lo[m];
+            } else {
+                inj_d[m - r_lo + t*hc] = di;
+            }
+        }
+
+        // W_up and the gated mix
+        for (int64_t c = 0; c < d; c++) {
+            float acc = 0.0f;
+            for (int64_t s = 0; s < hc; s++) {
+                const int64_t i = c + s*d;
+                ggml_tt_row_to_float((const char *) w_up->data + i*w_up->nb[1], w_up->type, wrow.data(), r_lo);
+                float gate = 0.0f;
+                for (int64_t l = 0; l < r_lo; l++) {
+                    gate += wrow[l]*lo[l];
+                }
+                acc += xn[i]*ggml_tt_sigmoid(gate);
+            }
+            mixed_d[c + t*d] = acc/hc;
+        }
+    }
+
 }
