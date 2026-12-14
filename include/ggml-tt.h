@@ -26,6 +26,7 @@ extern "C" {
 #define GGML_TT_OP_CANDIDATE_PATH "tt_candidate_path"
 #define GGML_TT_OP_QWEN4_HC_READ "tt_qwen4_hc_read"
 #define GGML_TT_OP_Q8_HEAD_SCREEN "tt_q8_head_screen"
+#define GGML_TT_OP_GDN_STEP      "tt_gdn_step"
 
 // parameter slots: op_params[GGML_INTERNAL_OP_PARAMS + slot]
 //
@@ -42,6 +43,14 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_HR_EPS   = 3, // tt_qwen4_hc_read: eps (f32 bits)
     GGML_TT_PARAM_HS_N_IN  = 0, // tt_q8_head_screen: the input dimension
     GGML_TT_PARAM_HS_FLAGS = 1, // tt_q8_head_screen: bit 0 = the log-sum-exp row
+    GGML_TT_PARAM_GDN_HK      = 0, // tt_gdn_step: the number of q/k heads
+    GGML_TT_PARAM_GDN_HV      = 1, // tt_gdn_step: the number of v heads
+    GGML_TT_PARAM_GDN_KD      = 2, // tt_gdn_step: the q/k head size
+    GGML_TT_PARAM_GDN_CONV_K  = 3, // tt_gdn_step: the conv kernel length
+    GGML_TT_PARAM_GDN_EPS_L2  = 4, // tt_gdn_step: the l2 norm eps (f32 bits)
+    GGML_TT_PARAM_GDN_EPS_NORM  = 5, // tt_gdn_step: the output rmsnorm eps (f32 bits)
+    GGML_TT_PARAM_GDN_GATE    = 6, // tt_gdn_step: 0 = sigmoid gate, 1 = silu gate
+    GGML_TT_PARAM_GDN_MODE    = 7, // tt_gdn_step: 0 = inplace states, 1 = read-only states
     GGML_TT_PARAM_MOE_RING    = 0, // tt_moe_*: the ring sequence number
     GGML_TT_PARAM_MOE_FLAGS   = 1, // tt_moe_*: operation flags
     GGML_TT_PARAM_MOE_LAYER   = 2, // tt_moe_*: the layer
@@ -350,6 +359,98 @@ static inline struct ggml_tensor * ggml_tt_q8_head_screen(
 
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_HS_N_IN,  (int32_t) n_in);
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_HS_FLAGS, flags);
+
+    return out;
+}
+
+// tt_gdn_step: the fused GDN single step (S-69 K5)
+//
+// One node runs the whole qwen4exp GDN decode step for one sequence and T <= 8 tokens:
+// the causal conv of q/k/v, the SiLU activations, the q/k l2 norm, the gated delta net
+// recursion and the gated rmsnorm of the output.
+//
+//   qkvz      [conv_dim + hv*vd, T] F32, conv_dim = 2*hk*kd + hv*vd
+//             rows [0, hk*kd) = q, [hk*kd, 2*hk*kd) = k, [2*hk*kd, conv_dim) = v,
+//             the rest = z (the gate, not convolved)
+//   ba        [2*hv, T] F32: rows [0, hv) = beta, [hv, 2*hv) = alpha
+//   conv_w    [conv_k, conv_dim] F32, row l is the input conv_k-1-l tokens back,
+//             row conv_k-1 is the current token
+//   consts    [2*hv + vd] F32: dt_bias [hv], a [hv] (= -exp(A_log), preloaded),
+//             norm_w [vd]
+//   conv_state [(conv_k-1)*conv_dim] F32: the inputs of the conv_k-1 tokens before the
+//             window, oldest first (state slot l pairs with conv_w row l). In inplace
+//             mode it is updated in place, in window mode it is read-only.
+//   ssm_state [vd, vd, hv] F32: element (i, j, h) = S_h[i][j], i = key dim, j = value
+//             dim. Inplace / read-only like conv_state.
+//   pend      [conv_dim + hv*vd + 2*hv, n_pend] F32, inplace mode only: qkvz rows then
+//             beta rows then alpha rows of the tokens to replay before the window
+//   n_rep     [1] I32, inplace mode only: how many pending rows to replay
+//
+// result [hv*vd, T] F32, row h*vd + j:
+//   g_h     = softplus(alpha + dt_bias_h) * a_h                      (the scalar gate)
+//   S      := exp(g_h) * S;  delta = (v - S@k) * beta_h;  S += k delta^T
+//   o       = (S@q) / sqrt(vd)
+//   out     = rmsnorm_vd(o, eps_norm) * norm_w * gate(z_h)
+// with k = l2(silu(conv(k))), q = l2(silu(conv(q))), v = silu(conv(v)).
+
+static inline struct ggml_tensor * ggml_tt_gdn_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor * qkvz,
+        struct ggml_tensor * ba,
+        struct ggml_tensor * conv_w,
+        struct ggml_tensor * consts,
+        struct ggml_tensor * conv_state,
+        struct ggml_tensor * ssm_state,
+        struct ggml_tensor * pend,
+        struct ggml_tensor * n_rep,
+        int32_t hk, int32_t hv, int32_t kd, int32_t vd, int32_t conv_k,
+        float eps_l2, float eps_norm, int32_t gate, int32_t mode) {
+
+    GGML_ASSERT(qkvz != NULL && ba != NULL && conv_w != NULL && consts != NULL);
+    GGML_ASSERT(conv_state != NULL && ssm_state != NULL);
+    GGML_ASSERT(qkvz->type == GGML_TYPE_F32 && ba->type == GGML_TYPE_F32);
+    GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && consts->type == GGML_TYPE_F32);
+    GGML_ASSERT(conv_state->type == GGML_TYPE_F32 && ssm_state->type == GGML_TYPE_F32);
+    GGML_ASSERT(hk > 0 && hv > 0 && kd > 0 && conv_k > 1);
+    GGML_ASSERT(hv % hk == 0);
+    GGML_ASSERT(hv >= hk);
+    GGML_ASSERT(gate == 0 || gate == 1);
+    GGML_ASSERT(mode == 0 || mode == 1);
+    GGML_ASSERT((pend == NULL) == (n_rep == NULL));
+
+    const int64_t conv_dim = 2*(int64_t) hk*kd + (int64_t) hv*vd;
+    const int64_t t        = qkvz->ne[1];
+
+    GGML_ASSERT(vd > 0 && t >= 1);
+    GGML_ASSERT(qkvz->ne[0] == conv_dim + (int64_t) hv*vd && qkvz->ne[2] == 1 && qkvz->ne[3] == 1);
+    GGML_ASSERT(ba->ne[0] == 2*(int64_t) hv && ba->ne[1] == t && ba->ne[2] == 1 && ba->ne[3] == 1);
+    GGML_ASSERT(conv_w->ne[0] == conv_dim && conv_w->ne[1] == conv_k);
+    GGML_ASSERT(consts->ne[0] == 2*(int64_t) hv + vd && consts->ne[1] == 1);
+    GGML_ASSERT(conv_state->ne[0] == (conv_k - 1)*conv_dim && conv_state->ne[1] == 1);
+    GGML_ASSERT(ssm_state->ne[0] == vd && ssm_state->ne[1] == vd &&
+                ssm_state->ne[2] == hv && ssm_state->ne[3] == 1);
+    if (pend != NULL) {
+        GGML_ASSERT(mode == 0);
+        GGML_ASSERT(n_rep->type == GGML_TYPE_I32 && n_rep->ne[0] == 1 && n_rep->ne[1] == 1);
+        GGML_ASSERT(pend->ne[0] == conv_dim + (int64_t) hv*vd + 2*(int64_t) hv);
+        GGML_ASSERT(pend->ne[1] >= 1 && pend->ne[2] == 1 && pend->ne[3] == 1);
+    }
+
+    struct ggml_tensor * args[8] = { qkvz, ba, conv_w, consts, conv_state, ssm_state, pend, n_rep };
+    const int n_args = 6 + (pend != NULL ? 2 : 0);
+
+    struct ggml_tensor * out = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, (int64_t) hv*vd, t, 1, 1,
+            args, n_args, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_GDN_STEP));
+
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_HK,     hk);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_HV,     hv);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_KD,     kd);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_CONV_K, conv_k);
+    ggml_tt_set_param_f32(out, GGML_TT_PARAM_GDN_EPS_L2,  eps_l2);
+    ggml_tt_set_param_f32(out, GGML_TT_PARAM_GDN_EPS_NORM, eps_norm);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_GATE,   gate);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_MODE,   mode);
 
     return out;
 }

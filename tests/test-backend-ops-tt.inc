@@ -407,6 +407,93 @@ struct test_tt_moe_route_count : public test_case {
     }
 };
 
+// tt_gdn_step: the fused GDN single step (S-69 K5)
+//
+// hk = 2, hv = 4, kd = vd = 128, conv_k = 4; the output and the written-back states
+// are concatenated so that the framework compares all three.
+struct test_tt_gdn_step : public test_case {
+    const int64_t t;      // window length
+    const int32_t gate;   // 0 = sigmoid gate, 1 = silu gate
+    const int32_t mode;   // 0 = inplace states, 1 = read-only states
+    const int64_t n_pend; // pending rows in the pend tensor
+    const int32_t n_rep;  // how many pending rows are replayed
+
+    std::string vars() override {
+        return VARS_TO_STR5(t, gate, mode, n_pend, n_rep);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    // the graph output is a CONCAT of the op output and the states, report the op itself
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return GGML_TT_OP_GDN_STEP;
+    }
+
+    test_tt_gdn_step(int64_t t = 1, int32_t gate = 0, int32_t mode = 0,
+            int64_t n_pend = 0, int32_t n_rep = 0)
+        : t(t), gate(gate), mode(mode), n_pend(n_pend), n_rep(n_rep) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t hk = 2, hv = 4, kd = 128, vd = 128, conv_k = 4;
+        const int64_t conv_dim = 2*hk*kd + hv*vd;
+
+        ggml_tensor * qkvz      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, conv_dim + hv*vd, t);
+        ggml_tensor * ba        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2*hv, t);
+        ggml_tensor * conv_w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, conv_dim, conv_k);
+        ggml_tensor * consts    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2*hv + vd);
+        ggml_tensor * conv_state = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (conv_k - 1)*conv_dim);
+        ggml_tensor * ssm_state = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, vd, vd, hv);
+        ggml_tensor * pend      = n_pend > 0 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32,
+                                    conv_dim + hv*vd + 2*hv, n_pend) : nullptr;
+        ggml_tensor * n_rep     = n_pend > 0 ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        ggml_set_name(qkvz, "qkvz");
+        ggml_set_name(consts, "consts");
+        if (n_rep != nullptr) {
+            ggml_set_name(n_rep, "n_rep");
+        }
+
+        ggml_tensor * out = ggml_tt_gdn_step(ctx, qkvz, ba, conv_w, consts, conv_state,
+            ssm_state, pend, n_rep, (int32_t) hk, (int32_t) hv, (int32_t) kd, (int32_t) vd,
+            (int32_t) conv_k, 1e-6f, 1e-5f, gate, mode);
+
+        // the states are mutated in place: include them in the compared result
+        return ggml_concat(ctx,
+            ggml_reshape_1d(ctx,
+                ggml_concat(ctx,
+                    ggml_reshape_1d(ctx, out, ggml_nelements(out)),
+                    ggml_reshape_1d(ctx, conv_state, ggml_nelements(conv_state)),
+                    0),
+                ggml_nelements(out) + ggml_nelements(conv_state)),
+            ggml_reshape_1d(ctx, ssm_state, ggml_nelements(ssm_state)),
+            0);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+
+        if (ggml_get_tensor(ctx, "n_rep") != nullptr) {
+            const int32_t nr = n_rep;
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "n_rep"), &nr, 0, sizeof(nr));
+        }
+        if (ggml_get_tensor(ctx, "consts") != nullptr) {
+            // a = -exp(A_log) must be negative, otherwise the state blows up
+            std::vector<float> data(ggml_nelements(ggml_get_tensor(ctx, "consts")));
+            std::mt19937 rng(42);
+            std::uniform_real_distribution<float> gate_dist(-1.0f, 1.0f);
+            std::uniform_real_distribution<float> a_dist(-2.0f, -0.1f);
+            constexpr int64_t hv_c = 4;
+            for (size_t i = 0; i < data.size(); i++) {
+                data[i] = (i >= (size_t) hv_c && i < 2*(size_t) hv_c) ? a_dist(rng) : gate_dist(rng);
+            }
+            ggml_backend_tensor_set(ggml_get_tensor(ctx, "consts"), data.data(), 0,
+                                    data.size()*sizeof(float));
+        }
+    }
+};
+
 static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t half = 0; half < 2; half++) {
         for (int64_t mode = 0; mode < 2; mode++) {
@@ -488,6 +575,17 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
 
     test_cases.emplace_back(new test_tt_moe_route_count(256, 8, 8, 256));
     test_cases.emplace_back(new test_tt_moe_route_count(8, 4, 3, 16));
+
+    // Keelson S-69 K5: the fused GDN single step. The CUDA kernel needs 128-channel
+    // heads, conv_k == 4 and hv % hk == 0; the test cases use hk = 2, hv = 4.
+    for (int64_t t : {1, 2, 4, 8}) {
+        test_cases.emplace_back(new test_tt_gdn_step(t, 0, 0));
+        test_cases.emplace_back(new test_tt_gdn_step(t, 1, 0));
+    }
+    test_cases.emplace_back(new test_tt_gdn_step(3, 0, 1));
+    test_cases.emplace_back(new test_tt_gdn_step(8, 1, 1));
+    test_cases.emplace_back(new test_tt_gdn_step(4, 0, 0, 3, 1));
+    test_cases.emplace_back(new test_tt_gdn_step(4, 1, 0, 3, 3));
 }
 
 #endif // GGML_TEST_BACKEND_OPS_TT_INC

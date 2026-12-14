@@ -7,6 +7,201 @@
 #include <cmath>
 #include <vector>
 
+static inline float tt_gdn_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+static inline float tt_gdn_sigmoid(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+static inline float tt_gdn_softplus(float x) {
+    // stable above ~20, where expf overflows into the log anyway
+    return x > 20.0f ? x : log1pf(expf(x));
+}
+
+// ggml_compute_forward_tt_gdn_step
+//
+// The CPU reference defines the semantics of the fused GDN step (S-69 K5); see
+// ggml_tt_gdn_step in include/ggml-tt.h for the layout of the inputs.
+
+void ggml_compute_forward_tt_gdn_step(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    const struct ggml_tensor * qkvz      = dst->src[0];
+    const struct ggml_tensor * ba        = dst->src[1];
+    const struct ggml_tensor * conv_w    = dst->src[2];
+    const struct ggml_tensor * consts    = dst->src[3];
+    struct ggml_tensor       * conv_state = dst->src[4];
+    struct ggml_tensor       * ssm_state  = dst->src[5];
+    const struct ggml_tensor * pend      = dst->src[6]; // optional
+    const struct ggml_tensor * n_rep     = dst->src[7]; // optional
+
+    GGML_ASSERT(qkvz->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(qkvz) && ggml_is_contiguous(ba) &&
+                ggml_is_contiguous(conv_w) && ggml_is_contiguous(consts) &&
+                ggml_is_contiguous(conv_state) && ggml_is_contiguous(ssm_state) &&
+                ggml_is_contiguous(dst));
+    GGML_ASSERT(pend == NULL || (ggml_is_contiguous(pend) && ggml_is_contiguous(n_rep)));
+
+    const int64_t hk      = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_GDN_HK);
+    const int64_t hv      = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_GDN_HV);
+    const int64_t kd      = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_GDN_KD);
+    const int64_t vd      = dst->ne[0] / hv;
+    const int64_t conv_k  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_GDN_CONV_K);
+    const float   eps_l2  = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_GDN_EPS_L2);
+    const float   eps_norm = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_GDN_EPS_NORM);
+    const int32_t gate_f  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_GDN_GATE);
+    const int32_t mode    = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_GDN_MODE);
+
+    const int64_t conv_dim = 2*hk*kd + hv*vd;
+    const int64_t rows     = conv_dim + hv*vd;
+    const int64_t t        = qkvz->ne[1];
+    const bool    inplace  = mode == 0;
+    const int64_t n_r      = pend != NULL ? *(const int32_t *) n_rep->data : 0;
+    const int64_t n_pend   = pend != NULL ? pend->ne[1] : 0;
+
+    GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
+    GGML_ASSERT(hk > 0 && hv > 0 && hv >= hk && hv % hk == 0);
+
+    const float * xqkvz   = (const float *) qkvz->data;
+    const float * xba     = (const float *) ba->data;
+    const float * xconv_w = (const float *) conv_w->data;
+    const float * xconsts = (const float *) consts->data;
+    float * xconv_state   = (float *) conv_state->data;
+    float * xssm_state    = (float *) ssm_state->data;
+    float * out           = (float *) dst->data;
+
+    const int64_t n_seq_rows = n_r + t;
+
+    // the row of a sequence step in the pend tensor (pend rows then beta then alpha)
+    auto pend_row = [&](int64_t r) { return (const float *) pend->data + r*(rows + 2*hv); };
+
+    // per sequence step: the input rows (q|k|v) and the z rows
+    auto step_x = [&](int64_t r, int64_t c) {
+        return r < n_r ? pend_row(r)[c] : xqkvz[c + (r - n_r)*rows];
+    };
+    auto step_z = [&](int64_t r, int64_t c) {
+        return r < n_r ? pend_row(r)[conv_dim + c] : xqkvz[conv_dim + c + (r - n_r)*rows];
+    };
+    auto step_beta = [&](int64_t r, int64_t h) {
+        return r < n_r ? pend_row(r)[rows + h] : xba[h + (r - n_r)*2*hv];
+    };
+    auto step_alpha = [&](int64_t r, int64_t h) {
+        return r < n_r ? pend_row(r)[rows + hv + h] : xba[hv + h + (r - n_r)*2*hv];
+    };
+
+    // phase 1: the conv, the SiLU and the l2 norm of q/k, the z gate and the gates
+    std::vector<float> qkv(conv_dim*n_seq_rows);
+    std::vector<float> zg(hv*vd*n_seq_rows);
+    std::vector<float> beta_v(hv*n_seq_rows);
+    std::vector<float> gate_v(hv*n_seq_rows);
+
+    for (int64_t r = 0; r < n_seq_rows; r++) {
+        for (int64_t c = 0; c < conv_dim; c++) {
+            float acc = 0.0f;
+            for (int64_t l = 0; l < conv_k; l++) {
+                const float xv = l < conv_k - 1 ? xconv_state[l*conv_dim + c] : step_x(r, c);
+                acc += xconv_w[c + l*conv_dim]*xv;
+            }
+            qkv[c + r*conv_dim] = tt_gdn_silu(acc);
+
+            if (inplace) {
+                for (int64_t l = 0; l < conv_k - 2; l++) {
+                    xconv_state[l*conv_dim + c] = xconv_state[(l + 1)*conv_dim + c];
+                }
+                xconv_state[(conv_k - 2)*conv_dim + c] = step_x(r, c);
+            }
+        }
+
+        for (int64_t i = 0; i < hv*vd; i++) {
+            const float z = step_z(r, i);
+            zg[i + r*hv*vd] = gate_f ? tt_gdn_silu(z) : tt_gdn_sigmoid(z);
+        }
+
+        for (int64_t h = 0; h < hv; h++) {
+            beta_v[h + r*hv] = tt_gdn_sigmoid(step_beta(r, h));
+            gate_v[h + r*hv] = tt_gdn_softplus(step_alpha(r, h) + xconsts[h]) * xconsts[hv + h];
+        }
+    }
+
+    // the l2 norm of the q and k heads
+    for (int64_t h = 0; h < 2*hk; h++) {
+        const int64_t base = h*kd;
+        for (int64_t r = 0; r < n_seq_rows; r++) {
+            float ss = 0.0f;
+            for (int64_t i = 0; i < kd; i++) {
+                const float v = qkv[base + i + r*conv_dim];
+                ss += v*v;
+            }
+            const float inv = 1.0f / sqrtf(ss + eps_l2);
+            for (int64_t i = 0; i < kd; i++) {
+                qkv[base + i + r*conv_dim] *= inv;
+            }
+        }
+    }
+
+    // phase 2: the recursion and the gated rmsnorm, one v head at a time
+    const float scale = 1.0f / sqrtf((float) vd);
+    std::vector<float> s(vd*vd);
+    std::vector<float> o(vd);
+
+    for (int64_t h = 0; h < hv; h++) {
+        const int64_t khead = h / (hv/hk);
+        const int64_t q_base = khead*kd;
+        const int64_t k_base = hk*kd + khead*kd;
+        const int64_t v_base = 2*hk*kd + h*vd;
+
+        float * sh = xssm_state + h*vd*vd;
+        memcpy(s.data(), sh, vd*vd*sizeof(float));
+
+        for (int64_t r = 0; r < n_seq_rows; r++) {
+            const float * q_h = &qkv[q_base + r*conv_dim];
+            const float * k_h = &qkv[k_base + r*conv_dim];
+            const float * v_h = &qkv[v_base + r*conv_dim];
+            const float * zg_h = &zg[h*vd + r*hv*vd];
+            const float  g    = expf(gate_v[h + r*hv]);
+            const float  beta = beta_v[h + r*hv];
+
+            for (int64_t j = 0; j < vd; j++) {
+                float kv = 0.0f;
+                for (int64_t i = 0; i < vd; i++) {
+                    kv += s[i*vd + j]*k_h[i];
+                }
+                const float delta = (v_h[j] - g*kv)*beta;
+                for (int64_t i = 0; i < vd; i++) {
+                    s[i*vd + j] = g*s[i*vd + j] + k_h[i]*delta;
+                }
+            }
+
+            if (r >= n_r) {
+                float ss = 0.0f;
+                for (int64_t j = 0; j < vd; j++) {
+                    float acc = 0.0f;
+                    for (int64_t i = 0; i < vd; i++) {
+                        acc += s[i*vd + j]*q_h[i];
+                    }
+                    o[j] = acc*scale;
+                    ss += o[j]*o[j];
+                }
+                const float inv = 1.0f / sqrtf(ss/vd + eps_norm);
+                for (int64_t j = 0; j < vd; j++) {
+                    out[(h*vd + j) + (r - n_r)*(hv*vd)] = o[j]*inv*xconsts[2*hv + j]*zg_h[j];
+                }
+            }
+        }
+
+        if (inplace) {
+            memcpy(sh, s.data(), vd*vd*sizeof(float));
+        }
+    }
+}
+
 // ggml_compute_forward_tt_dyn_conv2
 
 void ggml_compute_forward_tt_dyn_conv2(

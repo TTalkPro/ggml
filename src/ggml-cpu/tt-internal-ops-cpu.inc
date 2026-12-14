@@ -2,6 +2,7 @@
     { GGML_TT_OP_CANDIDATE_PATH, ggml_compute_forward_tt_candidate_path },
     { GGML_TT_OP_QWEN4_HC_READ, ggml_compute_forward_tt_qwen4_hc_read },
     { GGML_TT_OP_Q8_HEAD_SCREEN, ggml_compute_forward_tt_q8_head_screen },
+    { GGML_TT_OP_GDN_STEP, ggml_compute_forward_tt_gdn_step },
     { GGML_TT_OP_MOE_ROUTE_PUBLISH, ggml_compute_forward_tt_moe_route_publish },
     { GGML_TT_OP_MOE_WAIT_COMBINE, ggml_compute_forward_tt_moe_wait_combine },
     { GGML_TT_OP_MOE_ROUTE_COUNT, ggml_compute_forward_tt_moe_route_count },

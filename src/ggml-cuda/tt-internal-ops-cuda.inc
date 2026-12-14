@@ -2,6 +2,7 @@
     { GGML_TT_OP_CANDIDATE_PATH, ggml_cuda_tt_candidate_path_supported, ggml_cuda_tt_candidate_path },
     { GGML_TT_OP_QWEN4_HC_READ, ggml_cuda_tt_qwen4_hc_read_supported, ggml_cuda_tt_qwen4_hc_read },
     { GGML_TT_OP_Q8_HEAD_SCREEN, ggml_cuda_tt_q8_head_screen_supported, ggml_cuda_tt_q8_head_screen },
+    { GGML_TT_OP_GDN_STEP, ggml_cuda_tt_gdn_step_supported, ggml_cuda_tt_gdn_step },
     { GGML_TT_OP_MOE_ROUTE_PUBLISH, ggml_cuda_tt_moe_route_publish_supported, ggml_cuda_tt_moe_route_publish },
     { GGML_TT_OP_MOE_WAIT_COMBINE, ggml_cuda_tt_moe_wait_combine_supported, ggml_cuda_tt_moe_wait_combine },
     { GGML_TT_OP_MOE_ROUTE_COUNT, ggml_cuda_tt_moe_route_count_supported, ggml_cuda_tt_moe_route_count },
