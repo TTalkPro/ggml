@@ -10,11 +10,11 @@
 //
 // Two kernels, the second one depends on the first through PDL:
 //
-//   tt_hc_read_down  one CTA = 8 rows of W_down for one token. The CTA recomputes R' of the token
-//                    (the block output, gated by the injection of the previous read, is added to the
-//                    residual streams), the norm of every stream and xn in shared memory, then does
-//                    its rows. The first CTA of a token writes R' and rs, every CTA writes its part
-//                    of lo / inj.
+//   tt_hc_read_down  one CTA = 2 rows of W_down for one token (4 warps per row). The CTA
+//                    recomputes R' of the token (the block output, gated by the injection of the
+//                    previous read, is added to the residual streams), the norm of every stream and
+//                    xn in shared memory, then does its rows. The first CTA of a token writes R'
+//                    and rs, every CTA writes its part of lo / inj.
 //   tt_hc_read_up    one CTA = 8 columns for one token. It reads lo, rs and R' from the output
 //                    tensor and writes mixed.
 //
@@ -35,7 +35,13 @@
 #define CUDA_TT_HC_NWARPS   8
 #define CUDA_TT_HC_MAX_HC   8
 #define CUDA_TT_HC_LO_CHUNK 2048 // floats of lo staged in shared memory per pass
-#define CUDA_TT_HC_DOWN_N  32    // iterations of W_down chunks loaded before the first FMA
+#define CUDA_TT_HC_DOWN_N  16    // iterations of W_down chunks loaded before the first FMA
+// the warps of a CTA that share a row of W_down: a row of W_down is 8192 values long and one warp
+// alone cannot fill the memory pipes of an SM. The rows are split into WPR segments, one per
+// warp, the partial sums of the segments are added in shared memory (in the order of the
+// segments, so the result is deterministic).
+#define CUDA_TT_HC_DOWN_WPR 2
+#define CUDA_TT_HC_DOWN_ROWS_PER_CTA (CUDA_TT_HC_NWARPS / CUDA_TT_HC_DOWN_WPR)
 
 // A weight type: the bytes of a row of n elements, the byte offset of the element n of a row and
 // one chunk of a row per lane (a block of 32 values for the quantized types, 4 values for the 16 bit
@@ -187,25 +193,34 @@ struct tt_hc_w<GGML_TYPE_Q5_0> {
 // FMA: a row is read with one round trip to memory per N*R chunks per lane instead of one per
 // chunk (the kernels are latency bound: W_down is 260 rows of 8192 values, 1.4 MB). The FMA
 // order of a row is the order of the plain loop, so the result does not depend on N and R.
+// the dot products of R rows (row r starts at row0 + r*row_stride) with x[0..n) accumulate into
+// acc[r]. The chunks of N iterations of all the R rows are loaded into registers before the first
+// FMA: a row is read with one round trip to memory per N*R chunks per lane instead of one per
+// chunk (the kernels are latency bound: W_down is 260 rows of 8192 values, 1.4 MB). The FMA
+// order of a row is the order of the plain loop, so the result does not depend on N and R.
+//
+// The iterations of the row are split between the warps of a CTA: the warp does the iterations
+// [it_begin, it_end) of the row, the partial sums of the warps are added in shared memory by the
+// caller (in the order of the segments, so the result is deterministic).
 template <ggml_type T, int N, int R>
-static __device__ __forceinline__ void tt_hc_dot_rows(
-        const char * row0, size_t row_stride, float * acc, const float * x, int n, int lane, int warp_size) {
+static __device__ __forceinline__ void tt_hc_dot_rows_range(
+        const char * row0, size_t row_stride, float * acc, const float * x, int n,
+        int it_begin, int it_end, int lane, int warp_size) {
     using W = tt_hc_w<T>;
 
     const int cpi    = warp_size / W::lanes;                   // chunks per iteration
     const int ci     = lane / W::lanes;                        // the chunk of this lane in an iteration
     const int nchunk = n / W::elems;
-    const int iters  = (nchunk + cpi - 1) / cpi;
 
     W w[N][R];
 
-    for (int it0 = 0; it0 < iters; it0 += N) {
+    for (int it0 = it_begin; it0 < it_end; it0 += N) {
 #pragma unroll
         for (int u = 0; u < N; ++u) {
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 const int chunk = (it0 + u)*cpi + ci;
-                if (chunk < nchunk) {
+                if (it0 + u < it_end && chunk < nchunk) {
                     w[u][r] = W::load(row0 + r*row_stride, chunk, lane);
                 }
             }
@@ -216,12 +231,25 @@ static __device__ __forceinline__ void tt_hc_dot_rows(
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 const int chunk = (it0 + u)*cpi + ci;
-                if (chunk < nchunk) {
+                if (it0 + u < it_end && chunk < nchunk) {
                     w[u][r].fma(x, chunk*W::elems, lane, acc[r]);
                 }
             }
         }
     }
+}
+
+// the rows of W_down of one row, the whole row (the iterations of the row are not split)
+template <ggml_type T, int N, int R>
+static __device__ __forceinline__ void tt_hc_dot_rows(
+        const char * row0, size_t row_stride, float * acc, const float * x, int n, int lane, int warp_size) {
+    using W = tt_hc_w<T>;
+
+    const int cpi    = warp_size / W::lanes;                   // chunks per iteration
+    const int nchunk = n / W::elems;
+    const int iters  = (nchunk + cpi - 1) / cpi;
+
+    tt_hc_dot_rows_range<T, N, R>(row0, row_stride, acc, x, n, 0, iters, lane, warp_size);
 }
 
 // the rows of W_up of the column c, one per stream (R = hc), dotted with x in one go; the
@@ -285,22 +313,33 @@ tt_hc_read_down(
     extern __shared__ float xs[]; // hc*d: R', then xn
     __shared__ float rs_s[CUDA_TT_HC_MAX_HC];
     __shared__ float warp_sum[CUDA_TT_HC_MAX_HC][CUDA_TT_HC_NWARPS];
+    __shared__ float part_s[CUDA_TT_HC_DOWN_ROWS_PER_CTA][CUDA_TT_HC_DOWN_WPR];
 
     const int tid      = threadIdx.x;
     const int nthreads = CUDA_TT_HC_NWARPS*warp_size;
     const int warp     = tid / warp_size;
     const int lane     = tid % warp_size;
     const int t        = blockIdx.y;
-    const int my_row   = blockIdx.x*CUDA_TT_HC_NWARPS + warp;
+    const int rr       = warp / CUDA_TT_HC_DOWN_WPR;            // the row of this CTA
+    const int seg      = warp % CUDA_TT_HC_DOWN_WPR;            // the segment of the row
+    const int my_row   = blockIdx.x*CUDA_TT_HC_DOWN_ROWS_PER_CTA + rr;
     const bool first   = blockIdx.x == 0;
 
     const int     hcd      = hc*d;
     const int     row_bytes = tt_hc_w<T>::row_bytes(hcd);
+    const int     nchunk    = hcd / tt_hc_w<T>::elems;
+    const int     cpi       = warp_size / tt_hc_w<T>::lanes;
+    const int     iters     = (nchunk + cpi - 1) / cpi;
+    const int     it_begin  = (iters*seg) / CUDA_TT_HC_DOWN_WPR;
+    const int     it_end    = (iters*(seg + 1)) / CUDA_TT_HC_DOWN_WPR;
 
     // the weights are constant, they can be read before the PDL wait
     if (my_row < rows) {
         const char * row = w_down + (size_t) my_row*row_bytes;
-        for (int off = 128*lane; off < row_bytes; off += 128*warp_size) {
+        const int bpc = row_bytes / nchunk;                     // the bytes of a chunk of a row
+        const int off0 = it_begin*cpi*bpc;
+        const int off1 = min(it_end*cpi, nchunk)*bpc;
+        for (int off = off0 + 128*lane; off < off1; off += 128*warp_size) {
             ggml_cuda_prefetch_l2(row + off);
         }
     }
@@ -409,22 +448,30 @@ tt_hc_read_down(
     __syncthreads();
 
     // the rows of W_down: di[m] = sum_i w_down[m, i]*xn[i]
-    if (my_row >= rows) {
-        return;
-    }
-
-    const char * row = w_down + (size_t) my_row*row_bytes;
+    // the row is split between the warps of the CTA, the partial sums are added in shared memory
     float acc = 0.0f;
-    tt_hc_dot_rows<T, CUDA_TT_HC_DOWN_N, 1>(row, 0, &acc, xs, hcd, lane, warp_size);
-    acc = warp_reduce_sum<warp_size>(acc);
+    if (my_row < rows) {
+        const char * row = w_down + (size_t) my_row*row_bytes;
+        tt_hc_dot_rows_range<T, CUDA_TT_HC_DOWN_N, 1>(row, 0, &acc, xs, hcd, it_begin, it_end, lane, warp_size);
+        acc = warp_reduce_sum<warp_size>(acc);
+    }
+    if (lane == 0) {
+        part_s[rr][seg] = acc;
+    }
+    __syncthreads();
 
     ggml_cuda_pdl_lc();
 
-    if (lane == 0) {
+    if (seg == 0 && lane == 0 && my_row < rows) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < CUDA_TT_HC_DOWN_WPR; ++k) {
+            sum += part_s[rr][k];
+        }
         if (my_row < r_lo) {
-            lo[my_row + (size_t) t*r_lo] = tt_hc_silu(acc/hc);
+            lo[my_row + (size_t) t*r_lo] = tt_hc_silu(sum/hc);
         } else {
-            inj[my_row - r_lo + (size_t) t*hc] = acc;
+            inj[my_row - r_lo + (size_t) t*hc] = sum;
         }
     }
 }
@@ -654,7 +701,7 @@ static void tt_hc_read_launch_down(
     const int block_size = CUDA_TT_HC_NWARPS*warp_size;
 
     const dim3 block_dims(block_size, 1, 1);
-    const dim3 block_nums((rows + CUDA_TT_HC_NWARPS - 1)/CUDA_TT_HC_NWARPS, n, 1);
+    const dim3 block_nums((rows + CUDA_TT_HC_DOWN_ROWS_PER_CTA - 1)/CUDA_TT_HC_DOWN_ROWS_PER_CTA, n, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, d*hc*sizeof(float), ctx.stream());
 
     ggml_cuda_kernel_launch(tt_hc_read_down<T>, launch_params,
