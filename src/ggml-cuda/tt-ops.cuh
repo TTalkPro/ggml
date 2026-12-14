@@ -1,0 +1,21 @@
+#pragma once
+
+// This fork's private ops (CUDA).
+//
+// The implementations are in the tt-*.cu files, the declarations are here so that they
+// can be referenced from the internal op table (src/ggml-cuda/internal-ops.cu).
+
+#include "common.cuh"
+
+#include "ggml-tt.h"
+
+// true if the op is disabled by the GGML_TT_DISABLE environment variable
+//
+//   GGML_TT_DISABLE=<op id>,...|all
+//
+// the CUDA backend then reports the op as unsupported and the scheduler falls back to
+// the CPU reference implementation.
+bool ggml_cuda_tt_op_disabled(const char * id);
+
+bool ggml_cuda_tt_dyn_conv2_supported(const ggml_tensor * op);
+void ggml_cuda_tt_dyn_conv2(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

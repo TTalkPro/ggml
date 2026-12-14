@@ -1,0 +1,19 @@
+#pragma once
+
+// CPU reference implementations of this fork's private ops.
+//
+// The CPU implementation defines the semantics of the op, the CUDA implementation must
+// match it (see tests/test-backend-ops-tt.inc).
+
+#include "ggml-cpu-impl.h"
+#include "ggml-tt.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void ggml_compute_forward_tt_dyn_conv2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+
+#ifdef __cplusplus
+}
+#endif

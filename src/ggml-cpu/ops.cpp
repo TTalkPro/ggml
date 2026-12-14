@@ -7,6 +7,7 @@
 #include "ggml.h"
 #include "unary-ops.h"
 #include "vec.h"
+#include "tt-ops.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -12249,6 +12250,7 @@ static const struct {
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
     { "ggml_internal_saxpy", ggml_compute_forward_internal_saxpy },
+#include "tt-internal-ops-cpu.inc"
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
