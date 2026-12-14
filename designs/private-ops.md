@@ -425,6 +425,32 @@ ggml_tt_gdn_step(ctx, qkvz, ba, conv_w, consts, conv_state, ssm_state, pend /*nu
 - 来源：切法照 basalt `include/basalt/models/qwen4exp/kernels/fused_gdn.hpp`、`src/models/qwen4exp/kernels/fused_gdn.cu`（basalt 自己的，MIT）；递推数值同 fork 的 `gated_delta_net.cu`。
 - 用例：T = 1..8、两种门、inplace / window / 带 n_rep 重放；比 out、写回后的 conv_state / ssm_state、pend；NMSE ≤ 5e-4（同 GDN 用例）。
 
+**K5 实施状态（2026-12-14）**
+
+- 落点：`include/ggml-tt.h`（`GGML_TT_OP_GDN_STEP`、参数槽 0–7、构造函数 `ggml_tt_gdn_step(ctx, qkvz, ba, conv_w, consts,
+  conv_state, ssm_state, pend, n_rep, hk, hv, kd, vd, conv_k, eps_l2, eps_norm, gate, mode)`）、`src/ggml-cuda/tt-gdn-step.cu`、
+  `src/ggml-cpu/tt-ops.{h,cpp}`（CPU 参考，`ith == 0` 单线程，是语义的唯一定义）；挂接按上表，用例在 `tests/test-backend-ops-tt.inc`。
+- CUDA v1 照设计：`tt_gdn_conv`（grid 2·hk + hv、128 线程，一块管一个 128 通道头的 conv + SiLU，q/k 块内做 L2；块 0 顺带算 β / g 与 z 门，
+  写进池里的 scratch `[conv_dim | hv·vd | 2·hv] × R`，R = n_rep + T）→ `tt_gdn_rec`（grid hv、512 线程，态转置进寄存器 `M[col][i]`，
+  `warp_reduce_sum<4>`，递推数值同 `gated_delta_net.cu`）。两核都走 `ggml_cuda_kernel_launch` 并以 `ggml_cuda_pdl_sync()` 开头；
+  递推核在 sync **之前**把态读进寄存器（前段不写态）。
+- **与设计的偏差**：
+  - v1 只做单序列：`n_rep` 是 `[1] I32`（不是 `[n_seqs]`）；`pend` 的布局自定，不沿用 `ggml_gated_delta_net_ext`：
+    `pend [conv_dim + hv·vd + 2·hv, n_pend]`，每行 = 该 token 的 qkvz 行 | β 行（hv）| α 行（hv），重放时依次取前 n_rep 行，
+    再接窗口里的 T 行。重放行不产出输出，只推进两个状态。
+  - window 模式（mode = 1）**不**写本窗每行中间量：两个状态只读，`pend` / `n_rep` 必须为 NULL。中间量回写留给 v2（布局待 Keelson S-64 定）。
+  - q / k 的 L2 不减均值、eps 在根号内：`x / sqrt(Σx² + eps_l2)`，同上游 `gated_delta_net.cu`。
+  - `conv_w` 按 `[conv_k, conv_dim]` 存（`ne = [conv_dim, conv_k]`）：行 l 对当前 token 往前 conv_k−1−l 个输入；
+    `conv_state` oldest-first，槽 l 配行 l。
+  - `supported` 在设计之上多要求：窗口行 β / α 来自 `ba` 而非 pend 行，所以 `ba->ne[1] == T`；mode = 1 时 `pend == NULL`；
+    `pend->ne[1] >= 1`、`n_rep->ne == [1, 1]`。
+- 用例：hk = 2、hv = 4、kd = vd = 128、conv_k = 4；T ∈ {1, 2, 4, 8} × 门 {sigmoid, silu} 就地；窗口 (T=3, 0) / (T=8, 1)；
+  重放 n_pend = 3、n_rep ∈ {1, 3}。因为算子就地改状态，图里把 `out` / `conv_state` / `ssm_state` 展平后 concat 进被比较的结果，
+  用例覆写 `op_desc` 返回算子名（同 `ROPE_SET_ROWS` 的做法）。`consts` 初始化时 a 段取负值（否则态爆炸）。
+- 已验证（两张 RTX 5060 Ti，sm_120）：`test-backend-ops -o 'tt_gdn_step'` 12/12；`-o 'tt_'` 208/208（196 + 12）；
+  `compute-sanitizer` memcheck / racecheck / synccheck 均 0。独立复现程序比对 scratch：q/k/v、z 门、β、g 与 CPU 参考差 ≤ 5e-7。
+- **未做**：v2 cluster 单核；多序列 `n_seqs`；window 模式的中间量回写；linux01 验收。
+
 #### `tt_qsa_select` / `tt_qsa_attn`（K7b：Keelson 已定做 QSA（【问 S-69a】，2026-12-14），K7a 落地且 r9 读数触发后才立）
 
 ```
