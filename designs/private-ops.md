@@ -407,6 +407,36 @@ ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh /*nullable*/, sh_ga
 - 来源：设计照 basalt `src/kernels/cuda/expert_tma.cuh`、`expert_tile.cuh`、`moe_tile.cu`（MIT；其调度照 NInfer TMA 专家核、tile 改自 ingine-batch `batch/moe.cu`，均 Apache-2.0）。重写不搬码；文件头注明。
 - 用例：T = 1..8；ids 含 −1、重复专家、全不同；有 / 无 scales、sh；NMSE ≤ 5e-4（同 `MUL_MAT_ID`）。外加**T 不变性逐位**：同一 token 在不同 T / 不同位置 / 不同同伴下输出逐位相同（只比 CUDA）。CPU 参考：`to_float` 反量化、激活与 h 舍入 f16、求和次序按定义。
 
+**K4 实施状态（2026-12-14）**
+
+- 落点：`include/ggml-tt.h`（`GGML_TT_OP_MOE_FFN`、参数槽 0 = T 上限 / 1 = 标志、构造函数
+  `ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh, sh_gate, t_max)`）、`src/ggml-cuda/tt-moe-ffn.cu`、
+  `src/ggml-cpu/tt-ops.{h,cpp}`（CPU 参考，`ith == 0` 单线程，是语义的唯一定义）；挂接按上表，用例在 `tests/test-backend-ops-tt.inc`。
+- CUDA 三核照设计的切分：`tt_moe_ffn_gate_up<HAS_SCALES>`（grid (ff/64, E)、128 线程 = 4 warp，warp 管 16 行；gate 与 up 吃同一批
+  B fragment；SwiGLU 尾声写 h `[E, ff, T]` f16）→ `tt_moe_ffn_down`（grid (d/64, E)，同 tile；结果写进池里的
+  `acc [(k, T), d]` f32，按槽分开存）→ `tt_moe_ffn_reduce<HAS_SCALES, HAS_SH>`（grid (d/256, T)，按 j 升序加权求和 + 共享专家）。
+  三个核都走 `ggml_cuda_kernel_launch` 并以 `ggml_cuda_pdl_sync()` 开头；每个 CTA 自己扫 `ids`（k·T ≤ 64 个值），没有槽路由到自己的
+  专家就立刻退出。token 是 mma 的列，一个 token 的结果不依赖窗口里的其他 token（T 不变性逐位）。
+- **与设计的偏差**：
+  - **没有** cp.async + mbarrier 流水：一个 NVFP4 块的 `qs` 只有 32 B，奇数 k-block 的地址不是 16 B 对齐，`cp.async.cg` 16 B 用不上。
+    改为 A fragment 直接从 global 解码（每线程每行每子块读 1 × `uint32` scale + 1 × `uint16` qs，
+  `cvt.rn.f16x2.e2m1x2` 后 `__hmul2` 折入 UE4M3 子块 scale，精确），激活放 shared `sa[8][72]`（72 的 stride 使 8 个 token 的
+    B fragment 读无 bank conflict），按块 `__syncthreads()`。
+  - CTA tile 是 64 行（4 warp × 16）而不是「32 + 32 行」；K-tile = 64（1 个 NVFP4 块）。
+  - **没有**专家去重后的算力复用：同一专家被多个 token 选中时只算一次（token 是列），这是 mma 布局自带的；
+    down 核对每个路由到本专家的槽 (j, t) 各写一份 `acc`，`acc` 的大小 ∝ k·T·d，h ∝ E·ff·T（池里分配，用完即还）。
+  - `sh_gate` 必须是 2D `[1, T]`（1D 张量的 `nb[1]` 是 32，后端 `view_2d` 会断言失败）；头文件断言与 `supported` 都按 2D 查。
+  - `supported` 用 `blackwell_mma_available(cc)`（同 `tt-head-screen.cu` 的查法）而不是 `ggml_cuda_highest_compiled_arch`。
+  - 参数槽只用 2 个（T 上限、标志）。
+- 用例：d = 256、ff = 512、E = 6、k = 3；T ∈ {1, 2, 4, 8} × 有 / 无 scales × 有 / 无 sh（16 例），
+  ids 含重复专家、全不同、−1（`initialize_tensors` 覆写 I32 的初始化）；T 不变性用例：同一批输入以 T = 8 整窗跑一遍，
+  再以子窗 {0, 4} / {4, 4} / {7, 1} / {2, 3} 跑（`cont(view)` 拷出子窗，输出 concat 后比对），逐元素误差 ≤ 5e-4。
+- 已验证（两张 RTX 5060 Ti，sm_120a）：`test-backend-ops -o 'tt_moe_ffn'` 17/17；`-o 'tt_'` 225/225；
+  `compute-sanitizer` memcheck / racecheck / synccheck 均 0。独立复现程序（f32 逐值参考 vs CPU vs CUDA，d = 256、ff = 512、E = 6、k = 3）：
+  CPU nmse ≈ 3e-15，CUDA nmse 3e-13（T = 3）/ 1e-13（T = 4）/ 9e-11（T = 8），差异来自 f32 求和次序（mma 的归约次序与参考的
+  顺序累加不同），远在 5e-4 之下。
+- **未做**：TMA / cp.async 流水；常驻 block；`d` / `ff` 非 256 倍数的形状（`supported` 直接拒）；linux01 验收。
+
 #### `tt_gdn_step`（K5：GDN 单步融合，T ≤ 8）
 
 ```
