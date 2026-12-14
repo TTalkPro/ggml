@@ -196,6 +196,76 @@ struct test_tt_qwen4_hc_read : public test_case {
     }
 };
 
+// tt_q8_head_screen: the screening of the q8 heads
+struct test_tt_q8_head_screen : public test_case {
+    const int64_t n_in;    // the input dimension (a multiple of 32)
+    const int64_t n_rows;  // the number of head rows
+    const int64_t n;       // the tokens
+    const int64_t keep;    // how many rows are needed exactly per token
+    const int32_t flags;   // bit 0 = the log-sum-exp row
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_in, n_rows, n, keep, flags);
+    }
+
+    test_tt_q8_head_screen(int64_t n_in = 256, int64_t n_rows = 128, int64_t n = 1,
+                           int64_t keep = 0, int32_t flags = 0)
+        : n_in(n_in), n_rows(n_rows), n(n), keep(keep), flags(flags) {}
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * planes = ggml_new_tensor_2d(ctx, GGML_TYPE_I8, n_in/32*34, n_rows);
+        ggml_set_name(planes, "planes");
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_in, n);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * keep_t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n);
+        ggml_set_name(keep_t, "keep");
+
+        ggml_tensor * out = ggml_tt_q8_head_screen(ctx, planes, x, keep_t, flags);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+
+        // the rows of the heads: random Q8_0 rows, packed into the q80p layout
+        const int64_t nb  = n_in/32;
+        const int64_t row_bytes = nb*34;
+
+        std::vector<uint8_t> q8_0(n_rows*row_bytes);
+        {
+            std::mt19937 rng(1234);
+            std::uniform_real_distribution<float> dist(0.001f, 0.05f);
+            std::uniform_int_distribution<int> dist_q(-127, 127);
+
+            for (int64_t r = 0; r < n_rows; r++) {
+                for (int64_t b = 0; b < nb; b++) {
+                    uint8_t * blk = q8_0.data() + r*row_bytes + b*34;
+                    const ggml_fp16_t scale = ggml_fp32_to_fp16(dist(rng));
+                    memcpy(blk, &scale, sizeof(scale));
+                    for (int i = 0; i < 32; i++) {
+                        blk[2 + i] = (uint8_t) (int8_t) dist_q(rng);
+                    }
+                }
+            }
+        }
+        std::vector<uint8_t> data(n_rows*row_bytes);
+        ggml_tt_q80p_pack_rows(data.data(), q8_0.data(), n_in, n_rows);
+
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "planes"), data.data(), 0, data.size());
+
+        const std::vector<int32_t> keep_data(n, (int32_t) keep);
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "keep"), keep_data.data(), 0, keep_data.size()*sizeof(int32_t));
+    }
+};
+
 static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t half = 0; half < 2; half++) {
         for (int64_t mode = 0; mode < 2; mode++) {
@@ -244,6 +314,21 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
     // r_lo > the shared memory chunk of lo (2048), the W_up rows are read in several passes
     test_cases.emplace_back(new test_tt_qwen4_hc_read(2048, 4, 4096, 4, 2, 8, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TT_HC_BLOCK));
     test_cases.emplace_back(new test_tt_qwen4_hc_read(2048, 4, 2560, 0, 1, 8, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TT_HC_NONE));
+    // tt_q8_head_screen
+    for (int64_t n_in : {256, 512}) {
+        for (int64_t n_rows : {128, 1024}) {
+            for (int64_t n : {1, 3, 8}) {
+                test_cases.emplace_back(new test_tt_q8_head_screen(n_in, n_rows, n, 0, 0));
+                test_cases.emplace_back(new test_tt_q8_head_screen(n_in, n_rows, n, 1, 0));
+                test_cases.emplace_back(new test_tt_q8_head_screen(n_in, n_rows, n, 8, 0));
+                test_cases.emplace_back(new test_tt_q8_head_screen(n_in, n_rows, n, 40, 0));
+                test_cases.emplace_back(new test_tt_q8_head_screen(n_in, n_rows, n, 64, 0));
+            }
+        }
+    }
+    // the log-sum-exp row (only with keep == 0, the CPU reference computes all the rows exactly)
+    test_cases.emplace_back(new test_tt_q8_head_screen(256, 128, 1, 0, 1));
+    test_cases.emplace_back(new test_tt_q8_head_screen(512, 1024, 3, 0, 1));
 }
 
 #endif // GGML_TEST_BACKEND_OPS_TT_INC

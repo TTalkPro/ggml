@@ -361,3 +361,184 @@ void ggml_compute_forward_tt_qwen4_hc_read(
     }
 
 }
+
+// ggml_compute_forward_tt_q8_head_screen
+
+// the activation is quantized like mmvq does (q8_1: one fp16 scale per block of 32)
+static void ggml_tt_q8_quant_act(
+        const float * x, int64_t n_in, int64_t n,
+        std::vector<int8_t> & y, std::vector<float> & dy) {
+
+    const int64_t nb = n_in/32;
+
+    y.resize(n_in*n);
+    dy.resize(nb*n);
+
+    for (int64_t j = 0; j < n; j++) {
+        const float * xj = x + j*n_in;
+        for (int64_t b = 0; b < nb; b++) {
+            float amax = 0.0f;
+            for (int i = 0; i < 32; i++) {
+                amax = std::max(amax, fabsf(xj[b*32 + i]));
+            }
+
+            const float d  = amax/127.0f;
+            const float id = d ? 1.0f/d : 0.0f;
+
+            dy[b + j*nb] = ggml_fp16_to_fp32(ggml_fp32_to_fp16(d));
+
+            for (int i = 0; i < 32; i++) {
+                float v = roundf(xj[b*32 + i]*id);
+                v = std::min(127.0f, std::max(-127.0f, v));
+                y[j*n_in + b*32 + i] = (int8_t) v;
+            }
+        }
+    }
+}
+
+void ggml_compute_forward_tt_q8_head_screen(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const int32_t n_in  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HS_N_IN);
+    const int32_t flags = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_HS_FLAGS);
+
+    const struct ggml_tensor * planes = dst->src[0];
+    const struct ggml_tensor * x      = dst->src[1];
+    const struct ggml_tensor * keep   = dst->src[2];
+
+    GGML_ASSERT(planes->type == GGML_TYPE_I8 && x->type == GGML_TYPE_F32 && keep->type == GGML_TYPE_I32);
+    GGML_ASSERT(ggml_is_contiguous(planes) && ggml_is_contiguous(x));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+    GGML_ASSERT(n_in % 32 == 0 && planes->ne[0] == n_in/32*34);
+
+    const int64_t n_rows    = planes->ne[1];
+    const int64_t n         = x->ne[1];
+    const int64_t nb        = n_in/32;
+    const int64_t row_bytes = nb*34;
+    const int64_t ne0       = dst->ne[0];
+
+    std::vector<int8_t> y;
+    std::vector<float>  dy;
+    ggml_tt_q8_quant_act((const float *) x->data, n_in, n, y, dy);
+
+    float * dst_d = (float *) dst->data;
+
+    // the lower bounds of all the rows: the threshold of a token is the k-th largest
+    // of them (k == keep, 0 means that all the rows are computed exactly)
+    std::vector<double> low(n_rows*n);
+
+    {
+        std::vector<uint8_t> row(row_bytes);
+        std::vector<uint8_t> unpacked(row_bytes);
+
+        for (int64_t r = 0; r < n_rows; r++) {
+            memcpy(row.data(), (const uint8_t *) planes->data + r*row_bytes, row_bytes);
+            ggml_tt_q80p_unpack_rows(unpacked.data(), row.data(), n_in, 1);
+
+            for (int64_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                for (int64_t b = 0; b < nb; b++) {
+                    const uint8_t * blk = unpacked.data() + b*34;
+                    const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *) blk);
+                    const int8_t * qs = (const int8_t *) (blk + 2);
+
+                    int32_t sum = 0;
+                    for (int i = 0; i < 32; i++) {
+                        // the screening only knows the most significant bits of the weights
+                        const int q_hi = ((qs[i] + 128) & 0xFC) - 128;
+                        sum += q_hi*y[j*n_in + b*32 + i];
+                    }
+
+                    const float prod = d*dy[b + j*nb]*(float) sum;
+                    acc += (double) prod;
+                }
+                low[r + j*n_rows] = acc;
+            }
+        }
+    }
+
+    std::vector<double> tau(n, -INFINITY);
+
+    for (int64_t j = 0; j < n; j++) {
+        const int32_t k = ((const int32_t *) keep->data)[j];
+        if (k <= 0 || n_rows < k) {
+            continue;
+        }
+
+        std::vector<double> col(n_rows);
+        for (int64_t r = 0; r < n_rows; r++) {
+            col[r] = low[r + j*n_rows];
+        }
+        std::nth_element(col.begin(), col.begin() + (k - 1), col.end(), std::greater<double>());
+        tau[j] = col[k - 1];
+    }
+
+    // the rows are independent, the threads split them
+    {
+        std::vector<uint8_t> row(row_bytes);
+        std::vector<uint8_t> unpacked(row_bytes);
+
+        for (int64_t r = params->ith; r < n_rows; r += params->nth) {
+            memcpy(row.data(), (const uint8_t *) planes->data + r*row_bytes, row_bytes);
+            ggml_tt_q80p_unpack_rows(unpacked.data(), row.data(), n_in, 1);
+
+            for (int64_t j = 0; j < n; j++) {
+                double acc = 0.0;
+                double abs = 0.0;
+
+                for (int64_t b = 0; b < nb; b++) {
+                    const uint8_t * blk = unpacked.data() + b*34;
+                    const float d = ggml_fp16_to_fp32(*(const ggml_fp16_t *) blk);
+                    const int8_t * qs = (const int8_t *) (blk + 2);
+
+                    int32_t sum  = 0;
+                    int32_t suma = 0;
+                    for (int i = 0; i < 32; i++) {
+                        const int yv = y[j*n_in + b*32 + i];
+                        sum  += qs[i]*yv;
+                        suma += yv < 0 ? -yv : yv;
+                    }
+
+                    const float s = d*dy[b + j*nb];
+                    const float prod = s*(float) sum;
+                    const float proda = s*(float) suma;
+
+                    acc += (double) prod;
+                    abs += (double) proda;
+                }
+
+                // the upper bound: L + 3*sum(|y|)
+                const double t = 3.0*abs;
+                const double u = low[r + j*n_rows] + t;
+
+                const double v = (tau[j] == -INFINITY || u >= tau[j]) ? acc : u;
+
+                dst_d[r + j*ne0] = (float) v;
+            }
+        }
+    }
+
+    if (flags & 1) {
+        // the log-sum-exp over the rows
+        ggml_barrier(params->threadpool);
+
+        if (params->ith == 0) {
+            for (int64_t j = 0; j < n; j++) {
+                const float * col = dst_d + j*ne0;
+
+                float m = -INFINITY;
+                for (int64_t r = 0; r < n_rows; r++) {
+                    m = std::max(m, col[r]);
+                }
+
+                double sum = 0.0;
+                for (int64_t r = 0; r < n_rows; r++) {
+                    sum += exp((double) (col[r] - m));
+                }
+
+                dst_d[n_rows + j*ne0] = (float) (m + log(sum));
+            }
+        }
+    }
+}

@@ -25,6 +25,7 @@ extern "C" {
 #define GGML_TT_OP_DYN_CONV2     "tt_dyn_conv2"
 #define GGML_TT_OP_CANDIDATE_PATH "tt_candidate_path"
 #define GGML_TT_OP_QWEN4_HC_READ "tt_qwen4_hc_read"
+#define GGML_TT_OP_Q8_HEAD_SCREEN "tt_q8_head_screen"
 
 // parameter slots: op_params[GGML_INTERNAL_OP_PARAMS + slot]
 //
@@ -39,6 +40,8 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_HR_FLAGS = 1, // tt_qwen4_hc_read: bit 0 = the shared expert is present
     GGML_TT_PARAM_HR_R_INJ = 2, // tt_qwen4_hc_read: r_inj
     GGML_TT_PARAM_HR_EPS   = 3, // tt_qwen4_hc_read: eps (f32 bits)
+    GGML_TT_PARAM_HS_N_IN  = 0, // tt_q8_head_screen: the input dimension
+    GGML_TT_PARAM_HS_FLAGS = 1, // tt_q8_head_screen: bit 0 = the log-sum-exp row
     GGML_TT_PARAM_N_SLOTS = 8, // number of int32 slots available
 };
 
@@ -292,6 +295,149 @@ static inline struct ggml_tensor * ggml_tt_qwen4_hc_read(
     ggml_tt_set_param_f32(out, GGML_TT_PARAM_HR_EPS, eps);
 
     return out;
+}
+
+// tt_q8_head_screen: the screening of the q8 heads (S-66 O2)
+//
+// The weights of the heads are stored in the "q80p" layout (bit planes, see
+// ggml_tt_q80p_pack_rows below). The op computes, for every head row and every
+// token, the value of the row against the quantized activation and screens the
+// rows: only the rows that can be in the top-K are computed exactly, the other
+// rows get a bound that is strictly below the K-th largest value.
+//
+//   planes  I8  [34*n_in/32, n_rows]  the packed rows
+//   x       F32 [n_in, n]              the activations, n <= 8
+//   keep    I32 [n]                    how many rows are needed exactly per token
+//                                      (0 = all of them, otherwise 1..64)
+//
+// result:
+//   F32 [n_rows + (flags & 1), n]
+//     out[r, t] = the exact value of the row r for the token t, or a strict upper
+//                 bound of it (below the K-th largest value) if the row was screened out
+//     out[n_rows, t] = an approximate log-sum-exp over the rows (only if flags & 1)
+
+static inline struct ggml_tensor * ggml_tt_q8_head_screen(
+        struct ggml_context * ctx,
+        struct ggml_tensor * planes,
+        struct ggml_tensor * x,
+        struct ggml_tensor * keep,
+        int32_t               flags) {
+
+    GGML_ASSERT(planes != NULL && x != NULL && keep != NULL);
+    GGML_ASSERT(planes->type == GGML_TYPE_I8 && x->type == GGML_TYPE_F32 && keep->type == GGML_TYPE_I32);
+    GGML_ASSERT(planes->ne[0] % 34 == 0 && planes->ne[2] == 1 && planes->ne[3] == 1);
+    GGML_ASSERT(x->ne[3] == 1 && keep->ne[2] == 1 && keep->ne[3] == 1);
+    GGML_ASSERT(keep->ne[0] == x->ne[1] && keep->ne[1] == 1);
+    GGML_ASSERT(x->ne[0] == planes->ne[0]/34*32);
+    GGML_ASSERT(x->ne[1] <= 8);
+
+    const int64_t n_rows = planes->ne[1];
+    const int64_t n_in   = x->ne[0];
+
+    struct ggml_tensor * args[3] = { planes, x, keep };
+
+    struct ggml_tensor * out = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, n_rows + (flags & 1), x->ne[1], 1, 1,
+            args, 3, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_Q8_HEAD_SCREEN));
+
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_HS_N_IN,  (int32_t) n_in);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_HS_FLAGS, flags);
+
+    return out;
+}
+
+// The q80p layout: the Q8_0 rows are stored as bit planes so that the screening
+// only has to read the most significant bits of the weights.
+//
+// One row of n_in elements (n_in % 32 == 0, NB = n_in/32 blocks) occupies 34*NB bytes:
+//
+//   [0,  2*NB)      NB fp16 scales, one per block
+//   [2*NB, 18*NB)   plane A: per block 16 bytes, byte j holds the bits 2..5 of u
+//                   for the elements 2j (low nibble) and 2j+1 (high nibble)
+//   [18*NB, 26*NB)  plane B: per block 8 bytes, byte j holds the bits 6..7 of u
+//                   for the elements 4j+k at the bit positions 2k
+//   [26*NB, 34*NB)  plane C: per block 8 bytes, the bits 0..1 of u, the same order
+//
+// u = q + 128, q being the int8 value of the Q8_0 block. The screening reads the
+// scales and the planes A and B (26*NB bytes), the exact computation reads all of them.
+
+#define GGML_TT_Q80P_BYTES_PER_ROW(n_in) ((n_in)/32*34)
+
+// Q8_0 rows <-> q80p rows. The number of bytes does not change, but the two buffers
+// must be different (the transformation is not a permutation of the bytes).
+static inline void ggml_tt_q80p_pack_rows(void * dst, const void * src, int64_t n_in, int64_t n_rows) {
+    GGML_ASSERT(n_in % 32 == 0);
+
+    const int64_t nb = n_in/32;
+    const uint8_t * q = (const uint8_t *) src;
+    uint8_t * out = (uint8_t *) dst;
+
+    for (int64_t r = 0; r < n_rows; r++) {
+        const uint8_t * row = q + r*nb*34;
+        uint8_t * dst_row = out + r*nb*34;
+
+        for (int64_t b = 0; b < nb; b++) {
+            const int8_t * qs = (const int8_t *) (row + b*34 + 2);
+
+            // the scales are gathered at the start of the row
+            dst_row[2*b + 0] = row[b*34 + 0];
+            dst_row[2*b + 1] = row[b*34 + 1];
+
+            uint8_t * pa = dst_row + 2*nb + b*16;
+            uint8_t * pb = dst_row + 2*nb + 16*nb + b*8;
+            uint8_t * pc = dst_row + 2*nb + 24*nb + b*8;
+
+            for (int j = 0; j < 16; j++) {
+                const int u0 = (uint8_t) qs[2*j  ] + 128;
+                const int u1 = (uint8_t) qs[2*j+1] + 128;
+                pa[j] = (uint8_t) (((u0 >> 2) & 0xF) | (((u1 >> 2) & 0xF) << 4));
+            }
+            for (int j = 0; j < 8; j++) {
+                uint8_t hb = 0;
+                uint8_t lb = 0;
+                for (int k = 0; k < 4; k++) {
+                    const int u = (uint8_t) qs[4*j + k] + 128;
+                    hb |= (uint8_t) (((u >> 6) & 0x3) << (2*k));
+                    lb |= (uint8_t) ((u & 0x3) << (2*k));
+                }
+                pb[j] = hb;
+                pc[j] = lb;
+            }
+        }
+    }
+}
+
+static inline void ggml_tt_q80p_unpack_rows(void * dst, const void * src, int64_t n_in, int64_t n_rows) {
+    GGML_ASSERT(n_in % 32 == 0);
+
+    const int64_t nb = n_in/32;
+    const uint8_t * in = (const uint8_t *) src;
+    uint8_t * out = (uint8_t *) dst;
+
+    for (int64_t r = 0; r < n_rows; r++) {
+        const uint8_t * row = in + r*nb*34;
+        uint8_t * dst_row = out + r*nb*34;
+
+        for (int64_t b = 0; b < nb; b++) {
+            const uint8_t * pa = row + 2*nb + b*16;
+            const uint8_t * pb = row + 2*nb + 16*nb + b*8;
+            const uint8_t * pc = row + 2*nb + 24*nb + b*8;
+
+            // the scale of the block
+            dst_row[b*34 + 0] = row[2*b + 0];
+            dst_row[b*34 + 1] = row[2*b + 1];
+
+            int8_t * qs = (int8_t *) (dst_row + b*34 + 2);
+
+            for (int i = 0; i < 32; i++) {
+                const int nib = (i % 2) == 0 ? (pa[i/2] & 0xF) : (pa[i/2] >> 4);
+                const int hb  = (pb[i/4] >> (2*(i % 4))) & 0x3;
+                const int lb  = (pc[i/4] >> (2*(i % 4))) & 0x3;
+                const int u   = (nib << 2) | (hb << 6) | lb;
+                qs[i] = (int8_t) (u - 128);
+            }
+        }
+    }
 }
 
 #ifdef __cplusplus

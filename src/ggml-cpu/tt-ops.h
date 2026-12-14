@@ -15,6 +15,7 @@ extern "C" {
 void ggml_compute_forward_tt_dyn_conv2     (const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tt_candidate_path(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tt_qwen4_hc_read(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_tt_q8_head_screen(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 
 #ifdef __cplusplus
 }
