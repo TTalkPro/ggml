@@ -19,3 +19,6 @@ bool ggml_cuda_tt_op_disabled(const char * id);
 
 bool ggml_cuda_tt_dyn_conv2_supported(const ggml_tensor * op);
 void ggml_cuda_tt_dyn_conv2(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+bool ggml_cuda_tt_candidate_path_supported(const ggml_tensor * op);
+void ggml_cuda_tt_candidate_path(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

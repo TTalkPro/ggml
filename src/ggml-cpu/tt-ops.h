@@ -12,7 +12,8 @@
 extern "C" {
 #endif
 
-void ggml_compute_forward_tt_dyn_conv2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_tt_dyn_conv2     (const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_tt_candidate_path(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 
 #ifdef __cplusplus
 }
