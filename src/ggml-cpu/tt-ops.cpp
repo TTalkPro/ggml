@@ -737,3 +737,160 @@ void ggml_compute_forward_tt_q8_head_screen(
         }
     }
 }
+
+// ggml_compute_forward_tt_moe_ffn
+//
+// The CPU reference defines the semantics of the routed expert FFN (S-69 K4); see
+// ggml_tt_moe_ffn in include/ggml-tt.h for the layout of the inputs. The dot
+// products are summed in the order of the contraction index, the h vector is
+// rounded to f16 and the slots are summed in the order j = 0..k-1.
+
+// the e2m1 values (doubled, like kvalues_fp4): the value is tt_moe_fp4[nib]*ggml_ue4m3_to_fp32(scale)
+static const int8_t tt_moe_fp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+void ggml_compute_forward_tt_moe_ffn(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    if (params->ith != 0) {
+        return;
+    }
+
+    const struct ggml_tensor * x      = dst->src[0];
+    const struct ggml_tensor * ids    = dst->src[1];
+    const struct ggml_tensor * wts    = dst->src[2];
+    const struct ggml_tensor * gate   = dst->src[3];
+    const struct ggml_tensor * up     = dst->src[4];
+    const struct ggml_tensor * down   = dst->src[5];
+    const struct ggml_tensor * scales = dst->src[6]; // optional
+    const struct ggml_tensor * sh     = dst->src[7]; // optional
+    const struct ggml_tensor * sh_gate = dst->src[8]; // optional
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && wts->type == GGML_TYPE_F32);
+    GGML_ASSERT(gate->type == GGML_TYPE_NVFP4 && up->type == GGML_TYPE_NVFP4 && down->type == GGML_TYPE_NVFP4);
+    GGML_ASSERT(scales == NULL || scales->type == GGML_TYPE_F32);
+    GGML_ASSERT((sh == NULL) == (sh_gate == NULL));
+    GGML_ASSERT(sh == NULL || (sh->type == GGML_TYPE_F32 && sh_gate->type == GGML_TYPE_F32));
+    GGML_ASSERT(ggml_is_contiguous(x) && ggml_is_contiguous(ids) && ggml_is_contiguous(wts) &&
+                ggml_is_contiguous(gate) && ggml_is_contiguous(up) && ggml_is_contiguous(down) &&
+                ggml_is_contiguous(dst));
+    GGML_ASSERT(scales == NULL || ggml_is_contiguous(scales));
+    GGML_ASSERT(sh == NULL || (ggml_is_contiguous(sh) && ggml_is_contiguous(sh_gate)));
+
+    const int64_t d  = x->ne[0];
+    const int64_t t  = x->ne[1];
+    const int64_t k  = ids->ne[0];
+    const int64_t e  = gate->ne[2];
+    const int64_t ff = gate->ne[1];
+    const int32_t t_max = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_FFN_T_MAX);
+    const int32_t flags = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_FFN_FLAGS);
+
+    GGML_ASSERT(d % QK_NVFP4 == 0 && ff % QK_NVFP4 == 0);
+    GGML_ASSERT(t >= 1 && t <= t_max && t_max <= 8);
+    GGML_ASSERT(k >= 1 && e >= 1);
+    GGML_ASSERT(dst->ne[0] == d && dst->ne[1] == t);
+    GGML_ASSERT(ids->ne[1] == t && wts->ne[0] == 1 && wts->ne[1] == k && wts->ne[2] == t);
+    GGML_ASSERT(gate->ne[0] == d && gate->ne[1] == ff && up->ne[0] == d && up->ne[1] == ff && up->ne[2] == e);
+    GGML_ASSERT(down->ne[0] == ff && down->ne[1] == d && down->ne[2] == e);
+    GGML_ASSERT(scales == NULL || (scales->ne[0] == 3 && scales->ne[1] == e));
+    GGML_ASSERT((flags & 1) == (sh != NULL ? 1 : 0));
+    GGML_ASSERT(sh == NULL || (sh->ne[0] == d && sh->ne[1] == t && sh_gate->ne[0] == 1 && sh_gate->ne[1] == t));
+
+    const float * xx        = (const float *) x->data;
+    const int32_t * xids    = (const int32_t *) ids->data;
+    const float * xwts      = (const float *) wts->data;
+    const float * xscales   = scales != NULL ? (const float *) scales->data : NULL;
+    const float * xsh       = sh != NULL ? (const float *) sh->data : NULL;
+    const float * xsh_gate  = sh_gate != NULL ? (const float *) sh_gate->data : NULL;
+    float * out             = (float *) dst->data;
+
+    // one NVFP4 row of a [n_in, n_row, E] weight tensor: element (i, r, e) is at i + r*n_in + e*n_in*n_row
+    auto row = [&](const ggml_tensor * w, int64_t r, int64_t e_idx) {
+        return (const block_nvfp4 *) w->data + r*(w->ne[0]/QK_NVFP4) + e_idx*(w->ne[0]/QK_NVFP4)*w->ne[1];
+    };
+
+    std::vector<float> x16(d);
+    std::vector<ggml_fp16_t> h(ff);
+
+    for (int64_t tk = 0; tk < t; tk++) {
+        for (int64_t i = 0; i < d; i++) {
+            x16[i] = GGML_COMPUTE_FP16_TO_FP32(GGML_COMPUTE_FP32_TO_FP16(xx[i + tk*d]));
+        }
+
+        for (int64_t o = 0; o < d; o++) {
+            out[o + tk*d] = 0.0f;
+        }
+
+        for (int64_t j = 0; j < k; j++) {
+            const int64_t ei = xids[j + tk*k];
+            if (ei < 0) {
+                continue;
+            }
+            GGML_ASSERT(ei < e);
+            const float w = xwts[j + tk*k];
+            const float sg = xscales != NULL ? xscales[ei] : 1.0f;
+            const float su = xscales != NULL ? xscales[e + ei] : 1.0f;
+            const float sd = xscales != NULL ? xscales[2*e + ei] : 1.0f;
+
+            for (int64_t r = 0; r < ff; r++) {
+                const block_nvfp4 * rg = row(gate, r, ei);
+                const block_nvfp4 * ru = row(up,   r, ei);
+
+                float acc_g = 0.0f;
+                float acc_u = 0.0f;
+                for (int64_t b = 0; b < d/QK_NVFP4; b++) {
+                    for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
+                        const float dg = ggml_ue4m3_to_fp32(rg[b].d[s]);
+                        const float du = ggml_ue4m3_to_fp32(ru[b].d[s]);
+                        // the low nibbles are the first 8 values of the sub-block, the high nibbles the last 8
+                        for (int jj = 0; jj < QK_NVFP4_SUB/2; jj++) {
+                            const int64_t i0 = b*QK_NVFP4 + s*QK_NVFP4_SUB + jj;
+                            acc_g += tt_moe_fp4[rg[b].qs[8*s + jj] & 0x0F]*dg*x16[i0];
+                            acc_u += tt_moe_fp4[ru[b].qs[8*s + jj] & 0x0F]*du*x16[i0];
+                        }
+                        for (int jj = 0; jj < QK_NVFP4_SUB/2; jj++) {
+                            const int64_t i0 = b*QK_NVFP4 + s*QK_NVFP4_SUB + QK_NVFP4_SUB/2 + jj;
+                            acc_g += tt_moe_fp4[rg[b].qs[8*s + jj] >> 4]*dg*x16[i0];
+                            acc_u += tt_moe_fp4[ru[b].qs[8*s + jj] >> 4]*du*x16[i0];
+                        }
+                    }
+                }
+
+                const float g = sg*acc_g;
+                const float u = su*acc_u;
+                h[r] = GGML_COMPUTE_FP32_TO_FP16((g/(1.0f + expf(-g)))*u);
+            }
+
+            for (int64_t o = 0; o < d; o++) {
+                const block_nvfp4 * rd = row(down, o, ei);
+
+                float acc_d = 0.0f;
+                for (int64_t b = 0; b < ff/QK_NVFP4; b++) {
+                    for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
+                        const float dd = ggml_ue4m3_to_fp32(rd[b].d[s]);
+                        for (int jj = 0; jj < QK_NVFP4_SUB/2; jj++) {
+                            const int64_t i0 = b*QK_NVFP4 + s*QK_NVFP4_SUB + jj;
+                            acc_d += tt_moe_fp4[rd[b].qs[8*s + jj] & 0x0F]*dd*GGML_COMPUTE_FP16_TO_FP32(h[i0]);
+                        }
+                        for (int jj = 0; jj < QK_NVFP4_SUB/2; jj++) {
+                            const int64_t i0 = b*QK_NVFP4 + s*QK_NVFP4_SUB + QK_NVFP4_SUB/2 + jj;
+                            acc_d += tt_moe_fp4[rd[b].qs[8*s + jj] >> 4]*dd*GGML_COMPUTE_FP16_TO_FP32(h[i0]);
+                        }
+                    }
+                }
+
+                out[o + tk*d] += w*sd*acc_d;
+            }
+        }
+
+        if (xsh != NULL) {
+            const float g = 1.0f/(1.0f + expf(-xsh_gate[tk]));
+            for (int64_t o = 0; o < d; o++) {
+                out[o + tk*d] += xsh[o + tk*d]*g;
+            }
+        }
+    }
+}

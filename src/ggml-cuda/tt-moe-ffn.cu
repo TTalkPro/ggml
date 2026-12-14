@@ -1,0 +1,450 @@
+#include "tt-ops.cuh"
+
+#include "ggml-tt.h"
+#include "mma.cuh"
+
+#include <cstdint>
+
+// tt_moe_ffn: the NVFP4 routed expert FFN for T <= 8 tokens (S-69 K4).
+//
+// The semantics are defined by the CPU reference (src/ggml-cpu/tt-ops.cpp) and
+// documented on ggml_tt_moe_ffn (include/ggml-tt.h). The design follows the split
+// of the basalt expert kernels (rewritten, no code taken): three kernels on the
+// stream, the tokens of a window are the columns of the mma, so the result of a
+// token does not depend on the other tokens of the window (bitwise T invariance).
+//
+//   gate_up  one CTA per (expert, 64 rows): the token activations are staged in
+//            shared memory per 64-value block, the NVFP4 weights are decoded
+//            straight from global memory into the mma A fragments
+//            (cvt.rn.f16x2.e2m1x2, the sub-block scale is folded into the f16
+//            weights, which is exact), gate and up run the same tiles, the
+//            SwiGLU epilogue writes h[e, r, t] as f16.
+//   down     one CTA per (expert, 64 rows): down_e @ h with the same tiles, the
+//            result is written to acc[(j, t), o] for every slot (j, t) that
+//            routes to the expert.
+//   reduce   the weighted sum over the slots in the fixed order j = 0..k-1 plus
+//            the shared expert.
+//
+// Every CTA scans ids itself (k*T <= 64 values) and exits if no slot routes to
+// its expert. All kernels go through ggml_cuda_kernel_launch (the PDL attribute
+// is set for PTX >= 90) and start with ggml_cuda_pdl_sync() because they consume
+// the results of the previous kernel and the inputs may have been written by the
+// kernel before.
+//
+// NVFP4 block: 64 values = 4 sub-blocks of 16 with one UE4M3 scale each, 32
+// bytes of packed e2m1. Byte qs[8*s + jj] holds the values 16*s + jj (low nibble)
+// and 16*s + jj + 8 (high nibble). With the k16 mma steps aligned to the
+// sub-blocks, lane m of a quad needs the two bytes 8*s + 2*m and 8*s + 2*m + 1
+// of a row for its A fragment.
+
+#define TT_MOE_T_MAX      8
+#define TT_MOE_ROWS       64  // weight rows per CTA (4 warps x 16 rows)
+#define TT_MOE_THREADS    128
+#define TT_MOE_SA_STRIDE  72  // 64 + 8: the B fragment loads of the 8 tokens are then conflict free
+
+// The kernels are declared for every architecture (the host side needs them for
+// the launch), the bodies that use the e2m1 cvt are only compiled for Blackwell.
+
+namespace tt_moe_ffn_kernels {
+
+using namespace ggml_cuda_mma;
+
+using a_tile = tile<16, 8, half2>;
+using b_tile = tile<8, 8, half2>;
+using d_tile = tile<16, 8, float>;
+
+// the two e2m1 values of a byte: .lo = low nibble, .hi = high nibble
+static __device__ __forceinline__ half2 cvt_fp4x2(uint32_t b) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+uint32_t r;
+asm("{ .reg .b8 lo, hi;\n"
+    " mov.b16 {lo, hi}, %1;\n"
+    " cvt.rn.f16x2.e2m1x2 %0, lo; }\n"
+    : "=r"(r) : "h"((uint16_t) b));
+return *reinterpret_cast<half2 *>(&r);
+#else
+    GGML_UNUSED(b);
+    NO_DEVICE_CODE;
+    return __float2half2_rn(0.0f);
+#endif
+}
+
+// the A fragment values of one row for the sub-block s of lane m (quad index):
+// k = 16*s + 2*m + {0, 1} (lo) and k + 8 (hi), the sub-block scale folded in
+static __device__ __forceinline__ void a_frag(const block_nvfp4 * blk, int s, int m, half2 & lo, half2 & hi) {
+    const uint16_t qs = *(const uint16_t *) (blk->qs + 8*s + 2*m);
+    const half2   sc = __half2half2(__float2half(2.0f*ggml_cuda_ue4m3_to_fp32(blk->d[s])));
+    const half2   c0 = __hmul2(cvt_fp4x2(qs & 0xff), sc);
+    const half2   c1 = __hmul2(cvt_fp4x2(qs >> 8), sc);
+    lo = __halves2half2(__low2half(c0),  __low2half(c1));
+    hi = __halves2half2(__high2half(c0), __high2half(c1));
+}
+
+// stage sa[t][k] = f16(src[k  t*stride]) for the tokens of the window, the
+// rows of the unused tokens stay zero (the array was zeroed once)
+static __device__ __forceinline__ void stage_x(__shared__ half (*sa)[TT_MOE_SA_STRIDE], const float * src, int64_t stride, int t) {
+    const int tid = threadIdx.x;
+    for (int i = tid; i < t*QK_NVFP4; i += TT_MOE_THREADS) {
+        const int kk = i % QK_NVFP4;
+        const int tt = i / QK_NVFP4;
+        sa[tt][kk] = __float2half(src[kk + (int64_t) tt*stride]);
+    }
+}
+
+// one CTA: expert blockIdx.y, the rows [64*blockIdx.x, +64) of gate and up
+template <bool HAS_SCALES>
+static __global__ __launch_bounds__(TT_MOE_THREADS) void tt_moe_ffn_gate_up(
+        const float * x,
+        const int32_t * ids,
+        const block_nvfp4 * gate,
+        const block_nvfp4 * up,
+        const float * scales,
+        half * h,
+        const int e_total,
+        const int k,
+        const int t,
+        const int d,
+        const int ff) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    ggml_cuda_pdl_sync();
+
+    const int e   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+
+    // the tokens routed to this expert (ids is [k, T]: slot idx belongs to token idx / k)
+    uint32_t used = 0;
+    for (int idx = 0; idx < k*t; idx++) {
+        used |= (uint32_t) (ids[idx] == e) << (idx / k);
+    }
+    if (used == 0) {
+        return;
+    }
+
+    const float sg = HAS_SCALES ? scales[e]             : 1.0f;
+    const float su = HAS_SCALES ? scales[e_total + e]   : 1.0f;
+
+    // the rows of this lane: row_a and row_a + 8, the quad index m
+    const int row_a = TT_MOE_ROWS*blockIdx.x + 16*warp + lane/4;
+    const int m     = lane % 4;
+    const int64_t db = d / QK_NVFP4;  // blocks per row
+    const int64_t eb = (int64_t) e*d*ff / QK_NVFP4;
+    const block_nvfp4 * ga = gate + row_a*db + eb;
+    const block_nvfp4 * ua = up   + row_a*db + eb;
+
+    __shared__ half sa[TT_MOE_T_MAX][TT_MOE_SA_STRIDE];
+    for (int i = tid; i < TT_MOE_T_MAX*TT_MOE_SA_STRIDE; i += TT_MOE_THREADS) {
+        ((half *) sa)[i] = __float2half(0.0f);
+    }
+    __syncthreads();
+
+    d_tile dg = {};
+    d_tile du = {};
+
+    for (int64_t kb = 0; kb < db; kb++) {
+        stage_x(sa, x + kb*QK_NVFP4, d, t);
+        __syncthreads();
+
+#pragma unroll
+        for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
+            a_tile ag;
+            a_tile au;
+            b_tile b;
+            a_frag(ga + kb,        s, m, ag.x[0], ag.x[2]);
+            a_frag(ga + kb + 8*db, s, m, ag.x[1], ag.x[3]);
+            a_frag(ua + kb,        s, m, au.x[0], au.x[2]);
+            a_frag(ua + kb + 8*db, s, m, au.x[1], au.x[3]);
+            b.x[0] = *(const half2 *) (sa[lane/4] + 16*s + 2*m);
+            b.x[1] = *(const half2 *) (sa[lane/4] + 16*s + 8 + 2*m);
+            mma(dg, ag, b);
+            mma(du, au, b);
+        }
+        __syncthreads();
+    }
+
+    // SwiGLU epilogue: D.x[0], D.x[1] = row_a, D.x[2], D.x[3] = row_a + 8,
+    // the columns are the tokens 2*m and 2*m + 1
+    half * he = h + (int64_t) e*ff*t;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        const int tok = 2*m + (l % 2);
+        if (tok < t && (used & (1u << tok))) {
+            const float g = sg*dg.x[l];
+            const float u = su*du.x[l];
+            he[(row_a + (l/2)*8)*t + tok] = __float2half((g/(1.0f + expf(-g)))*u);
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, ids, gate, up, scales, h, e_total, k, t, d, ff);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// one CTA: expert blockIdx.y, the rows [64*blockIdx.x, +64) of down
+static __global__ __launch_bounds__(TT_MOE_THREADS) void tt_moe_ffn_down(
+        const int32_t * ids,
+        const half * h,
+        const block_nvfp4 * down,
+        float * acc,
+        const int k,
+        const int t,
+        const int d,
+        const int ff) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    ggml_cuda_pdl_sync();
+
+    const int e   = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid % WARP_SIZE;
+
+    bool any = false;
+    for (int idx = 0; idx < k*t; idx++) {
+        any |= ids[idx] == e;
+    }
+    if (!any) {
+        return;
+    }
+
+    const int row_a = TT_MOE_ROWS*blockIdx.x + 16*warp + lane/4;
+    const int m     = lane % 4;
+    const int64_t fb = ff / QK_NVFP4;
+    const block_nvfp4 * wb = down + row_a*fb + (int64_t) e*ff*d / QK_NVFP4;
+    const half * he = h + (int64_t) e*ff*t;
+
+    __shared__ half sa[TT_MOE_T_MAX][TT_MOE_SA_STRIDE];
+    for (int i = tid; i < TT_MOE_T_MAX*TT_MOE_SA_STRIDE; i += TT_MOE_THREADS) {
+        ((half *) sa)[i] = __float2half(0.0f);
+    }
+    __syncthreads();
+
+    d_tile dd = {};
+
+    for (int64_t kb = 0; kb < fb; kb++) {
+        for (int i = tid; i < t*QK_NVFP4; i += TT_MOE_THREADS) {
+            const int kk = i % QK_NVFP4;
+            const int tt = i / QK_NVFP4;
+            sa[tt][kk] = he[(kb*QK_NVFP4 + kk)*t + tt];
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
+            a_tile a;
+            b_tile b;
+            a_frag(wb + kb,        s, m, a.x[0], a.x[2]);
+            a_frag(wb + kb + 8*fb, s, m, a.x[1], a.x[3]);
+            b.x[0] = *(const half2 *) (sa[lane/4] + 16*s + 2*m);
+            b.x[1] = *(const half2 *) (sa[lane/4] + 16*s + 8 + 2*m);
+            mma(dd, a, b);
+        }
+        __syncthreads();
+    }
+
+    // the slot (j, tok) = (idx % k, idx / k) routes to this expert: write its rows of acc[j, tok]
+    for (int idx = 0; idx < k*t; idx++) {
+        if (ids[idx] != e) {
+            continue;
+        }
+        const int j   = idx % k;
+        const int tok = idx / k;
+#pragma unroll
+        for (int l = 0; l < 4; l++) {
+            if (tok == 2*m + (l % 2)) {
+                acc[(size_t) (j*t + tok)*d + row_a + (l/2)*8] = dd.x[l];
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(ids, h, down, acc, k, t, d, ff);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// one CTA: 256 rows of one token, the slots are summed in the order j = 0..k-1
+template <bool HAS_SCALES, bool HAS_SH>
+static __global__ void __launch_bounds__(256) tt_moe_ffn_reduce(
+        const int32_t * ids,
+        const float * wts,
+        const float * acc,
+        const float * scales,
+        const float * sh,
+        const float * sh_gate,
+        float * dst,
+        const int e_total,
+        const int k,
+        const int t,
+        const int d) {
+#if defined(BLACKWELL_MMA_AVAILABLE)
+    ggml_cuda_pdl_sync();
+
+    const int tok = blockIdx.y;
+    const int o   = 256*blockIdx.x + threadIdx.x;
+
+    float y = 0.0f;
+    for (int j = 0; j < k; j++) {
+        const int e = ids[j + k*tok];
+        if (e >= 0) {
+            const float sd = HAS_SCALES ? scales[2*e_total + e] : 1.0f;
+            y += wts[j + k*tok]*sd*acc[(size_t) (j*t + tok)*d + o];
+        }
+    }
+    if (HAS_SH) {
+        y += sh[o + (size_t) tok*d]*(1.0f/(1.0f + expf(-sh_gate[tok])));
+    }
+    dst[o + (size_t) tok*d] = y;
+#else
+    GGML_UNUSED_VARS(ids, wts, acc, scales, sh, sh_gate, dst, e_total, k, t, d);
+    NO_DEVICE_CODE;
+#endif
+}
+
+} // namespace tt_moe_ffn_kernels
+
+using namespace tt_moe_ffn_kernels;
+
+static void tt_moe_ffn_launch(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const int t, const int d, const int ff, const int k, const int64_t e, const bool has_scales, const bool has_sh) {
+    const float * x         = (const float *) dst->src[0]->data;
+    const int32_t * ids     = (const int32_t *) dst->src[1]->data;
+    const float * wts       = (const float *) dst->src[2]->data;
+    const block_nvfp4 * gate = (const block_nvfp4 *) dst->src[3]->data;
+    const block_nvfp4 * up   = (const block_nvfp4 *) dst->src[4]->data;
+    const block_nvfp4 * down = (const block_nvfp4 *) dst->src[5]->data;
+    const float * scales    = has_scales ? (const float *) dst->src[6]->data : nullptr;
+    const float * sh        = has_sh ? (const float *) dst->src[7]->data : nullptr;
+    const float * sh_gate   = has_sh ? (const float *) dst->src[8]->data : nullptr;
+
+    // h[e, r, t] f16 (the SwiGLU output of the expert), acc[(j, t), o] f32 (the
+    // down output of the slot before the weights)
+    ggml_cuda_pool_alloc<half>  h(ctx.pool(), (size_t) e*ff*t);
+    ggml_cuda_pool_alloc<float> acc(ctx.pool(), (size_t) k*t*d);
+
+    const int e_total = (int) e;
+    const cudaStream_t stream = ctx.stream();
+    const dim3 grid_gu(ff / TT_MOE_ROWS, (unsigned) e);
+    const dim3 grid_dn(d / TT_MOE_ROWS,  (unsigned) e);
+    const dim3 grid_rd(d / 256, (unsigned) t);
+    const dim3 block(TT_MOE_THREADS);
+
+    if (has_scales) {
+        ggml_cuda_kernel_launch(
+            tt_moe_ffn_gate_up<true>,
+            ggml_cuda_kernel_launch_params(grid_gu, block, 0, stream),
+            x, ids, gate, up, scales, h.get(), e_total, k, t, d, ff);
+    } else {
+        ggml_cuda_kernel_launch(
+            tt_moe_ffn_gate_up<false>,
+            ggml_cuda_kernel_launch_params(grid_gu, block, 0, stream),
+            x, ids, gate, up, scales, h.get(), e_total, k, t, d, ff);
+    }
+
+    ggml_cuda_kernel_launch(
+        tt_moe_ffn_down,
+        ggml_cuda_kernel_launch_params(grid_dn, block, 0, stream),
+        ids, (const half *) h.get(), down, acc.get(), k, t, d, ff);
+
+    if (has_scales) {
+        if (has_sh) {
+            ggml_cuda_kernel_launch(
+                tt_moe_ffn_reduce<true, true>,
+                ggml_cuda_kernel_launch_params(grid_rd, dim3(256), 0, stream),
+                ids, wts, acc.get(), scales, sh, sh_gate, (float *) dst->data, e_total, k, t, d);
+        } else {
+            ggml_cuda_kernel_launch(
+                tt_moe_ffn_reduce<true, false>,
+                ggml_cuda_kernel_launch_params(grid_rd, dim3(256), 0, stream),
+                ids, wts, acc.get(), scales, sh, sh_gate, (float *) dst->data, e_total, k, t, d);
+        }
+    } else {
+        if (has_sh) {
+            ggml_cuda_kernel_launch(
+                tt_moe_ffn_reduce<false, true>,
+                ggml_cuda_kernel_launch_params(grid_rd, dim3(256), 0, stream),
+                ids, wts, acc.get(), scales, sh, sh_gate, (float *) dst->data, e_total, k, t, d);
+        } else {
+            ggml_cuda_kernel_launch(
+                tt_moe_ffn_reduce<false, false>,
+                ggml_cuda_kernel_launch_params(grid_rd, dim3(256), 0, stream),
+                ids, wts, acc.get(), scales, sh, sh_gate, (float *) dst->data, e_total, k, t, d);
+        }
+    }
+}
+
+bool ggml_cuda_tt_moe_ffn_supported(const ggml_tensor * op) {
+    if (ggml_cuda_tt_op_disabled(GGML_TT_OP_MOE_FFN)) {
+        return false;
+    }
+
+    const ggml_tensor * x        = op->src[0];
+    const ggml_tensor * ids      = op->src[1];
+    const ggml_tensor * wts      = op->src[2];
+    const ggml_tensor * gate     = op->src[3];
+    const ggml_tensor * up       = op->src[4];
+    const ggml_tensor * down     = op->src[5];
+    const ggml_tensor * scales   = op->src[6]; // optional
+    const ggml_tensor * sh       = op->src[7]; // optional
+    const ggml_tensor * sh_gate  = op->src[8]; // optional
+
+    if ((sh == NULL) != (sh_gate == NULL)) {
+        return false;
+    }
+
+    if (op->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        wts->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_NVFP4 || up->type != GGML_TYPE_NVFP4 ||
+        down->type != GGML_TYPE_NVFP4 ||
+        (scales != NULL && scales->type != GGML_TYPE_F32) ||
+        (sh != NULL && (sh->type != GGML_TYPE_F32 || sh_gate->type != GGML_TYPE_F32))) {
+        return false;
+    }
+
+    const int64_t d  = x->ne[0];
+    const int64_t t  = x->ne[1];
+    const int64_t k  = ids->ne[0];
+    const int64_t e  = gate->ne[2];
+    const int64_t ff = gate->ne[1];
+    const int32_t t_max = ggml_tt_get_param_i32(op, GGML_TT_PARAM_FFN_T_MAX);
+    const int32_t flags = ggml_tt_get_param_i32(op, GGML_TT_PARAM_FFN_FLAGS);
+
+    if (x->ne[2] != 1 || x->ne[3] != 1 ||
+        ids->ne[1] != t || ids->ne[2] != 1 || ids->ne[3] != 1 ||
+        wts->ne[0] != 1 || wts->ne[1] != k || wts->ne[2] != t || wts->ne[3] != 1 ||
+        gate->ne[0] != d || up->ne[0] != d || up->ne[1] != ff || up->ne[2] != e ||
+        gate->ne[3] != 1 || up->ne[3] != 1 ||
+        down->ne[0] != ff || down->ne[1] != d || down->ne[2] != e || down->ne[3] != 1 ||
+        op->ne[0] != d || op->ne[1] != t || op->ne[2] != 1 || op->ne[3] != 1 ||
+        (scales != NULL && (scales->ne[0] != 3 || scales->ne[1] != e || scales->ne[2] != 1 || scales->ne[3] != 1)) ||
+        (sh != NULL && (sh->ne[0] != d || sh->ne[1] != t || sh->ne[2] != 1 || sh->ne[3] != 1 ||
+                        sh_gate->ne[0] != 1 || sh_gate->ne[1] != t || sh_gate->ne[2] != 1 || sh_gate->ne[3] != 1))) {
+        return false;
+    }
+
+    // the kernel is built for 64-row tiles of whole NVFP4 blocks and a window of at most 8 tokens
+    if (d < 256 || d % 256 != 0 || ff < 256 || ff % 256 != 0 || k < 1 || e < 1 ||
+        t < 1 || t > t_max || t_max > TT_MOE_T_MAX ||
+        ((flags & 1) != 0) != (sh != NULL) || (sh == NULL) != (sh_gate == NULL)) {
+        return false;
+    }
+
+    // the kernels are only compiled for Blackwell (the e2m1 cvt and the f16 mma)
+    const int device = ggml_cuda_get_device();
+    if (!blackwell_mma_available(ggml_cuda_info().devices[device].cc)) {
+        return false;
+    }
+
+    return ggml_is_contiguous(x) && ggml_is_contiguous(ids) && ggml_is_contiguous(wts) &&
+        ggml_is_contiguous(gate) && ggml_is_contiguous(up) && ggml_is_contiguous(down) &&
+        ggml_is_contiguous(op) &&
+        (scales == NULL || ggml_is_contiguous(scales)) &&
+        (sh == NULL || (ggml_is_contiguous(sh) && ggml_is_contiguous(sh_gate)));
+}
+
+void ggml_cuda_tt_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+
+    tt_moe_ffn_launch(ctx, dst,
+        (int) x->ne[1], (int) x->ne[0], (int) dst->src[3]->ne[1], (int) dst->src[1]->ne[0],
+        dst->src[3]->ne[2], dst->src[6] != nullptr, dst->src[7] != nullptr);
+}

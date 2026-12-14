@@ -27,6 +27,7 @@ extern "C" {
 #define GGML_TT_OP_QWEN4_HC_READ "tt_qwen4_hc_read"
 #define GGML_TT_OP_Q8_HEAD_SCREEN "tt_q8_head_screen"
 #define GGML_TT_OP_GDN_STEP      "tt_gdn_step"
+#define GGML_TT_OP_MOE_FFN       "tt_moe_ffn"
 
 // parameter slots: op_params[GGML_INTERNAL_OP_PARAMS + slot]
 //
@@ -51,6 +52,8 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_GDN_EPS_NORM  = 5, // tt_gdn_step: the output rmsnorm eps (f32 bits)
     GGML_TT_PARAM_GDN_GATE    = 6, // tt_gdn_step: 0 = sigmoid gate, 1 = silu gate
     GGML_TT_PARAM_GDN_MODE    = 7, // tt_gdn_step: 0 = inplace states, 1 = read-only states
+    GGML_TT_PARAM_FFN_T_MAX   = 0, // tt_moe_ffn: the token capacity of the node (<= 8)
+    GGML_TT_PARAM_FFN_FLAGS   = 1, // tt_moe_ffn: bit 0 = the shared expert is present
     GGML_TT_PARAM_MOE_RING    = 0, // tt_moe_*: the ring sequence number
     GGML_TT_PARAM_MOE_FLAGS   = 1, // tt_moe_*: operation flags
     GGML_TT_PARAM_MOE_LAYER   = 2, // tt_moe_*: the layer
@@ -451,6 +454,91 @@ static inline struct ggml_tensor * ggml_tt_gdn_step(
     ggml_tt_set_param_f32(out, GGML_TT_PARAM_GDN_EPS_NORM, eps_norm);
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_GATE,   gate);
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_GDN_MODE,   mode);
+
+    return out;
+}
+
+// tt_moe_ffn: the NVFP4 routed expert FFN for T <= 8 tokens (S-69 K4)
+//
+// One node runs the FFN of the top-k experts of T tokens and their weighted sum
+// (decode step with a speculative window):
+//
+//   x        [d, T] F32
+//   ids      [k, T] I32: the expert of slot j of token t, -1 = the slot is skipped
+//   wts      [1, k, T] F32: the weight of the slot
+//   gate     [d, ff, E] NVFP4: row r of expert e is gate[:, r, e]
+//   up       [d, ff, E] NVFP4: like gate
+//   down     [ff, d, E] NVFP4: row o of expert e is down[:, o, e]
+//   scales   [3, E] F32, optional: {gate, up, down} scale of expert e, 1 if NULL
+//   sh       [d, T] F32, optional: the output of the shared expert
+//   sh_gate  [1, T] F32, optional: the gate of the shared expert
+//
+// with x16[i] = f16(x[i]) and silu(v) = v / (1 + exp(-v)):
+//
+//   h[r]    = f16( silu(s_g[e] * (gate_r . x16)) * (s_u[e] * (up_r . x16)) )
+//   y[o, t] = sum_j wts[j, t] * s_d[e_j] * (down_o . h)  (+ sh[o, t] * sigmoid(sh_gate[t]))
+//
+// the slots are summed in the order j = 0..k-1, a slot with id -1 contributes
+// nothing. The result is [d, T] F32.
+//
+// d and ff must be multiples of 256, t_max (the token capacity the node is built
+// for) is at most 8. The CUDA implementation needs the result of a token to be
+// independent of the other tokens in the window (bitwise T invariance).
+
+static inline struct ggml_tensor * ggml_tt_moe_ffn(
+        struct ggml_context * ctx,
+        struct ggml_tensor * x,
+        struct ggml_tensor * ids,
+        struct ggml_tensor * wts,
+        struct ggml_tensor * gate,
+        struct ggml_tensor * up,
+        struct ggml_tensor * down,
+        struct ggml_tensor * scales,
+        struct ggml_tensor * sh,
+        struct ggml_tensor * sh_gate,
+        int32_t t_max) {
+
+    GGML_ASSERT(x != NULL && ids != NULL && wts != NULL);
+    GGML_ASSERT(gate != NULL && up != NULL && down != NULL);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32 && wts->type == GGML_TYPE_F32);
+    GGML_ASSERT(gate->type == GGML_TYPE_NVFP4 && up->type == GGML_TYPE_NVFP4 && down->type == GGML_TYPE_NVFP4);
+    GGML_ASSERT(t_max >= 1 && t_max <= 8);
+    GGML_ASSERT((sh == NULL) == (sh_gate == NULL));
+
+    const int64_t d  = x->ne[0];
+    const int64_t t  = x->ne[1];
+    const int64_t k  = ids->ne[0];
+    const int64_t e  = gate->ne[2];
+    const int64_t ff = gate->ne[1];
+
+    GGML_ASSERT(d >= 256 && d % 256 == 0);
+    GGML_ASSERT(ff >= 256 && ff % 256 == 0);
+    GGML_ASSERT(k >= 1 && e >= 1);
+    GGML_ASSERT(t >= 1 && t <= t_max);
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(ids->ne[1] == t && ids->ne[2] == 1 && ids->ne[3] == 1);
+    GGML_ASSERT(wts->ne[0] == 1 && wts->ne[1] == k && wts->ne[2] == t && wts->ne[3] == 1);
+    GGML_ASSERT(gate->ne[0] == d && up->ne[0] == d && up->ne[1] == ff && up->ne[2] == e);
+    GGML_ASSERT(gate->ne[3] == 1 && up->ne[3] == 1);
+    GGML_ASSERT(down->ne[0] == ff && down->ne[1] == d && down->ne[2] == e && down->ne[3] == 1);
+    if (scales != NULL) {
+        GGML_ASSERT(scales->type == GGML_TYPE_F32);
+        GGML_ASSERT(scales->ne[0] == 3 && scales->ne[1] == e && scales->ne[2] == 1 && scales->ne[3] == 1);
+    }
+    if (sh != NULL) {
+        GGML_ASSERT(sh->type == GGML_TYPE_F32 && sh_gate->type == GGML_TYPE_F32);
+        GGML_ASSERT(sh->ne[0] == d && sh->ne[1] == t && sh->ne[2] == 1 && sh->ne[3] == 1);
+        GGML_ASSERT(sh_gate->ne[0] == 1 && sh_gate->ne[1] == t && sh_gate->ne[2] == 1 && sh_gate->ne[3] == 1);
+    }
+
+    struct ggml_tensor * args[9] = { x, ids, wts, gate, up, down, scales, sh, sh_gate };
+
+    struct ggml_tensor * out = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, d, t, 1, 1,
+            args, 9, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_MOE_FFN));
+
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_FFN_T_MAX, t_max);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_FFN_FLAGS, sh != NULL ? 1 : 0);
 
     return out;
 }

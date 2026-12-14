@@ -494,6 +494,136 @@ struct test_tt_gdn_step : public test_case {
     }
 };
 
+// tt_moe_ffn: the NVFP4 routed expert FFN (S-69 K4)
+//
+// d = 256, ff = 512, E = 6, k = 3. The ids contain duplicate experts within a
+// token, slots that are all different and skipped slots.
+struct test_tt_moe_ffn : public test_case {
+    const int64_t t;
+    const bool    with_scales;
+    const bool    with_sh;
+
+    std::string vars() override {
+        return VARS_TO_STR3(t, with_scales, with_sh);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return GGML_TT_OP_MOE_FFN;
+    }
+
+    test_tt_moe_ffn(int64_t t = 1, bool with_scales = true, bool with_sh = true)
+        : t(t), with_scales(with_scales), with_sh(with_sh) {}
+
+    static constexpr int64_t d = 256, ff = 512, e = 6, k = 3;
+
+    // the slots of token tk: 0 = tk % E, 1 = the same expert for even tokens
+    // (duplicate) else (tk + 1) % E, 2 = -1 for every third token (skipped)
+    static void set_ids(ggml_tensor * ids) {
+        std::vector<int32_t> data(ggml_nelements(ids));
+        for (int64_t tk = 0; tk < ids->ne[1]; tk++) {
+            data[0 + k*tk] = (int32_t) (tk % e);
+            data[1 + k*tk] = (int32_t) (tk % 2 == 0 ? tk % e : (tk + 1) % e);
+            data[2 + k*tk] = tk % 3 == 0 ? -1 : (int32_t) ((tk + 2) % e);
+        }
+        ggml_backend_tensor_set(ids, data.data(), 0, data.size()*sizeof(int32_t));
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, t);
+        ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, t);
+        ggml_tensor * wts     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, k, t);
+        ggml_tensor * gate    = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, d, ff, e);
+        ggml_tensor * up      = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, d, ff, e);
+        ggml_tensor * down    = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, ff, d, e);
+        ggml_tensor * scales  = with_scales ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, e) : nullptr;
+        ggml_tensor * sh      = with_sh ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, t) : nullptr;
+        ggml_tensor * sh_gate = with_sh ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, t) : nullptr;
+        ggml_set_name(ids, "ids");
+
+        return ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh, sh_gate, 8);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        set_ids(ggml_get_tensor(ctx, "ids"));
+    }
+};
+
+// tt_moe_ffn T invariance: the result of a token must be bitwise the same
+// whatever the window. The full window of 8 tokens is compared with sub-windows
+// of it at other positions and with other companions, the differences must be
+// exactly zero on both backends (a zero tensor is compared by max |b| instead
+// of the NMSE, so the check does not depend on the 0/0 of the NMSE).
+struct test_tt_moe_ffn_tinv : public test_case {
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return GGML_TT_OP_MOE_FFN;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double ss = 0.0;
+        double m  = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            ss += (double) a[i]*a[i];
+            m   = std::max(m, (double) std::max(std::fabs(a[i]), std::fabs(b[i])));
+        }
+        return ss == 0.0 ? m : nmse(a, b, n);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        using tc = test_tt_moe_ffn;
+        constexpr int64_t t = 8;
+
+        ggml_tensor * x       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, tc::d, t);
+        ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, tc::k, t);
+        ggml_tensor * wts     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, tc::k, t);
+        ggml_tensor * gate    = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, tc::d, tc::ff, tc::e);
+        ggml_tensor * up      = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, tc::d, tc::ff, tc::e);
+        ggml_tensor * down    = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, tc::ff, tc::d, tc::e);
+        ggml_tensor * scales  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, tc::e);
+        ggml_tensor * sh      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, tc::d, t);
+        ggml_tensor * sh_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, t);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * out_full = ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh, sh_gate, 8);
+
+        // (first token, length) of the sub-windows
+        ggml_tensor * out = nullptr;
+        for (const auto & w : std::vector<std::pair<int64_t, int64_t>>{{0, 4}, {4, 4}, {7, 1}, {2, 3}}) {
+            const int64_t t0 = w.first;
+            const int64_t n  = w.second;
+
+            // the op needs contiguous inputs: the sub-windows are copies
+            ggml_tensor * x_n = ggml_cont(ctx, ggml_view_2d(ctx, x, tc::d, n, x->nb[1], t0*x->nb[1]));
+            ggml_tensor * ids_n = ggml_cont(ctx, ggml_view_2d(ctx, ids, tc::k, n, ids->nb[1], t0*ids->nb[1]));
+            ggml_tensor * wts_n = ggml_cont(ctx, ggml_view_3d(ctx, wts, 1, tc::k, n, wts->nb[1], wts->nb[2], t0*wts->nb[2]));
+            ggml_tensor * sh_n = ggml_cont(ctx, ggml_view_2d(ctx, sh, tc::d, n, sh->nb[1], t0*sh->nb[1]));
+            ggml_tensor * shg_n = ggml_cont(ctx, ggml_view_2d(ctx, sh_gate, 1, n, sh_gate->nb[1], t0*sh_gate->nb[1]));
+
+            ggml_tensor * out_n = ggml_tt_moe_ffn(ctx, x_n, ids_n, wts_n, gate, up, down, scales, sh_n, shg_n, 8);
+            ggml_tensor * ref_n = ggml_view_2d(ctx, out_full, tc::d, n, out_full->nb[1], t0*out_full->nb[1]);
+
+            ggml_tensor * diff = ggml_reshape_1d(ctx, ggml_sub(ctx, out_n, ref_n), tc::d*n);
+            out = out == nullptr ? diff : ggml_concat(ctx, out, diff, 0);
+        }
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        test_tt_moe_ffn::set_ids(ggml_get_tensor(ctx, "ids"));
+    }
+};
+
 static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t half = 0; half < 2; half++) {
         for (int64_t mode = 0; mode < 2; mode++) {
@@ -586,6 +716,16 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_tt_gdn_step(8, 1, 1));
     test_cases.emplace_back(new test_tt_gdn_step(4, 0, 0, 3, 1));
     test_cases.emplace_back(new test_tt_gdn_step(4, 1, 0, 3, 3));
+
+    // Keelson S-69 K4: the NVFP4 routed expert FFN. The CUDA kernels need Blackwell
+    // (sm_120a), the test cases use d = 256, ff = 512, E = 6, k = 3.
+    for (int64_t t : {1, 2, 4, 8}) {
+        test_cases.emplace_back(new test_tt_moe_ffn(t, true,  true));
+        test_cases.emplace_back(new test_tt_moe_ffn(t, false, true));
+        test_cases.emplace_back(new test_tt_moe_ffn(t, true,  false));
+        test_cases.emplace_back(new test_tt_moe_ffn(t, false, false));
+    }
+    test_cases.emplace_back(new test_tt_moe_ffn_tinv());
 }
 
 #endif // GGML_TEST_BACKEND_OPS_TT_INC

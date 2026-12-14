@@ -31,3 +31,6 @@ void ggml_cuda_tt_q8_head_screen(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
 bool ggml_cuda_tt_gdn_step_supported(const ggml_tensor * op);
 void ggml_cuda_tt_gdn_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
+bool ggml_cuda_tt_moe_ffn_supported(const ggml_tensor * op);
+void ggml_cuda_tt_moe_ffn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
