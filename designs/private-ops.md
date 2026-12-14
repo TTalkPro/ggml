@@ -287,8 +287,8 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
 
 | id | 输出 | src | `op_params[8..15]` |
 |---|---|---|---|
-| `tt_moe_route_publish` | `slot [k, T] I32`（槽号或 −1） | 0 `sel [k, T] I32`（可非连续）· 1 `x [d, T] F32` · 2 `res_row [E] I32` · 3 `res_all [(L+1)·E] I32`（仅首环；可空） | 8 环号 r（≥ 1）· 9 标志（b0 首环应用改动表 · b1 写 x 行 · b2 写计时字）· 10 层号 · 12–13 通道指针（u64）· 14 T 上限 |
-| `tt_moe_wait_combine` | 有 `w`：`[d, T] F32`；无：`[d, k, T] F32` | 0 `ex [d, k, T] F32`（池上 down 的输出，−1 行为 0）· 1 `slot [k, T] I32` · 2 `w [1, k, T] F32`（可空）· 3 `rows [d, k, T] F32`（回环测试，可空） | 8 环号 r · 9 标志（b0 带权汇合 · b1 回环）· 10 超时 µs（0 = 200 000）· 11 层号 · 12–13 通道指针 |
+| `tt_moe_route_publish` | `slot [k, T] I32`（槽号或 −1） | 0 `sel [k, T] I32`（可非连续）· 1 `x [d, T] F32` · 2 `res_row [E] I32` · 3 `res_all [(L+1)·E] I32`（仅首环；可空） | 8 环号 r（≥ 1）· 9 标志（b0 首环应用改动表 · b1 写 x 行 · b2 写计时字）· 10 层号 · 12–13 通道指针（u64）· 14 T 上限 · 15 环数（实施时加，见「实施状态」） |
+| `tt_moe_wait_combine` | 有 `w`：`[d, T] F32`；无：`[d, k, T] F32` | 0 `ex [d, k, T] F32`（池上 down 的输出，−1 行为 0）· 1 `slot [k, T] I32` · 2 `w [1, k, T] F32`（可空）· 3 `rows [d, k, T] F32`（回环测试，可空） | 8 环号 r · 9 标志（b0 带权汇合 · b1 回环）· 10 超时 µs（0 = 200 000）· 11 层号 · 12–13 通道指针 · 14 T 上限 · 15 环数（实施时加） |
 | `tt_moe_route_count` | 1 个元素的 I32 占位（副作用：原地累加 src1 `cnt`；调用方要 `ggml_build_forward_expand` 它） | 0 `sel [k, T] I32` · 1 `cnt`（预分配） | 8 层号 · 9 E |
 
 约束：PUBLISH 要求 `k·T ≤ 256`（一个 256 线程 block，一线程一条）；超过由调用方改走 prefill 路径（`route_count` + 普通 `mul_mat_id`）。WAIT 的 `[d, T]` 汇合按 j = 0..k−1 依次 `acc = acc + w_j·row_j`（fp32，与 `ggml_mul` + 逐个 `ggml_add` 的舍入次序相同）。
@@ -334,6 +334,28 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
 - `test-moe-doorbell`（CUDA，起一个假主机服务线程，按环把 CPU 行写成已知值）：正常；全命中不等；服务迟到 50 ms；永不响（超时 ≤ 1.2 × 上限、`abort` 与诊断字正确、后续环不等）；
   主机释放（`done = 0xFFFFFFFF`）中途放行；改动表应用 + 回执；捕获成 CUDA graph 后重放 1000 次（每次主机清头）；两张卡共用一块映射内存；`compute-sanitizer --tool memcheck / racecheck` 0 error。
 - 验收在 linux01（sm_120，CUDA 13.5）两张卡上各跑一遍；.13 只编 CPU 部分、跑 CPU 回环用例。
+
+**S-68 实施状态（2026-12-14）**
+
+- 落点：`include/ggml-moe-pool.h`（通道布局 + 构造函数）、`src/ggml-cuda/moe-pool.{cu,cuh}`、`src/ggml-cpu/moe-pool.{cpp,h}`、
+  `tests/test-moe-doorbell.cpp`；挂接按上表（用例放在 `tests/test-backend-ops-tt.inc` 的 `tt_register_tests`，没有另开 `.inc`）。
+- **与设计的偏差**：
+  - x 区按 `[环数][T 上限][d]` 排布、y 区紧随其后 ⇒ 定位 y 区 / 改动表 / 诊断字都要 `n_rings`、`T 上限`、`d` 三个分配参数。
+    所以 PUBLISH 与 WAIT 都多带环数（槽 15）与 T 上限（槽 14），构造函数相应为
+    `ggml_moe_route_publish(ctx, sel, x, res_row, res_all, ring, layer, flags, t_max, n_rings, chan)`、
+    `ggml_moe_wait_combine(ctx, ex, slot, w, rows, ring, layer, flags, timeout_us, t_max, n_rings, chan)`；
+    WAIT 的层号在槽 11（槽 10 是超时）。**这些参数必须与分配通道时的一致**，传 0 会指到别的区。
+  - 两个门铃核与 `route_count` 直接 `<<<>>>` 发，不走 `ggml_cuda_kernel_launch`：后者对 PTX ≥ 90 的核一律带
+    programmatic stream serialization 属性，而门铃核不发 `griddepcontrol.wait`，前一个核（K2 改过的 mmvq 等）提前放行时
+    会读到没写完的输入。
+  - PUBLISH 的 release 前由**全线程** `__threadfence_system()` + `__syncthreads()`，再由 0 号线程写环头、`st.release.sys`：
+    `ids` / x 行来自非 0 线程，只有 0 号线程的 fence 挡不住。
+- 已验证（两张 RTX 5060 Ti，sm_120）：`test-backend-ops -o 'tt_'` 196/196（其中 `tt_moe` 32 个回环用例，CUDA 对 CPU 逐位相同）；
+  `test-moe-doorbell`：带权 / 不带权（命中与未命中混在一个 token 里）、服务迟到 50 ms（WAIT 阻塞而非超时）、全命中不等、
+  永不响（超时 ≤ 1.2×、`abort` 与诊断字、后续环不等）、改动表应用 + 回执（含非本层条目）；
+  `compute-sanitizer` memcheck / racecheck / synccheck / initcheck 均 0。
+- **未做**：标志 b2（写计时字）；`cudaPointerGetAttributes` 校验通道指针；主机 `done = 0xFFFFFFFF` 中途放行与两卡共用一块映射内存的用例；
+  CUDA graph 捕获重放（本 fork 已无 graph capture API；参数在 `op_params` 里、捕获后不变，重放语义上没问题但没有实测）；linux01 验收。
 
 ### 3.4 Keelson S-69：qwen4exp 单步核（`tt_moe_ffn`、`tt_gdn_step`、`tt_qsa_*`，K2 的 PDL 改动）
 > 汇总进 `designs/private-ops.md` §3。设计细节以 Keelson `designs/qwen4exp-step-kernels.md` 为准；行号按 fork `d0ef2a1c`。
