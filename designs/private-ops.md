@@ -188,9 +188,9 @@ GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
 // flags bit0 时多一项 = 近似 log-sum-exp(精算行用精确值,其余用区间中心;只给起草的把握度用)
 GGML_API struct ggml_tensor * ggml_tt_q8_head_screen(struct ggml_context * ctx,
         struct ggml_tensor * planes, struct ggml_tensor * x, struct ggml_tensor * keep, int32_t flags);
-// q80p 重排 / 还原(CPU,原地,行独立):Q8_0 行 ⇄ 平面行,字节数不变
-GGML_API void ggml_tt_q80p_pack_rows  (void * rows, int64_t n_in, int64_t n_rows);
-GGML_API void ggml_tt_q80p_unpack_rows(void * rows, int64_t n_in, int64_t n_rows);
+// q80p 重排 / 还原(CPU,行独立;dst 与 src 必须是两个缓冲,字节数不变):Q8_0 行 ⇄ 平面行
+GGML_API void ggml_tt_q80p_pack_rows  (void * dst, const void * src, int64_t n_in, int64_t n_rows);
+GGML_API void ggml_tt_q80p_unpack_rows(void * dst, const void * src, int64_t n_in, int64_t n_rows);
 ```
 
 - 输入 `[planes, x, keep]`（3）；参数 `[0] n_in`（与 `planes->ne[0] = 34·n_in/32` 互校）、`[1] flags` ⇒ **2 / 8 槽** ✓。keep 是设备输入张量，K 变不改图。
@@ -200,6 +200,26 @@ GGML_API void ggml_tt_q80p_unpack_rows(void * rows, int64_t n_in, int64_t n_rows
 - CUDA（`src/ggml-cuda/tt-head-screen.cu`）：激活量化（与 mmvq 同一口径）→ 筛选（warp 一行，dp4a，写 U_r，CTA 末本地第 K 大 + `atomicMax`）→ 精算（扫 U、warp 投票收拢、覆盖写）。
   τ′ 暂存走 ggml-cuda 池分配 + `cudaMemsetAsync`（可图捕获）。全接 PDL。精算核的 vec_dot 与归约树是否照搬 mmvq 待定（S-66【问 c】）。
 - CPU：逐行 unpack、全精算（忽略 keep）。
+
+**O2 实现状态（2026-12-14）**
+
+- 落点：`include/ggml-tt.h`（构造函数 + q80p pack/unpack）、`src/ggml-cpu/tt-ops.cpp`（CPU 参照）、
+  `src/ggml-cuda/tt-head-screen.cu`（4 个核）、`tests/test-backend-ops-tt.inc`（62 个用例）。
+- **q80p 布局（本 fork 定死）**：每行 `[NB × fp16 尺度 | 平面 A NB×16 B（u 的 bit 2..5）| 平面 B NB×8 B（bit 6..7）| 平面 C NB×8 B（bit 0..1)]`，
+  其中 `u = q + 128`、q 是该块 Q8_0 的 int8 值。筛选只读尺度与 A、B（26·NB B），精算读全部。
+- **界**：筛选只知道 `u_hi = u & 0xFC` ⇒ `q = q_hi + e`、`e ∈ [0,3]` ⇒
+  `L = Σ_b d_b·d_y,b·Σ q_hi·y ≤ 值`、`U = L + 3·Σ_b d_b·d_y,b·Σ|y| ≥ 值`。
+  阈值 τ = 该列 L 的第 K 大（K = keep；每 CTA 取本地第 K 大再 atomicMax，即得全局第 K 大），
+  `U ≥ τ` 的行精算，其余写 U（严格低于第 K 名的上界）。
+- **激活量化与 mmvq 同口径**：每 32 个 x 一个块，`d = amax/127`（尺度按 fp16 存）、`y = round(x/d)` 截到 ±127。
+  值 = Σ_b d_b·d_y,b·Σ q·y，即「量化激活的点积」，筛选的界对它严格成立。
+- **逐位一致**：CPU 与 CUDA 都用 double 累加 + 先把 `(d·dy)·(int)` 取成 float 再累加，
+  块内和是 int32（与次序无关）⇒ L / U / 值逐位一致，阈值不会因舍入差而翻面。
+- **CUDA 核**：`quant_act`（量化激活）→ `init`（τ = -inf）→ `screen`（L 与每 CTA 的 top-K 列表，shared 32 KB double）→
+  `exact`（精算 / 写界）→ `lse`（flags bit0，对输出行做 max 后求 Σexp）。τ 用 ggml-cuda 池分配。
+- **限制**：warp 必须 32 条 lane（每 lane 一个元素）；keep ∈ [0,64]；n ≤ 8。
+  CPU 参照对 L 全行计算（每线程重复，只为拿阈值），只做参照不做性能路径。
+- test-backend-ops 62/62（CUDA0 与 CUDA1），`compute-sanitizer --tool memcheck` 0 error。
 
 #### 张量并行（meta 后端）
 
