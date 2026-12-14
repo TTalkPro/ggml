@@ -1,5 +1,6 @@
 #include "internal-ops.cuh"
 #include "tt-ops.cuh"
+#include "moe-pool.cuh"
 
 #define CUDA_SAXPY_BLOCK_SIZE 256
 

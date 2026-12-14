@@ -7,6 +7,7 @@
 #define GGML_TEST_BACKEND_OPS_TT_INC
 
 #include "ggml-tt.h"
+#include "ggml-moe-pool.h"
 
 // tt_dyn_conv2: the two tap dynamic convolution of DFlash 2
 struct test_tt_dyn_conv2 : public test_case {
@@ -266,6 +267,146 @@ struct test_tt_q8_head_screen : public test_case {
     }
 };
 
+// tt_moe_route_publish: routing slots with a fixed resident-expert table
+struct test_tt_moe_route_publish : public test_case {
+    const int64_t e;        // number of experts
+    const int64_t k;        // slots per token
+    const int64_t t;        // tokens
+    const int32_t miss_pct; // percentage of experts that are not resident
+
+    std::string vars() override {
+        return VARS_TO_STR4(e, k, t, miss_pct);
+    }
+
+    test_tt_moe_route_publish(int64_t e = 256, int64_t k = 8, int64_t t = 1, int32_t miss_pct = 0)
+        : e(e), k(k), t(t), miss_pct(miss_pct) {}
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * sel     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, t);
+        ggml_tensor * x       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_size, t);
+        ggml_tensor * res_row = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, e);
+        ggml_set_name(sel, "sel");
+        ggml_set_name(x, "x");
+        ggml_set_name(res_row, "res_row");
+
+        return ggml_moe_route_publish(ctx, sel, x, res_row, nullptr,
+            1, 7, 0, (uint32_t) t, 1, nullptr);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+
+        std::vector<int32_t> sel_data(k*t);
+        for (int64_t i = 0; i < k*t; i++) {
+            sel_data[i] = (int32_t) ((i*13 + 3) % e);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "sel"), sel_data.data(), 0,
+                                sel_data.size()*sizeof(int32_t));
+
+        std::vector<int32_t> res_data(e);
+        for (int64_t i = 0; i < e; i++) {
+            res_data[i] = ((i % 100) < miss_pct) ? -1 : (int32_t) i;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "res_row"), res_data.data(), 0,
+                                res_data.size()*sizeof(int32_t));
+    }
+
+private:
+    static constexpr int64_t d_size = 32;
+};
+
+// tt_moe_wait_combine: deterministic rows loopback (no host service is needed)
+struct test_tt_moe_wait_combine : public test_case {
+    const int64_t d;
+    const int64_t k;
+    const int64_t t;
+    const bool    weighted;
+
+    std::string vars() override {
+        return VARS_TO_STR4(d, k, t, weighted);
+    }
+
+    test_tt_moe_wait_combine(int64_t d = 512, int64_t k = 8, int64_t t = 1, bool weighted = false)
+        : d(d), k(k), t(t), weighted(weighted) {}
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * ex   = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, k, t);
+        ggml_tensor * slot = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, t);
+        ggml_tensor * rows = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, k, t);
+        ggml_tensor * w    = weighted ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, t) : nullptr;
+        ggml_set_name(ex, "ex");
+        ggml_set_name(slot, "slot");
+        ggml_set_name(rows, "rows");
+        if (w) {
+            ggml_set_name(w, "w");
+        }
+
+        return ggml_moe_wait_combine(ctx, ex, slot, w, rows, 1, 7,
+            (uint32_t) (GGML_MOE_WAIT_LOOPBACK | (weighted ? GGML_MOE_WAIT_WEIGHTED : 0)), 0, (uint32_t) t, 1, nullptr);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+
+        std::vector<int32_t> slot_data(k*t);
+        for (int64_t i = 0; i < k*t; i++) {
+            slot_data[i] = ((i % 3) == 0) ? -1 : (int32_t) i;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "slot"), slot_data.data(), 0,
+                                slot_data.size()*sizeof(int32_t));
+    }
+};
+
+// tt_moe_route_count: the counts are side effects, the output is a placeholder
+struct test_tt_moe_route_count : public test_case {
+    const int64_t k;
+    const int64_t t;
+    const int64_t layer;
+    const int64_t e;
+
+    std::string vars() override {
+        return VARS_TO_STR4(k, t, layer, e);
+    }
+
+    test_tt_moe_route_count(int64_t k = 8, int64_t t = 8, int64_t layer = 0, int64_t e = 256)
+        : k(k), t(t), layer(layer), e(e) {}
+
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * sel = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, t);
+        ggml_tensor * cnt = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, e);
+        ggml_set_name(sel, "sel");
+        ggml_set_name(cnt, "cnt");
+
+        ggml_tensor * out = ggml_moe_route_count(ctx, sel, cnt, (uint32_t) layer, (uint32_t) e);
+        ggml_set_name(out, "out");
+        ggml_build_forward_expand(gf, cnt);
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+
+        std::vector<int32_t> sel_data(k*t);
+        for (int64_t i = 0; i < k*t; i++) {
+            sel_data[i] = (int32_t) (i % e);
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "sel"), sel_data.data(), 0,
+                                sel_data.size()*sizeof(int32_t));
+    }
+};
+
 static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t half = 0; half < 2; half++) {
         for (int64_t mode = 0; mode < 2; mode++) {
@@ -329,6 +470,24 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
     // the log-sum-exp row (only with keep == 0, the CPU reference computes all the rows exactly)
     test_cases.emplace_back(new test_tt_q8_head_screen(256, 128, 1, 0, 1));
     test_cases.emplace_back(new test_tt_q8_head_screen(512, 1024, 3, 0, 1));
+
+    // Keelson S-68: the doorbell ops. These test cases use the deterministic loopback /
+    // no-channel paths; the mapped-channel service is covered by test-moe-doorbell.
+    for (int64_t t : {1, 2, 4, 8, 16, 32}) {
+        for (int64_t miss : {0, 50, 100}) {
+            test_cases.emplace_back(new test_tt_moe_route_publish(256, 8, t, (int32_t) miss));
+        }
+    }
+
+    for (int64_t d : {512, 2048}) {
+        for (int64_t t : {1, 3, 8}) {
+            test_cases.emplace_back(new test_tt_moe_wait_combine(d, 8, t, false));
+            test_cases.emplace_back(new test_tt_moe_wait_combine(d, 8, t, true));
+        }
+    }
+
+    test_cases.emplace_back(new test_tt_moe_route_count(256, 8, 8, 256));
+    test_cases.emplace_back(new test_tt_moe_route_count(8, 4, 3, 16));
 }
 
 #endif // GGML_TEST_BACKEND_OPS_TT_INC

@@ -58,6 +58,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/ops.cpp
         ggml-cpu/tt-ops.h
         ggml-cpu/tt-ops.cpp
+        ggml-cpu/moe-pool.cpp
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)

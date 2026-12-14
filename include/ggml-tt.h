@@ -42,6 +42,14 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_HR_EPS   = 3, // tt_qwen4_hc_read: eps (f32 bits)
     GGML_TT_PARAM_HS_N_IN  = 0, // tt_q8_head_screen: the input dimension
     GGML_TT_PARAM_HS_FLAGS = 1, // tt_q8_head_screen: bit 0 = the log-sum-exp row
+    GGML_TT_PARAM_MOE_RING    = 0, // tt_moe_*: the ring sequence number
+    GGML_TT_PARAM_MOE_FLAGS   = 1, // tt_moe_*: operation flags
+    GGML_TT_PARAM_MOE_LAYER   = 2, // tt_moe_*: the layer
+    GGML_TT_PARAM_MOE_TIMEOUT = 2, // tt_moe_wait_combine: timeout in microseconds
+    GGML_TT_PARAM_MOE_WAIT_LAYER = 3, // tt_moe_wait_combine: the layer (slot 2 is the timeout)
+    GGML_TT_PARAM_MOE_T_MAX   = 6, // tt_moe_route_publish/wait_combine: the x-channel token capacity
+    GGML_TT_PARAM_MOE_N_RINGS = 7, // tt_moe_route_publish/wait_combine: the channel ring count
+    GGML_TT_PARAM_MOE_N_EXPERT = 1, // tt_moe_route_count: the number of experts
     GGML_TT_PARAM_N_SLOTS = 8, // number of int32 slots available
 };
 
