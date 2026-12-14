@@ -150,7 +150,7 @@ sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子
 - `mmvq_moe_grouped`：冲突面是 `ggml_cuda_mul_mat_id` / `needs_sync` / `fusion.cu` 三处各一个钩子；上游若出了按专家分组的 mmvq，先比读数，择优后删我们的。
 
 ### 3.2 Keelson S-66：`tt_qwen4_hc_read`、`tt_q8_head_screen`
-- 状态：**O1 已实现**（2026-12-14，CPU + CUDA + test-backend-ops 全绿）；O2 `tt_q8_head_screen` 仍只设计、未开工。
+- 状态：**O1 / O2 均已实现**（2026-12-14，CPU + CUDA + test-backend-ops 全绿；O2 实现状态见下文）。
   使用方：Keelson sextant S-66（[tasks/S-66.md]、`designs/qwen4exp-hc-head.md`）。
 - 载体：上游的 **internal ops**（`d90fb14b`「ggml : add internal ops (llama/33000)」、CUDA 侧 `d205621e`「CUDA: add internal ops (llama/33600)」）：
   `ggml_custom_4d(ctx, type, ne0..ne3, args, n_args, fun = NULL, n_tasks, userdata = "<id>")` 建一个 `GGML_OP_CUSTOM` 节点，后端按 id 查表——
