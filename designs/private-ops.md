@@ -174,7 +174,7 @@ sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子
 enum ggml_tt_hc_mode { GGML_TT_HC_NONE = 0, GGML_TT_HC_BLOCK = 1, GGML_TT_HC_PARTS = 2 };
 // r [d, hc, n] F32;b: BLOCK ⇒ bo [d, n],PARTS ⇒ parts [d, k, n](未乘路由权重),NONE ⇒ NULL
 // inj_prev [hc, n](可跨步 view;NONE ⇒ NULL);w [k, n] / shared [d, n] / sg [1, n](PARTS 才用,shared / sg 可同时为 NULL)
-// w_norm [d·hc] F32;w_down [hc·d, r_lo + r_inj];w_up [r_lo, hc·d];权重类型 Q8_0 / BF16 / F16 / F32
+// w_norm [d·hc] F32;w_down [hc·d, r_lo + r_inj];w_up [r_lo, hc·d];权重类型 Q8_0 / Q5_0 / BF16 / F16 / F32
 // 返回一维 F32,分块平铺:[mixed d·n | r' hc·d·n | inj hc·n | lo r_lo·n | rs hc·n](后两块是两个核之间的交接区)
 GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
         struct ggml_tensor * r, struct ggml_tensor * b, struct ggml_tensor * inj_prev,
@@ -206,9 +206,12 @@ GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
   2. `inj_prev` 的长度是 `hc`（每流一个标量），`r_inj ≤ hc`；`inj` 输出按 `q = m - r_lo` 存进 `hc·n` 区块。
   3. `r'` 的输出按 `r'[t·hc·d + c + s·d]` 平铺（与 `mixed` 同为 d 连续）。
   4. 每 token 独立、与 `n` 无关 ⇒ 结果确定。
+- **Q5_0 权重**（2026-12-15 补，keelson S-66 C）：Qwen4 的 GGUF 包（unsloth Q4_K_M / Q8_0 / NVFP4）的 HC 权重都是 **Q5_0**，
+  原来的四种类型（Q8_0 / BF16 / F16 / F32）都不认 ⇒ 加了 Q5_0：CPU 参照走 `dequantize_row_q5_0`，CUDA 核按 ggml 的位排法解 5 bit
+  （低 4 bit 在 `qs[0..15]`、高 bit 在 `qh`，lane l 取第 l 与 l+16 个值），量化类型的行长要 32 的倍数。
 - **CUDA 限制**（`supported` 里挡掉，不静默算错）：`n ≤ 8`；`1 ≤ hc ≤ 8`；`hc·d ≤ 8192`（R′ 放共享内存，≤ 32 KB）；
   `hc·d % 4 == 0`（W_down 按 4 元素读）；`r_lo % 4 == 0`（Q8_0 还要 `% 32 == 0`）；
-  权重类型 Q8_0 / BF16 / F16 / F32；`inj_prev` 允许 `nb[1]` 跨步（只要求 `nb[0] == 4`）。
+  权重类型 Q8_0 / Q5_0 / BF16 / F16 / F32（量化类型的行长要 32 的倍数）；`inj_prev` 允许 `nb[1]` 跨步（只要求 `nb[0] == 4`）。
 - **共享专家**只在 PARTS mode 下可用（`flags` bit0），`shared` / `sg` 成对出现 ⇒ 最多 9 个输入，仍在 `GGML_MAX_SRC` 内。
 
 #### O2 `tt_q8_head_screen`
@@ -287,7 +290,7 @@ GGML_API void ggml_tt_q80p_unpack_rows(void * dst, const void * src, int64_t n_i
 
 #### 测试
 
-- `test-backend-ops -o tt_qwen4_hc_read`：d ∈ {2048, 96}、hc = 4、r_lo ∈ {256, 32}、r_inj ∈ {0, 4}、n ∈ {1, 2, 5, 8}、权重 {Q8_0, BF16, F32}、mode {NONE, BLOCK, PARTS k = 8 ± shared}；NMSE ≤ 5e-4。
+- `test-backend-ops -o tt_qwen4_hc_read`：d ∈ {2048, 96}、hc = 4、r_lo ∈ {256, 32}、r_inj ∈ {0, 4}、n ∈ {1, 2, 5, 8}、权重 {Q8_0, Q5_0, BF16, F32}、mode {NONE, BLOCK, PARTS k = 8 ± shared}；NMSE ≤ 5e-4。
 - `test-backend-ops -o tt_q8_head_screen`：n_in ∈ {2048, 256}、n_rows ∈ {4096, 248320}、n ∈ {1, 3, 8}、keep ∈ {0, 1, 40, 64}；图里接上游 `top_k` + `get_rows` 只比 top-K 的行号与值（keep = 0 时比整行 NMSE）；随机头取无并列的值。
 - 验收：CUDA0 / CUDA1 全过；`compute-sanitizer --tool memcheck` 0 错；sextant `tt_ops_tests` 全过；`test_internal_saxpy`、`DSV4_HC_*`、`MUL_MAT`、`MUL_MAT_ID` 不受影响。
 

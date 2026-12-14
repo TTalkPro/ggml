@@ -652,8 +652,8 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
 
     // full size, mixed weight types and token counts
     for (int64_t mode : {GGML_TT_HC_NONE, GGML_TT_HC_BLOCK, GGML_TT_HC_PARTS}) {
-        for (ggml_type wt_down : {GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}) {
-            for (ggml_type wt_up : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+        for (ggml_type wt_down : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32}) {
+            for (ggml_type wt_up : {GGML_TYPE_Q8_0, GGML_TYPE_Q5_0, GGML_TYPE_BF16}) {
                 for (int64_t n : {1, 5}) {
                     test_cases.emplace_back(new test_tt_qwen4_hc_read(
                         2048, 4, 256, 4, n, 8, wt_down, wt_up, mode,
@@ -666,6 +666,9 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
     // small dimensions, both injection extremes, weighted parts
     test_cases.emplace_back(new test_tt_qwen4_hc_read(96, 2, 32, 0, 2, 4, GGML_TYPE_Q8_0, GGML_TYPE_F32, GGML_TT_HC_BLOCK));
     test_cases.emplace_back(new test_tt_qwen4_hc_read(96, 2, 32, 2, 2, 4, GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TT_HC_PARTS));
+    // Q5_0 weights (the HC weights of the Qwen4 GGUF packages)
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(2048, 4, 256, 4, 1, 8, GGML_TYPE_Q5_0, GGML_TYPE_Q5_0, GGML_TT_HC_BLOCK));
+    test_cases.emplace_back(new test_tt_qwen4_hc_read(96, 2, 32, 2, 3, 4, GGML_TYPE_Q5_0, GGML_TYPE_F32, GGML_TT_HC_PARTS));
     test_cases.emplace_back(new test_tt_qwen4_hc_read(96, 8, 32, 8, 8, 6, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TT_HC_PARTS, true));
     test_cases.emplace_back(new test_tt_qwen4_hc_read(2048, 4, 256, 4, 8, 3, GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TT_HC_BLOCK));
 

@@ -102,6 +102,51 @@ struct tt_hc_w<GGML_TYPE_F32> {
     }
 };
 
+// Q5_0: the low 4 bits of the 16 values are in qs[0..15], the high bit is in qh
+// (the same layout as ggml's dequantize_row_q5_0). The lane l of a warp takes the
+// values l and l + 16 of every block.
+template <>
+struct tt_hc_w<GGML_TYPE_Q5_0> {
+    static __host__ __device__ __forceinline__ int row_bytes(int n) {
+        return n/QK5_0*sizeof(block_q5_0);
+    }
+
+    static __host__ __device__ __forceinline__ int elem_offset(int n) {
+        return n/QK5_0*sizeof(block_q5_0);
+    }
+
+    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
+        constexpr int lanes_per_block = 16;                     // 2 quants per lane
+        const int nb = n/QK5_0;
+
+        float acc = 0.0f;
+
+        for (int it = 0;; ++it) {
+            const int b = it*(warp_size/lanes_per_block) + lane/lanes_per_block;
+            if (b >= nb) {
+                break;
+            }
+            const block_q5_0 * blk = (const block_q5_0 *) (w + b*sizeof(block_q5_0));
+            const float d  = __half2float(blk->d);
+            const int   l  = lane % lanes_per_block;
+
+            // the high bits of the 32 values: bit j of qh belongs to the value j, bit j + 16 to j + 16
+            // (the same as ggml's ((qh >> (j + 12)) & 0x10))
+            const uint32_t qh = (uint32_t) blk->qh[0]        | ((uint32_t) blk->qh[1] << 8) |
+                                ((uint32_t) blk->qh[2] << 16) | ((uint32_t) blk->qh[3] << 24);
+
+            const int x0 = ((blk->qs[l] & 0x0F) | (((qh >> (l +  0)) & 1) << 4)) - 16;
+            const int x1 = ((blk->qs[l] >>   4) | (((qh >> (l + 16)) & 1) << 4)) - 16;
+
+            const int xi = b*QK5_0 + l;
+
+            acc = fmaf(d*x0, x[xi],      acc);
+            acc = fmaf(d*x1, x[xi + 16], acc);
+        }
+        return acc;
+    }
+};
+
 // four 16 bit values of a row as two float2
 template <ggml_type T>
 static __device__ __forceinline__ void tt_hc_unpack4(const uint2 v, float2 & a, float2 & b);
@@ -395,7 +440,8 @@ tt_hc_read_up(
 }
 
 static bool tt_hc_w_type_ok(ggml_type type) {
-    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32;
+    return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0 ||
+           type == GGML_TYPE_BF16 || type == GGML_TYPE_F16 || type == GGML_TYPE_F32;
 }
 
 bool ggml_cuda_tt_qwen4_hc_read_supported(const ggml_tensor * op) {
@@ -487,9 +533,11 @@ bool ggml_cuda_tt_qwen4_hc_read_supported(const ggml_tensor * op) {
     if (r_lo < 1 || rows != r_lo + r_inj || r_inj < 0 || r_inj > hc) {
         return false;
     }
-    // the rows are read as 4 elements at a time (16 B for F32, 8 B for F16 / BF16)
-    if (r_lo % 4 != 0 || (w_up->type == GGML_TYPE_Q8_0 && r_lo % QK8_0 != 0) ||
-        (w_down->type == GGML_TYPE_Q8_0 && (hc*d) % QK8_0 != 0)) {
+    // the rows are read as 4 elements at a time (16 B for F32, 8 B for F16 / BF16);
+    // the quantized rows are read block by block (32 elements)
+    if (r_lo % 4 != 0 ||
+        ((w_up->type == GGML_TYPE_Q8_0 || w_up->type == GGML_TYPE_Q5_0) && r_lo % 32 != 0) ||
+        ((w_down->type == GGML_TYPE_Q8_0 || w_down->type == GGML_TYPE_Q5_0) && (hc*d) % 32 != 0)) {
         return false;
     }
 
@@ -605,6 +653,9 @@ void ggml_cuda_tt_qwen4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * d
         case GGML_TYPE_Q8_0:
             tt_hc_read_launch_down<GGML_TYPE_Q8_0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
             break;
+        case GGML_TYPE_Q5_0:
+            tt_hc_read_launch_down<GGML_TYPE_Q5_0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
         case GGML_TYPE_BF16:
             tt_hc_read_launch_down<GGML_TYPE_BF16>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
             break;
@@ -621,6 +672,9 @@ void ggml_cuda_tt_qwen4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * d
     switch (w_up->type) {
         case GGML_TYPE_Q8_0:
             tt_hc_read_launch_up<GGML_TYPE_Q8_0>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        case GGML_TYPE_Q5_0:
+            tt_hc_read_launch_up<GGML_TYPE_Q5_0>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
             break;
         case GGML_TYPE_BF16:
             tt_hc_read_launch_up<GGML_TYPE_BF16>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);

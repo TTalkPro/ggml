@@ -409,6 +409,9 @@ static void ggml_tt_row_to_float(const void * row, ggml_type type, float * dst, 
         case GGML_TYPE_Q8_0:
             dequantize_row_q8_0((const block_q8_0 *) row, dst, n);
             break;
+            case GGML_TYPE_Q5_0:
+                dequantize_row_q5_0((const block_q5_0 *) row, dst, n);
+                break;
         default:
             GGML_ABORT("tt_qwen4_hc_read: unsupported weight type %s\n", ggml_type_name(type));
     }
