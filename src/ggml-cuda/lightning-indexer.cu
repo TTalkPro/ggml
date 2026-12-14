@@ -41,6 +41,9 @@ static __global__ void lightning_indexer_kernel_mma(
     static_assert(N_EMBD           % MMA_DIM == 0, "N_EMBD must be a multiple of 16");
     static_assert(K_VECS_PER_BLOCK % MMA_DIM == 0, "K_VECS_PER_BLOCK must be a multiple of 16");
 
+    // tt (private-ops.md §3.4 K2): launched with PDL, wait for the producer grid before reading its outputs.
+    ggml_cuda_pdl_sync();
+
 #if defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
     using tile_qk = ggml_cuda_mma::tile<MMA_DIM, MMA_DIM, float, ggml_cuda_mma::DATA_LAYOUT_J_MAJOR>;
 #else
@@ -172,6 +175,8 @@ static __global__ void lightning_indexer_kernel_mma(
         __syncthreads();
     }
 
+    ggml_cuda_pdl_lc();
+
     for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
         const int i_kv = start_kv + i_kv_local;
         if (i_kv < n_kv) {
@@ -200,6 +205,9 @@ static __global__ void lightning_indexer_kernel_vec(
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
+
+    // tt (private-ops.md §3.4 K2): launched with PDL, wait for the producer grid before reading its outputs.
+    ggml_cuda_pdl_sync();
 
     const int i_batch  = blockIdx.y;
     const int i_stream = blockIdx.z;
@@ -303,6 +311,8 @@ static __global__ void lightning_indexer_kernel_vec(
         __syncthreads();
     }
 
+    ggml_cuda_pdl_lc();
+
     // phase 4 - store outputs to shared memory
 
     __shared__ float dst_shared[K_VECS_PER_BLOCK];
@@ -354,6 +364,9 @@ static __global__ void lightning_indexer_kernel_tile(
     static_assert(THREADS_PER_BLOCK % TOKENS_PER_BLOCK == 0, "threads must cover the token tile");
     static_assert(K_VECS_PER_BLOCK % KEY_LANES == 0, "key lanes must cover the key tile");
     static_assert(N_HEAD % HEADS_PER_PASS == 0, "head passes must cover the heads");
+
+    // tt (private-ops.md §3.4 K2): launched with PDL, wait for the producer grid before reading its outputs.
+    ggml_cuda_pdl_sync();
 
     const int tid         = threadIdx.y * WARP_SIZE + threadIdx.x;
     const int start_kv    = blockIdx.x * K_VECS_PER_BLOCK;
@@ -457,6 +470,8 @@ static __global__ void lightning_indexer_kernel_tile(
         }
     }
 
+    ggml_cuda_pdl_lc();
+
     // phase 5 - ReLU, weight, add the mask and write, consecutive threads write consecutive keys
 
     float score[KEYS_PER_THREAD] = { 0.0f };
@@ -488,8 +503,10 @@ static __global__ void lightning_indexer_kernel_tile(
 
 #define LIGHTNING_INDEXER_CASE(lightning_indexer_kernel, n_embd, n_head, K, type_K)         \
     if (K->type == (type_K)) {                                                              \
-        lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K> \
-            <<<grid, block, 0, ctx.stream()>>>(                                             \
+        const ggml_cuda_kernel_launch_params launch_params =                               \
+            ggml_cuda_kernel_launch_params(grid, block, 0, ctx.stream());                   \
+        ggml_cuda_kernel_launch(                                                            \
+            lightning_indexer_kernel<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, n_embd, n_head, type_K>, launch_params, \
             q_d, k_d, w_d, m_d, dst_d,                                                      \
             n_stream, n_batch, n_kv,                                                        \
             nb1, nb2, nb3,                                                                  \

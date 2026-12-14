@@ -91,6 +91,9 @@ gated_delta_net_cuda(const float * q,
         s_shard[r]  = curr_state[i];
     }
 
+    // tt (private-ops.md §3.4 K2): the state is in registers, let the next grid launch while the recurrence runs.
+    ggml_cuda_pdl_lc();
+
     if constexpr (replay) {
         const int     n_r = rep.n_rep[sequence];
         const float * pk  = rep.pk  + sequence * rep.sk3 + iq1   * rep.sk1;

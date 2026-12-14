@@ -17,6 +17,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
 
     const int64_t n = ne0 * ne1 * ne2;
 
+    ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) blockDim.x * gridDim.x) {
         if constexpr (dim == 0) {
@@ -73,17 +74,23 @@ static void concat_cont_cuda(const T * x,
         return;
     }
     if (dim == 1) {
-        concat_cont<T, 1><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(concat_cont<T, 1>, launch_params, x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
         return;
     }
-    concat_cont<T, 2><<<num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
+    {
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(concat_cont<T, 2>, launch_params, x, y, dst, ne00, ne01, ne02, ne0, ne1, ne2);
+    }
 }
 
+// The kernels using this helper run with PDL and only call it after ggml_cuda_pdl_sync(), so the pointers are plain:
+// __restrict__ would let the compiler hoist the loads above the wait (see GGML_CUDA_RESTRICT).
 template <typename T, int dim>
 static __device__ __forceinline__ void concat_non_cont_copy_elem(
-        const char * __restrict__ src0,
-        const char * __restrict__ src1,
-              char * __restrict__ dst,
+        const char * src0,
+        const char * src1,
+              char * dst,
            int64_t   ne00,
            int64_t   ne01,
            int64_t   ne02,
@@ -141,9 +148,9 @@ static __device__ __forceinline__ void concat_non_cont_copy_elem(
 template <typename T, int dim>
 static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     concat_non_cont_flat(
-        const char * __restrict__ src0,
-        const char * __restrict__ src1,
-              char * __restrict__ dst,
+        const char * src0,
+        const char * src1,
+              char * dst,
            int64_t   ne00,
            int64_t   ne01,
            int64_t   ne02,
@@ -164,6 +171,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
           uint64_t   nb1,
           uint64_t   nb2,
           uint64_t   nb3) {
+    ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
     for (uint32_t idx = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (uint32_t) blockDim.x * gridDim.x) {
         const uint2 dm0 = fast_div_modulo(idx,   ne0_fd);
@@ -212,6 +220,9 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
           uint64_t   nb2,
           uint64_t   nb3) {
     const int64_t i1 = blockIdx.x;
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
 
     // gridDim.y and gridDim.z are capped at 65535, loop over the rest of ne2 and ne3
     for (int64_t i3 = blockIdx.z; i3 < ne3; i3 += gridDim.z) {
@@ -271,7 +282,8 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                 const uint3 ne2_fd = init_fastdiv_values((uint64_t) dst->ne[2]);
                 const int flat_blocks = (int) std::min<int64_t>(
                     (total_elems + CUDA_CONCAT_BLOCK_SIZE - 1) / CUDA_CONCAT_BLOCK_SIZE, 65535);
-                concat_non_cont_flat<T, dim><<<flat_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(flat_blocks, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+                ggml_cuda_kernel_launch(concat_non_cont_flat<T, dim>, launch_params,
                     (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
                     src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
                     src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],
@@ -280,7 +292,8 @@ static void concat_cuda(const ggml_tensor * src0, const ggml_tensor * src1, ggml
                     dst->nb[0], dst->nb[1], dst->nb[2], dst->nb[3]);
             } else {
                 dim3 grid_dim(dst->ne[1], std::min<int64_t>(dst->ne[2], 65535), std::min<int64_t>(dst->ne[3], 65535));
-                concat_non_cont<T, dim><<<grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream>>>(
+                const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dim, CUDA_CONCAT_BLOCK_SIZE, 0, stream);
+                ggml_cuda_kernel_launch(concat_non_cont<T, dim>, launch_params,
                     (const char *) src0->data, (const char *) src1->data, (char *) dst->data,
                     src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
                     src0->nb[0], src0->nb[1], src0->nb[2], src0->nb[3],

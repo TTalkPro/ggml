@@ -96,7 +96,12 @@ struct alignas(128) top_k_radix_state {
     int greater_count;
 };
 
+// tt (private-ops.md §3.4 K2): the radix kernels are launched with PDL. Each one waits for the
+// producer grid before touching global memory and takes plain pointers (__restrict__ and PDL are
+// mutually exclusive, see GGML_CUDA_RESTRICT).
 static __global__ void top_k_radix_init(top_k_radix_state * states, int nrows, int k) {
+    ggml_cuda_pdl_sync();
+
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
     if (row < nrows) {
         states[row] = {0, 0, k, 0};
@@ -105,9 +110,9 @@ static __global__ void top_k_radix_init(top_k_radix_state * states, int nrows, i
 
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_histogram(
-        const float * __restrict__ src,
-        const top_k_radix_state * __restrict__ states,
-        int * __restrict__ block_histograms,
+        const float * src,
+        const top_k_radix_state * states,
+        int * block_histograms,
         int ncols,
         int block_cols,
         int blocks_per_row,
@@ -125,24 +130,32 @@ static __global__ void top_k_radix_histogram(
     histogram[tid] = 0;
     __syncthreads();
 
-    const top_k_radix_state state = states[row];
+    ggml_cuda_pdl_sync();
+
+    const float * GGML_CUDA_RESTRICT row_src_r            = row_src;
+    const top_k_radix_state * GGML_CUDA_RESTRICT states_r = states;
+    int * GGML_CUDA_RESTRICT block_histograms_r           = block_histograms;
+
+    const top_k_radix_state state = states_r[row];
     for (int64_t col = col_begin + tid; col < col_end; col += BLOCK_SIZE) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        const uint32_t key = top_k_float_to_ordered(row_src_r[col]);
         if ((key & state.prefix_mask) == state.prefix) {
             atomicAdd(&histogram[(key >> shift) & (NBINS - 1)], 1);
         }
     }
     __syncthreads();
 
+    ggml_cuda_pdl_lc();
+
     const size_t histogram_offset =
         ((size_t) row * blocks_per_row + row_block) * NBINS;
-    block_histograms[histogram_offset + tid] = histogram[tid];
+    block_histograms_r[histogram_offset + tid] = histogram[tid];
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_select(
-        const int * __restrict__ block_histograms,
-        top_k_radix_state * __restrict__ states,
+        const int * block_histograms,
+        top_k_radix_state * states,
         int blocks_per_row,
         int shift) {
     constexpr int NBINS = 1 << RADIX_BITS;
@@ -151,32 +164,39 @@ static __global__ void top_k_radix_select(
     const int tid = threadIdx.x;
     __shared__ int histogram[NBINS];
 
+    ggml_cuda_pdl_sync();
+
+    const int * GGML_CUDA_RESTRICT block_histograms_r = block_histograms;
+    top_k_radix_state * GGML_CUDA_RESTRICT states_r    = states;
+
     int count = 0;
     for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
-        count += block_histograms[offset + tid];
+        count += block_histograms_r[offset + tid];
     }
     histogram[tid] = count;
     __syncthreads();
 
+    ggml_cuda_pdl_lc();
+
     if (tid == 0) {
-        top_k_radix_state state = states[row];
+        top_k_radix_state state = states_r[row];
         int bin = NBINS - 1;
         while (bin > 0 && histogram[bin] < state.rank) {
             state.rank -= histogram[bin--];
         }
         state.prefix |= (uint32_t) bin << shift;
         state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
-        states[row] = state;
+        states_r[row] = state;
     }
 }
 
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_gather(
-        const float * __restrict__ src,
-        int * __restrict__ dst,
-        const int * __restrict__ block_histograms,
-        top_k_radix_state * __restrict__ states,
+        const float * src,
+        int * dst,
+        const int * block_histograms,
+        top_k_radix_state * states,
         int ncols,
         int block_cols,
         int k,
@@ -186,13 +206,16 @@ static __global__ void top_k_radix_gather(
     constexpr int nwarps    = BLOCK_SIZE / warp_size;
     __shared__ int warp_ties[nwarps];
 
+    ggml_cuda_pdl_sync();
+
     const int row = blockIdx.x / blocks_per_row;
     const int row_block = blockIdx.x % blocks_per_row;
     const int lane = threadIdx.x % warp_size;
     const int warp = threadIdx.x / warp_size;
-    const float * row_src = src + (size_t) row * ncols;
-    int * row_dst = dst + (size_t) row * k;
-    top_k_radix_state * state = &states[row];
+    const float * GGML_CUDA_RESTRICT row_src = src + (size_t) row * ncols;
+    int * GGML_CUDA_RESTRICT row_dst = dst + (size_t) row * k;
+    top_k_radix_state * GGML_CUDA_RESTRICT state = &states[row];
+    const int * GGML_CUDA_RESTRICT block_histograms_r = block_histograms;
     const uint32_t threshold = state->prefix;
     const int rank = state->rank;
 
@@ -212,9 +235,11 @@ static __global__ void top_k_radix_gather(
         }
     }
 
+    ggml_cuda_pdl_lc();
+
     // the ties fill the last rank slots in column order, the lowest columns win.
     // the histograms of the last pass count the ties of each block in the bin of the threshold.
-    const int * block_ties = block_histograms + (size_t) row * blocks_per_row * NBINS + (threshold & (NBINS - 1));
+    const int * block_ties = block_histograms_r + (size_t) row * blocks_per_row * NBINS + (threshold & (NBINS - 1));
     int pos = 0;
     for (int b = lane; b < row_block; b += warp_size) {
         pos += block_ties[b * NBINS];
@@ -269,20 +294,22 @@ static void top_k_radix_cuda(
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         const int iter_nrows = std::min(chunk_nrows, nrows - i);
 
-        top_k_radix_init<<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, iter_nrows, k);
+        const ggml_cuda_kernel_launch_params init_params = ggml_cuda_kernel_launch_params(
+            (int) ((iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE), BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(top_k_radix_init, init_params, states, (int) iter_nrows, (int) k);
 
         const dim3 row_grid(blocks_per_row * iter_nrows);
+        const ggml_cuda_kernel_launch_params row_params = ggml_cuda_kernel_launch_params(row_grid, BLOCK_SIZE, 0, stream);
+        const ggml_cuda_kernel_launch_params select_params = ggml_cuda_kernel_launch_params((int) iter_nrows, BLOCK_SIZE, 0, stream);
         for (int shift = 32 - RADIX_BITS; shift >= 0; shift -= RADIX_BITS) {
-            top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>
-                <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                    src, states, histograms, ncols, block_cols, blocks_per_row, shift);
-            top_k_radix_select<BLOCK_SIZE, RADIX_BITS>
-                <<<iter_nrows, BLOCK_SIZE, 0, stream>>>(histograms, states, blocks_per_row, shift);
+            ggml_cuda_kernel_launch(top_k_radix_histogram<BLOCK_SIZE, RADIX_BITS>, row_params,
+                src, states, histograms, (int) ncols, block_cols, blocks_per_row, shift);
+            ggml_cuda_kernel_launch(top_k_radix_select<BLOCK_SIZE, RADIX_BITS>, select_params,
+                histograms, states, blocks_per_row, shift);
         }
 
-        top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
-            <<<row_grid, BLOCK_SIZE, 0, stream>>>(
-                src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
+        ggml_cuda_kernel_launch(top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>, row_params,
+            src, dst, histograms, states, (int) ncols, block_cols, (int) k, blocks_per_row);
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
