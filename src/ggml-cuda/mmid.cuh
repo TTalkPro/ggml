@@ -9,12 +9,12 @@ struct ggml_cuda_mm_id_tile_spec {
 };
 static_assert(sizeof(ggml_cuda_mm_id_tile_spec) == 16, "bad ggml_cuda_mm_id_tile_spec size");
 
+// dst has the type type_dst, the dst strides are in units of its values
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream);
+        const int si1, const int sis1, const bool write_inverse,
+        void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
+        cudaStream_t stream);
 
-// Zero the rows of dst that belong to a slot with an id of -1: such a slot is skipped by all MUL_MAT_ID paths,
-//   its result is zero (upstream semantics). dst can be the MUL_MAT_ID output or the output of a fused node.
-void ggml_cuda_mul_mat_id_zero_skipped(const ggml_tensor * ids, ggml_tensor * dst, cudaStream_t stream);

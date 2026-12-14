@@ -9,7 +9,7 @@
 // Keelson S-64 K10b: the expert-grouped MMVQ kernel for MUL_MAT_ID with
 // 2 <= T <= 8 tokens (private-ops.md §3.1). The semantics are the ones of
 // MUL_MAT_ID (a slot whose id is -1 is skipped, its dst row is zeroed by
-// ggml_cuda_mul_mat_id_zero_skipped), it replaces the per-slot MoE kernel
+// tt_mmid_zero_skipped_slots), it replaces the per-slot MoE kernel
 // (mul_mat_vec_q_moe in mmvq.cu) when the weights are NVFP4 / Q4_K / Q8_0.
 //
 // The grid is (row blocks, min(n_expert, k*T) [+1 with the shared expert]). Every
@@ -176,7 +176,7 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
 
     if (shared_expert) {
         vx  = fusion.shared_up;
-        dst = fusion.shared_dst;
+        dst = (float *) fusion.shared_dst; // the grouped path is F32 only
         n_g = ncols_dst;
     } else {
         if (blockIdx.y >= sh_ngroups) {
@@ -416,6 +416,29 @@ static void tt_mmvq_moe_grouped_launch(
 
 } // namespace tt_mmid_grouped
 
+// A slot whose id is -1 selects no expert: the grouped kernel does not visit it,
+// so its dst row has to be zeroed here (the same semantics as the upstream
+// MUL_MAT_ID paths, which zero the skipped rows in the kernels themselves).
+namespace tt_mmid_grouped {
+
+static __global__ void tt_mmid_zero_skipped_slots(
+        float * __restrict__ dst, const int32_t * __restrict__ ids,
+        const int nrows_dst, const int64_t stride_channel_dst,
+        const int ids_k, const int ids_stride) {
+    const int slot = blockIdx.x;
+    const int j    = slot % ids_k;
+    const int tok  = slot / ids_k;
+
+    if (ids[tok*ids_stride + j] >= 0) {
+        return;
+    }
+    for (int r = threadIdx.x; r < nrows_dst; r += blockDim.x) {
+        dst[slot*stride_channel_dst + r] = 0.0f;
+    }
+}
+
+} // namespace tt_mmid_grouped
+
 template <ggml_type type>
 static void tt_mmvq_moe_grouped_launch(
         ggml_cuda_pool & pool, cudaStream_t stream, const int warp_size,
@@ -455,6 +478,16 @@ void ggml_cuda_tt_mmid_grouped_launch(
         const int stride_row_x, const int stride_col_y,
         const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const int ncols_dst, const int ids_k, const int ids_stride, const int n_expert, const ggml_type type, const int warp_size) {
+    // the slots with an id of -1 are not visited by the grouped kernel: zero their dst rows
+    {
+        const int nslots = ids_k*ncols_dst;
+        const dim3 zero_block_nums(nslots, 1, 1);
+        const dim3 zero_block_dims(256, 1, 1);
+        const ggml_cuda_kernel_launch_params zero_params = ggml_cuda_kernel_launch_params(zero_block_nums, zero_block_dims, 0, stream);
+        ggml_cuda_kernel_launch(tt_mmid_grouped::tt_mmid_zero_skipped_slots, zero_params,
+            dst, ids, nrows_x, stride_channel_dst, ids_k, ids_stride);
+    }
+
     switch (type) {
         case GGML_TYPE_Q8_0:
             tt_mmvq_moe_grouped_launch<GGML_TYPE_Q8_0>(pool, stream, warp_size,
