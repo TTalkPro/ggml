@@ -25,20 +25,92 @@
 // Every token is computed on its own, so the result does not depend on n. The reduction order of
 // the dot products is fixed (lane strided, warp tree), so the result is deterministic.
 //
+// The kernels are latency bound (W_down is 260 rows of 8192 values, 1.4 MB, read by 33 CTAs; one
+// round trip to memory is 0.3-0.5 us): the chunks of a row are loaded into registers by groups
+// before the FMAs (tt_hc_dot_rows), one round trip per group instead of one per 32 values.
+//
 // The weights are constant (no preceding kernel writes them), they are prefetched into L2 before
 // the PDL wait.
 
 #define CUDA_TT_HC_NWARPS   8
 #define CUDA_TT_HC_MAX_HC   8
 #define CUDA_TT_HC_LO_CHUNK 2048 // floats of lo staged in shared memory per pass
+#define CUDA_TT_HC_DOWN_N  32    // iterations of W_down chunks loaded before the first FMA
 
-// A weight type: the bytes of a row of n elements and the dot product of a row with x[0..n),
-// split over the lanes of a warp (lane strided loads, the lanes reduce with a warp tree).
+// A weight type: the bytes of a row of n elements, the byte offset of the element n of a row and
+// one chunk of a row per lane (a block of 32 values for the quantized types, 4 values for the 16 bit
+// and F32 types). The chunk is dequantized by load, fma adds its products into acc.
+//
+// A row of n elements is n/elems chunks; an iteration of a warp is warp_size/lanes consecutive
+// chunks (lane/lanes is the chunk of the lane, the lanes of a group split the values of the chunk).
+
 template <ggml_type T>
 struct tt_hc_w;
 
+// four 16 bit or F32 values of a row, loaded as float4 (F32) or uint2 (F16 / BF16)
+template <ggml_type T>
+struct tt_hc_w4 {
+    static constexpr int elems = 4;
+    static constexpr int lanes = 1;
+
+    static __host__ __device__ __forceinline__ int row_bytes(int n) {
+        if constexpr (T == GGML_TYPE_F32) {
+            return 4*n;
+        } else {
+            return 2*n;
+        }
+    }
+
+    // the byte offset of the element n of a row (n is a multiple of 4)
+    static __host__ __device__ __forceinline__ int elem_offset(int n) {
+        return row_bytes(n);
+    }
+
+    float v[4];
+
+    static __device__ __forceinline__ tt_hc_w<T> load(const char * w, int chunk, int lane) {
+        GGML_UNUSED(lane);
+        if constexpr (T == GGML_TYPE_F32) {
+            const float4 v = ((const float4 *) w)[chunk];
+            return tt_hc_w<T>{ { v.x, v.y, v.z, v.w } };
+        } else {
+            const uint2 v = ((const uint2 *) w)[chunk];
+            float2 a, b;
+            if constexpr (T == GGML_TYPE_F16) {
+                a = __half22float2(*(const half2 *) &v.x);
+                b = __half22float2(*(const half2 *) &v.y);
+            } else {
+                a = __bfloat1622float2(*(const nv_bfloat162 *) &v.x);
+                b = __bfloat1622float2(*(const nv_bfloat162 *) &v.y);
+            }
+            return tt_hc_w<T>{ { a.x, a.y, b.x, b.y } };
+        }
+    }
+
+    // the chunk of the lane is the 4 values x[4*lane .. 4*lane + 3] of an iteration, i is their
+    // offset (the lane offset is in the chunk index, lanes == 1)
+    __device__ __forceinline__ void fma(const float * x, int i, int lane, float & acc) const {
+        GGML_UNUSED(lane);
+        const int xi = i;
+        acc = ::fmaf(v[0], x[xi],     acc);
+        acc = ::fmaf(v[1], x[xi + 1], acc);
+        acc = ::fmaf(v[2], x[xi + 2], acc);
+        acc = ::fmaf(v[3], x[xi + 3], acc);
+    }
+};
+
+template <>
+struct tt_hc_w<GGML_TYPE_F16> : tt_hc_w4<GGML_TYPE_F16> {};
+template <>
+struct tt_hc_w<GGML_TYPE_BF16> : tt_hc_w4<GGML_TYPE_BF16> {};
+template <>
+struct tt_hc_w<GGML_TYPE_F32> : tt_hc_w4<GGML_TYPE_F32> {};
+
 template <>
 struct tt_hc_w<GGML_TYPE_Q8_0> {
+    static constexpr int elems = QK8_0;
+    static constexpr int lanes = 16;                          // 2 quants per lane
+
     static __host__ __device__ __forceinline__ int row_bytes(int n) {
         return n/QK8_0*sizeof(block_q8_0);
     }
@@ -48,65 +120,32 @@ struct tt_hc_w<GGML_TYPE_Q8_0> {
         return n/QK8_0*sizeof(block_q8_0);
     }
 
-    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
-        constexpr int lanes_per_block = 16;                     // 2 quants per lane
-        const int nb = n/QK8_0;
+    int8_t q[2];
+    float  d;
 
-        float acc = 0.0f;
+    static __device__ __forceinline__ tt_hc_w load(const char * w, int chunk, int lane) {
+        const block_q8_0 * blk = (const block_q8_0 *) (w + chunk*sizeof(block_q8_0));
+        const int o = 2*(lane % lanes);
 
-        for (int it = 0;; ++it) {
-            const int b = it*(warp_size/lanes_per_block) + lane/lanes_per_block;
-            if (b >= nb) {
-                break;
-            }
-            const block_q8_0 * blk = (const block_q8_0 *) (w + b*sizeof(block_q8_0));
-            const float d  = __half2float(blk->d);
-            const int   o  = 2*(lane % lanes_per_block);
-            const int   xi = b*QK8_0 + o;
-
-            acc = fmaf(d*blk->qs[o], x[xi],     acc);
-            acc = fmaf(d*blk->qs[o+1], x[xi+1], acc);
-        }
-        return acc;
-    }
-};
-
-template <>
-struct tt_hc_w<GGML_TYPE_F32> {
-    static __host__ __device__ __forceinline__ int row_bytes(int n) {
-        return 4*n;
+        return { { blk->qs[o], blk->qs[o + 1] }, __half2float(blk->d) };
     }
 
-    static __host__ __device__ __forceinline__ int elem_offset(int n) {
-        return 4*n;
-    }
-
-    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
-        const float4 * w4 = (const float4 *) w;
-
-        float acc = 0.0f;
-
-        for (int e = lane; e < n/4; e += warp_size) {
-            const float4 v = w4[e];
-            const int   i = 4*e;
-
-            acc = fmaf(v.x, x[i],     acc);
-            acc = fmaf(v.y, x[i + 1], acc);
-            acc = fmaf(v.z, x[i + 2], acc);
-            acc = fmaf(v.w, x[i + 3], acc);
-        }
-        for (int i = 4*(n/4) + lane; i < n; i += warp_size) {
-            acc = fmaf(((const float *) w)[i], x[i], acc);
-        }
-        return acc;
+    // the two values of the lane are x[2*lane] and x[2*lane + 1] of the chunk
+    __device__ __forceinline__ void fma(const float * x, int i, int lane, float & acc) const {
+        const int xi = i + 2*(lane % lanes);
+        acc = ::fmaf(d*q[0], x[xi],     acc);
+        acc = ::fmaf(d*q[1], x[xi + 1], acc);
     }
 };
 
 // Q5_0: the low 4 bits of the 16 values are in qs[0..15], the high bit is in qh
 // (the same layout as ggml's dequantize_row_q5_0). The lane l of a warp takes the
-// values l and l + 16 of every block.
+// values l, l + 8, l + 16 and l + 24 of every block.
 template <>
 struct tt_hc_w<GGML_TYPE_Q5_0> {
+    static constexpr int elems = QK5_0;
+    static constexpr int lanes = 16;                          // 2 quants per lane
+
     static __host__ __device__ __forceinline__ int row_bytes(int n) {
         return n/QK5_0*sizeof(block_q5_0);
     }
@@ -115,97 +154,99 @@ struct tt_hc_w<GGML_TYPE_Q5_0> {
         return n/QK5_0*sizeof(block_q5_0);
     }
 
-    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
-        constexpr int lanes_per_block = 16;                     // 2 quants per lane
-        const int nb = n/QK5_0;
+    int   q[2];
+    float d;
 
-        float acc = 0.0f;
+    static __device__ __forceinline__ tt_hc_w load(const char * w, int chunk, int lane) {
+        const block_q5_0 * blk = (const block_q5_0 *) (w + chunk*sizeof(block_q5_0));
+        const int l = lane % lanes;
 
-        for (int it = 0;; ++it) {
-            const int b = it*(warp_size/lanes_per_block) + lane/lanes_per_block;
-            if (b >= nb) {
-                break;
-            }
-            const block_q5_0 * blk = (const block_q5_0 *) (w + b*sizeof(block_q5_0));
-            const float d  = __half2float(blk->d);
-            const int   l  = lane % lanes_per_block;
+        // the high bits of the 32 values: bit j of qh belongs to the value j, bit j + 16 to j + 16
+        // (the same as ggml's ((qh >> (j + 12)) & 0x10))
+        const uint32_t qh = (uint32_t) blk->qh[0]        | ((uint32_t) blk->qh[1] << 8) |
+                            ((uint32_t) blk->qh[2] << 16) | ((uint32_t) blk->qh[3] << 24);
 
-            // the high bits of the 32 values: bit j of qh belongs to the value j, bit j + 16 to j + 16
-            // (the same as ggml's ((qh >> (j + 12)) & 0x10))
-            const uint32_t qh = (uint32_t) blk->qh[0]        | ((uint32_t) blk->qh[1] << 8) |
-                                ((uint32_t) blk->qh[2] << 16) | ((uint32_t) blk->qh[3] << 24);
+        const uint8_t qs = blk->qs[l];
+        const int x0 = ((qs & 0x0F) | (((qh >> (l +  0)) & 1) << 4)) - 16;
+        const int x1 = ((qs >>    4) | (((qh >> (l + 16)) & 1) << 4)) - 16;
 
-            const int x0 = ((blk->qs[l] & 0x0F) | (((qh >> (l +  0)) & 1) << 4)) - 16;
-            const int x1 = ((blk->qs[l] >>   4) | (((qh >> (l + 16)) & 1) << 4)) - 16;
+        return { { x0, x1 }, __half2float(blk->d) };
+    }
 
-            const int xi = b*QK5_0 + l;
-
-            acc = fmaf(d*x0, x[xi],      acc);
-            acc = fmaf(d*x1, x[xi + 16], acc);
-        }
-        return acc;
+    // the two values of the lane are x[l] and x[l + 16] of the chunk
+    __device__ __forceinline__ void fma(const float * x, int i, int lane, float & acc) const {
+        const int l   = lane % lanes;
+        acc = ::fmaf(d*q[0], x[i + l],      acc);
+        acc = ::fmaf(d*q[1], x[i + l + 16], acc);
     }
 };
 
-// four 16 bit values of a row as two float2
-template <ggml_type T>
-static __device__ __forceinline__ void tt_hc_unpack4(const uint2 v, float2 & a, float2 & b);
+// four 16 bit or F32 values of a row
+// The dot products of R rows (row r starts at row0 + r*row_stride) with x[0..n) accumulate into
+// acc[r]. The chunks of N iterations of all the R rows are loaded into registers before the first
+// FMA: a row is read with one round trip to memory per N*R chunks per lane instead of one per
+// chunk (the kernels are latency bound: W_down is 260 rows of 8192 values, 1.4 MB). The FMA
+// order of a row is the order of the plain loop, so the result does not depend on N and R.
+template <ggml_type T, int N, int R>
+static __device__ __forceinline__ void tt_hc_dot_rows(
+        const char * row0, size_t row_stride, float * acc, const float * x, int n, int lane, int warp_size) {
+    using W = tt_hc_w<T>;
 
-template <>
-__device__ __forceinline__ void tt_hc_unpack4<GGML_TYPE_F16>(const uint2 v, float2 & a, float2 & b) {
-    a = __half22float2(*(const half2 *) &v.x);
-    b = __half22float2(*(const half2 *) &v.y);
-}
+    const int cpi    = warp_size / W::lanes;                   // chunks per iteration
+    const int ci     = lane / W::lanes;                        // the chunk of this lane in an iteration
+    const int nchunk = n / W::elems;
+    const int iters  = (nchunk + cpi - 1) / cpi;
 
-template <>
-__device__ __forceinline__ void tt_hc_unpack4<GGML_TYPE_BF16>(const uint2 v, float2 & a, float2 & b) {
-    a = __bfloat1622float2(*(const nv_bfloat162 *) &v.x);
-    b = __bfloat1622float2(*(const nv_bfloat162 *) &v.y);
-}
+    W w[N][R];
 
-template <ggml_type T>
-struct tt_hc_w16 {
-    static __host__ __device__ __forceinline__ int row_bytes(int n) {
-        return 2*n;
-    }
-
-    static __host__ __device__ __forceinline__ int elem_offset(int n) {
-        return 2*n;
-    }
-
-    static __device__ __forceinline__ float dot(const char * w, const float * x, int n, int lane, int warp_size) {
-        const uint2 * w4 = (const uint2 *) w;
-
-        float acc = 0.0f;
-
-        for (int e = lane; e < n/4; e += warp_size) {
-            const uint2 v = w4[e];
-            const int   i = 4*e;
-            float2 a, b;
-            tt_hc_unpack4<T>(v, a, b);
-
-            acc = fmaf(a.x, x[i],     acc);
-            acc = fmaf(a.y, x[i + 1], acc);
-            acc = fmaf(b.x, x[i + 2], acc);
-            acc = fmaf(b.y, x[i + 3], acc);
-        }
-        for (int i = 4*(n/4) + lane; i < n; i += warp_size) {
-            float v;
-            if constexpr (T == GGML_TYPE_F16) {
-                v = __half2float(((const half *) w)[i]);
-            } else {
-                v = __bfloat162float(((const nv_bfloat16 *) w)[i]);
+    for (int it0 = 0; it0 < iters; it0 += N) {
+#pragma unroll
+        for (int u = 0; u < N; ++u) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int chunk = (it0 + u)*cpi + ci;
+                if (chunk < nchunk) {
+                    w[u][r] = W::load(row0 + r*row_stride, chunk, lane);
+                }
             }
-            acc = fmaf(v, x[i], acc);
         }
-        return acc;
-    }
-};
 
-template <>
-struct tt_hc_w<GGML_TYPE_F16> : tt_hc_w16<GGML_TYPE_F16> {};
-template <>
-struct tt_hc_w<GGML_TYPE_BF16> : tt_hc_w16<GGML_TYPE_BF16> {};
+#pragma unroll
+        for (int u = 0; u < N; ++u) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int chunk = (it0 + u)*cpi + ci;
+                if (chunk < nchunk) {
+                    w[u][r].fma(x, chunk*W::elems, lane, acc[r]);
+                }
+            }
+        }
+    }
+}
+
+// the rows of W_up of the column c, one per stream (R = hc), dotted with x in one go; the
+// iterations are 8/R so that a lane holds 8 chunks whichever hc is (the registers of a CTA are
+// capped by the launch bounds, see tt_hc_read_up). part is the part[] of the warp, R entries of
+// it are accumulated into with compile time indices. R = 0: hc is not 1 / 2 / 4 / 8, one row at a
+// time (part is indexed at run time, it lives in local memory; the launch picks R per hc so that
+// this path is not compiled into the kernels of the powers of two).
+template <ggml_type T, int R>
+static __device__ __forceinline__ void tt_hc_up_dot(
+        const char * w_up, float (&part)[CUDA_TT_HC_MAX_HC], const float * x, int n, int c, int d,
+        int row_bytes, int l0, int hc, int lane, int warp_size) {
+    if constexpr (R > 0) {
+        constexpr int N = 8 / R < 1 ? 1 : 8 / R;
+
+        const char * row0 = w_up + (size_t) c*row_bytes + tt_hc_w<T>::elem_offset(l0);
+
+        tt_hc_dot_rows<T, N, R>(row0, (size_t) d*row_bytes, part, x, n, lane, warp_size);
+    } else {
+        for (int s = 0; s < hc; ++s) {
+            tt_hc_dot_rows<T, 2, 1>(
+                w_up + (size_t) (c + s*d)*row_bytes + tt_hc_w<T>::elem_offset(l0), 0, &part[s], x, n, lane, warp_size);
+        }
+    }
+}
 
 static __device__ __forceinline__ float tt_hc_sigmoid(float x) {
     return 1.0f/(1.0f + expf(-x));
@@ -273,44 +314,66 @@ tt_hc_read_down(
     float * lo    = inj   + (size_t) hc*n;
     float * rs    = lo    + (size_t) r_lo*n;
 
-    // R' = r + bo * 2*sigmoid(inj_prev/hc)
-    for (int s = 0; s < hc; ++s) {
-        const float gate = mode == GGML_TT_HC_NONE ? 0.0f
-            : 2.0f*tt_hc_sigmoid(inj_prev[s + t*inj_stride]/hc);
+    // R' = r + bo * 2*sigmoid(inj_prev/hc). The square sum of every stream is accumulated on the
+    // way for the norm (per stream the columns are taken in the order of the c loop, the same as
+    // a separate pass). The loads of the streams of a column are issued together: one round trip
+    // to memory per column instead of one per value. s is a compile time index, ss and the loaded
+    // values stay in registers.
+    float gate[CUDA_TT_HC_MAX_HC] = { 0.0f };
+    float ss[CUDA_TT_HC_MAX_HC] = { 0.0f };
+#pragma unroll
+    for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+        if (s < hc && mode != GGML_TT_HC_NONE) {
+            gate[s] = 2.0f*tt_hc_sigmoid(inj_prev[s + t*inj_stride]/hc);
+        }
+    }
 
-        for (int c = tid; c < d; c += nthreads) {
-            const int i = c + s*d;
+    for (int c = tid; c < d; c += nthreads) {
+        float v[CUDA_TT_HC_MAX_HC];
 
-            float v = r[i + (size_t) t*hcd];
-            if (mode == GGML_TT_HC_BLOCK) {
-                v += b[c + (size_t) t*d]*gate;
-            } else if (mode == GGML_TT_HC_PARTS) {
-                float bo = 0.0f;
-                for (int j = 0; j < k; ++j) {
-                    bo += w[j + (size_t) t*k]*b[c + j*d + (size_t) t*d*k];
-                }
-                if (has_shared) {
-                    bo += sg[t]*shared[c + (size_t) t*d];
-                }
-                v += bo*gate;
+#pragma unroll
+        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+            if (s < hc) {
+                v[s] = r[c + s*d + (size_t) t*hcd];
             }
-            xs[i] = v;
-            if (first) {
-                rp[i + (size_t) t*hcd] = v;
+        }
+
+        float bo = 0.0f;
+        if (mode == GGML_TT_HC_BLOCK) {
+            bo = b[c + (size_t) t*d];
+        } else if (mode == GGML_TT_HC_PARTS) {
+            for (int j = 0; j < k; ++j) {
+                bo += w[j + (size_t) t*k]*b[c + j*d + (size_t) t*d*k];
+            }
+            if (has_shared) {
+                bo += sg[t]*shared[c + (size_t) t*d];
+            }
+        }
+
+#pragma unroll
+        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+            if (s < hc) {
+                if (mode != GGML_TT_HC_NONE) {
+                    v[s] += bo*gate[s];
+                }
+                const int i = c + s*d;
+                xs[i] = v[s];
+                if (first) {
+                    rp[i + (size_t) t*hcd] = v[s];
+                }
+                ss[s] = fmaf(v[s], v[s], ss[s]);
             }
         }
     }
 
     // the norm of every stream: rs[s] = 1/sqrt(mean_c(R'^2) + eps)
-    float ss[CUDA_TT_HC_MAX_HC] = { 0.0f };
-    for (int s = 0; s < hc; ++s) {
-        for (int c = tid; c < d; c += nthreads) {
-            const float v = xs[c + s*d];
-            ss[s] = fmaf(v, v, ss[s]);
-        }
-        ss[s] = warp_reduce_sum<warp_size>(ss[s]);
-        if (lane == 0) {
-            warp_sum[s][warp] = ss[s];
+#pragma unroll
+    for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+        if (s < hc) {
+            ss[s] = warp_reduce_sum<warp_size>(ss[s]);
+            if (lane == 0) {
+                warp_sum[s][warp] = ss[s];
+            }
         }
     }
     __syncthreads();
@@ -326,11 +389,21 @@ tt_hc_read_down(
     }
     __syncthreads();
 
-    // xn[i] = R'[i] * rs[s] * w_norm[i]
-    for (int s = 0; s < hc; ++s) {
-        for (int i = tid; i < d; i += nthreads) {
-            const int j = i + s*d;
-            xs[j] *= rs_s[s]*w_norm[j];
+    // xn[i] = R'[i] * rs[s] * w_norm[i], the w_norm of the streams of a column are loaded together
+    for (int c = tid; c < d; c += nthreads) {
+        float wn[CUDA_TT_HC_MAX_HC];
+
+#pragma unroll
+        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+            if (s < hc) {
+                wn[s] = w_norm[c + s*d];
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+            if (s < hc) {
+                xs[c + s*d] *= rs_s[s]*wn[s];
+            }
         }
     }
     __syncthreads();
@@ -340,7 +413,9 @@ tt_hc_read_down(
         return;
     }
 
-    float acc = tt_hc_w<T>::dot(w_down + (size_t) my_row*row_bytes, xs, hcd, lane, warp_size);
+    const char * row = w_down + (size_t) my_row*row_bytes;
+    float acc = 0.0f;
+    tt_hc_dot_rows<T, CUDA_TT_HC_DOWN_N, 1>(row, 0, &acc, xs, hcd, lane, warp_size);
     acc = warp_reduce_sum<warp_size>(acc);
 
     ggml_cuda_pdl_lc();
@@ -354,8 +429,10 @@ tt_hc_read_down(
     }
 }
 
-template <ggml_type T>
-static __global__ void __launch_bounds__(CUDA_TT_HC_NWARPS*ggml_cuda_get_physical_warp_size())
+// R = hc (1 / 2 / 4 / 8), 0 for the other values (see tt_hc_up_dot). At least 4 CTAs per SM: the
+// 256 CTAs of the launch (d = 2048) are 2 waves instead of 7 with 255 registers per thread.
+template <ggml_type T, int R>
+static __global__ void __launch_bounds__(CUDA_TT_HC_NWARPS*ggml_cuda_get_physical_warp_size(), 4)
 tt_hc_read_up(
         const float * w_norm,
         const char  * w_up,
@@ -411,10 +488,7 @@ tt_hc_read_up(
         __syncthreads();
 
         if (c < d) {
-            for (int s = 0; s < hc; ++s) {
-                const char * row = w_up + (size_t) (c + s*d)*row_bytes + tt_hc_w<T>::elem_offset(l0);
-                part[s] += tt_hc_w<T>::dot(row, lo_s, ln, lane, warp_size);
-            }
+            tt_hc_up_dot<T, R>(w_up, part, lo_s, ln, c, d, row_bytes, l0, hc, lane, warp_size);
         }
     }
 
@@ -422,18 +496,25 @@ tt_hc_read_up(
         return;
     }
 
-    for (int s = 0; s < hc; ++s) {
-        part[s] = warp_reduce_sum<warp_size>(part[s]);
+    // the streams with compile time indices (part stays in registers)
+#pragma unroll
+    for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+        if (s < hc) {
+            part[s] = warp_reduce_sum<warp_size>(part[s]);
+        }
     }
 
     ggml_cuda_pdl_lc();
 
     if (lane == 0) {
         float acc = 0.0f;
-        for (int s = 0; s < hc; ++s) {
-            const int i = c + s*d;
-            const float xn = rp[i + (size_t) t*hcd]*rs_s[s]*w_norm[i];
-            acc += xn*tt_hc_sigmoid(part[s]);
+#pragma unroll
+        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+            if (s < hc) {
+                const int i = c + s*d;
+                const float xn = rp[i + (size_t) t*hcd]*rs_s[s]*w_norm[i];
+                acc += xn*tt_hc_sigmoid(part[s]);
+            }
         }
         mixed[c + (size_t) t*d] = acc/hc;
     }
@@ -591,8 +672,8 @@ static void tt_hc_read_launch_down(
         inj_prev ? inj_prev->nb[1]/sizeof(float) : 0, eps);
 }
 
-template <ggml_type T>
-static void tt_hc_read_launch_up(
+template <ggml_type T, int R>
+static void tt_hc_read_launch_up_r(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * w_norm, const ggml_tensor * w_up,
         const int64_t d, const int64_t hc, const int64_t r_lo, const int64_t n) {
@@ -605,11 +686,35 @@ static void tt_hc_read_launch_up(
     const dim3 block_nums((d + CUDA_TT_HC_NWARPS - 1)/CUDA_TT_HC_NWARPS, n, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, CUDA_TT_HC_LO_CHUNK*sizeof(float), ctx.stream());
 
-    ggml_cuda_kernel_launch(tt_hc_read_up<T>, launch_params,
+    ggml_cuda_kernel_launch(tt_hc_read_up<T, R>, launch_params,
         (const float *) w_norm->data,
         (const char *) w_up->data,
         (float *) dst->data,
         (int) d, (int) hc, (int) r_lo, n);
+}
+
+template <ggml_type T>
+static void tt_hc_read_launch_up(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * w_norm, const ggml_tensor * w_up,
+        const int64_t d, const int64_t hc, const int64_t r_lo, const int64_t n) {
+
+    switch (hc) {
+        case 1:
+            tt_hc_read_launch_up_r<T, 1>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        case 2:
+            tt_hc_read_launch_up_r<T, 2>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        case 4:
+            tt_hc_read_launch_up_r<T, 4>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        case 8:
+            tt_hc_read_launch_up_r<T, 8>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+            break;
+        default:
+            tt_hc_read_launch_up_r<T, 0>(ctx, dst, w_norm, w_up, d, hc, r_lo, n);
+    }
 }
 
 void ggml_cuda_tt_qwen4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
