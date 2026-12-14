@@ -119,7 +119,8 @@ sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子
 - `mmvq_moe_grouped`：冲突面是 `ggml_cuda_mul_mat_id` / `needs_sync` / `fusion.cu` 三处各一个钩子；上游若出了按专家分组的 mmvq，先比读数，择优后删我们的。
 
 ### 3.2 Keelson S-66：`tt_qwen4_hc_read`、`tt_q8_head_screen`
-- 状态：**设计**（2026-12-14），未开工。使用方：Keelson sextant S-66（[tasks/S-66.md]、`designs/qwen4exp-hc-head.md`）。
+- 状态：**O1 已实现**（2026-12-14，CPU + CUDA + test-backend-ops 全绿）；O2 `tt_q8_head_screen` 仍只设计、未开工。
+  使用方：Keelson sextant S-66（[tasks/S-66.md]、`designs/qwen4exp-hc-head.md`）。
 - 载体：上游的 **internal ops**（`d90fb14b`「ggml : add internal ops (llama/33000)」、CUDA 侧 `d205621e`「CUDA: add internal ops (llama/33600)」）：
   `ggml_custom_4d(ctx, type, ne0..ne3, args, n_args, fun = NULL, n_tasks, userdata = "<id>")` 建一个 `GGML_OP_CUSTOM` 节点，后端按 id 查表——
   CPU 表 `ggml_internal_ops[]`（`src/ggml-cpu/ops.cpp:12245-12261`，`supports_op` 见 `ggml-cpu.cpp:448-451`），CUDA 表 `ggml_cuda_internal_ops[]` `{id, supported, forward}`
@@ -160,6 +161,24 @@ GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
   逐 token 在寄存器里算，写 lo / inj / rs 与 R′ 的一段。`hc_up`：PDL 依赖；每 CTA d 方向 D 列 × hc 个流的 W_up 行，wait 前取；写 mixed。W8A32；固定归约次序 ⇒ 结果确定、与窗宽无关。
   `supported`：类型组合合法、n ≤ 8；共享内存 ≤ 99 KB / block（sm_120）；照 `GGML_CUDA_RESTRICT` 的约定（PDL 与 `__restrict__` 互斥）；发射走 `ggml_cuda_kernel_launch`（带 PDL）。
 - CPU（`src/ggml-cpu/tt-ops.cpp`）：逐 token 循环，权重行 `to_float` 后 f32 累加，按输出行在 `params->ith / nth` 间切。
+
+**O1 实现状态（2026-12-14）**
+
+- 落点：`include/ggml-tt.h`（`ggml_tt_qwen4_hc_read` 薄构造函数、参数槽、`ggml_tt_set/get_param_f32`）、
+  `src/ggml-cpu/tt-ops.cpp`（CPU 参照实现）、`src/ggml-cuda/tt-qwen4-hc.cu`（两个核 + `supported`）、
+  `tests/test-backend-ops-tt.inc`（52 个用例）。CPU 参照定语义，CUDA 与之逐位比较。
+- 两核的分工：`tt_hc_read_down`（每 CTA 8 行 W_down，重算 R′ 与各流 norm，写 `r'` / `rs` / `lo` / `inj`）
+  → `tt_hc_read_up`（每 CTA 8 列 W_up，PDL 等 down 核，算 `mixed`）。`down` 核把 W_down 行的常量权重
+  在 `pdl_sync()` 之前预取（`prefetch.global.L2`），`up` 核同理预取 W_up。
+- **已定假设（写进代码注释）**：
+  1. `xn` 的展平按 `i = c + s·d`（流 s 的第 c 个分量在 `i` 上连续），即 `w_norm` / W_down / W_up 的列号是 `c + s·d`。
+  2. `inj_prev` 的长度是 `hc`（每流一个标量），`r_inj ≤ hc`；`inj` 输出按 `q = m - r_lo` 存进 `hc·n` 区块。
+  3. `r'` 的输出按 `r'[t·hc·d + c + s·d]` 平铺（与 `mixed` 同为 d 连续）。
+  4. 每 token 独立、与 `n` 无关 ⇒ 结果确定。
+- **CUDA 限制**（`supported` 里挡掉，不静默算错）：`n ≤ 8`；`1 ≤ hc ≤ 8`；`hc·d ≤ 8192`（R′ 放共享内存，≤ 32 KB）；
+  `hc·d % 4 == 0`（W_down 按 4 元素读）；`r_lo % 4 == 0`（Q8_0 还要 `% 32 == 0`）；
+  权重类型 Q8_0 / BF16 / F16 / F32；`inj_prev` 允许 `nb[1]` 跨步（只要求 `nb[0] == 4`）。
+- **共享专家**只在 PARTS mode 下可用（`flags` bit0），`shared` / `sg` 成对出现 ⇒ 最多 9 个输入，仍在 `GGML_MAX_SRC` 内。
 
 #### O2 `tt_q8_head_screen`
 
@@ -391,6 +410,23 @@ ggml_tt_qsa_attn(ctx, q [hd,n_head,T], k [hd,n_kv_head,n_kv], v [..], picks [n_p
 | `src/ggml-cuda/ggml-cuda.cu:3281, 3308, 3333`（可选） | 实例化加 `cudaGraphInstantiateFlagUseNodePriority`，只在有旁路流时 |
 
 图分块（`GGML_CUDA_GRAPH_CHUNK_SIZE`，缺省 512，`ggml-cuda.cu:3315-3321`）由 sextant 设环境变量，不改 fork。
+
+**K2 实施状态（2026-12-14）**
+
+- 已做（逐行登记进 §2.2 的上游核改动）：
+  `moe-weighted-reduction.cu`（`pdl_sync` 在提前返回之后、`pdl_lc` 在最终写回之前，发射走 `ggml_cuda_kernel_launch`）、
+  `concat.cu`（连续 / 非连续 concat 全部改发射 + 补 `pdl_sync` / `pdl_lc`）、
+  `top-k.cu`（radix 四核 init / histogram / select / gather 全部补 PDL）、
+  `lightning-indexer.cu`（三核补 `pdl_sync` / `pdl_lc`）、
+  `gated_delta_net.cu`（态读进寄存器后 `pdl_lc`）、
+  `mmvq.cu`（`mul_mat_vec_q` 主循环后 `pdl_lc`）。
+- **不用改**：`topk-moe.cu` 的 `pdl_sync`（:192）本来就在 `pdl_lc`（:266）之前，已满足要求。
+- **暂缓**：`mmvq` / `mmvf` 的「wait 之前取常量权重」需要把 `mmq_few_is_constant`（`mmq-few.cu:1203`）这个判据
+  穿过 3 层 switch 传到核（约 60 行 / 文件），而 `test-backend-ops` 的 buffer 没有 `GGML_TENSOR_USAGE_WEIGHTS` 标志、
+  测不到这条路径 ⇒ 收益无法验证，先不做；`pdl_lc` 部分已做。
+- 模板核的 `__restrict__` 与 PDL 互斥：核签名改成普通指针 + 函数体里用 `GGML_CUDA_RESTRICT` 局部变量。
+- 验证：`test-backend-ops -o 'CONCAT,TOP_K,LIGHTNING_INDEXER,GATED_DELTA_NET,tt_,MUL_MAT_ID,DSV4'` 在 CUDA0 / CUDA1 全过；
+  `compute-sanitizer --tool memcheck` 对 `CONCAT,TOP_K$,LIGHTNING_INDEXER,tt_` 报 0 error。
 
 #### 合并上游后的回归（补进 §2.4 第 2 步）
 
