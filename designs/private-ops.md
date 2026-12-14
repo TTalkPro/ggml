@@ -330,7 +330,7 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
 
 （表项要引用的函数得先声明，`.inc` 放在数组初始化里做不到，所以表文件各多一行声明头的 include。CUDA 的 `.cu` 由 `file(GLOB "*.cu")` 收进来，`src/ggml-cuda/CMakeLists.txt:118`。）
 
-#### `tt_moe_ffn`（K4：NVFP4 W4A16 路由专家 FFN，T ≤ 8）
+#### `tt_moe_ffn`（K4：NVFP4 W4A16 路由专家 FFN，T ≤ 8；Keelson【问 S-69b】已定走内部算子、【问 S-69d】验收 = B5 + T 不变性逐位）
 
 ```
 ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh /*nullable*/, sh_gate /*nullable*/) -> [d, T] F32
@@ -364,7 +364,7 @@ ggml_tt_gdn_step(ctx, qkvz, ba, conv_w, consts, conv_state, ssm_state, pend /*nu
 - 来源：切法照 basalt `include/basalt/models/qwen4exp/kernels/fused_gdn.hpp`、`src/models/qwen4exp/kernels/fused_gdn.cu`（basalt 自己的，MIT）；递推数值同 fork 的 `gated_delta_net.cu`。
 - 用例：T = 1..8、两种门、inplace / window / 带 n_rep 重放；比 out、写回后的 conv_state / ssm_state、pend；NMSE ≤ 5e-4（同 GDN 用例）。
 
-#### `tt_qsa_select` / `tt_qsa_attn`（K7b，条件立：Keelson【问 S-69a】定做 QSA、且 K7a 读数触发后）
+#### `tt_qsa_select` / `tt_qsa_attn`（K7b：Keelson 已定做 QSA（【问 S-69a】，2026-12-14），K7a 落地且 r9 读数触发后才立）
 
 ```
 ggml_tt_qsa_select(ctx, q_idx [128,4,T], k_pool [128,n_blk], w_head [4,T] /*nullable*/, n_valid [n_seqs] I32) -> [n_pick, T] I32
@@ -377,7 +377,7 @@ ggml_tt_qsa_attn(ctx, q [hd,n_head,T], k [hd,n_kv_head,n_kv], v [..], picks [n_p
 - 来源：basalt `qk/qsa_select_seg.cuh`、`qsa_select_cluster.cuh`（MIT）；`qsa_dec_attn_body.inc`（改自 NInfer sparse_gqa，Apache-2.0）。
 - 用例：n_kv ≤ 2,051 时与稠密 FA 一致；随机块分布、未满块、T = 1..8。
 
-#### K2：上游核文件里的改动（不是算子；逐行登记进 §2.2，上游有同样改动时以上游为准）
+#### K2：上游核文件里的改动（不是算子；逐行登记进 §2.2，上游有同样改动时以上游为准——Keelson【问 S-69c】2026-12-14 已接受）
 
 | 文件 | 改动 |
 |---|---|
