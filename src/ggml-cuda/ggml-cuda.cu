@@ -37,6 +37,7 @@
 #include "ggml-cuda/mmid.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/mmq-few.cuh"
+#include "ggml-cuda/tt-mmvq-grouped.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
 #include "ggml-cuda/norm.cuh"
@@ -2317,6 +2318,12 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
 
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         return true;
+    }
+
+    // Keelson S-64 K10b (private-ops.md §3.1): the grouped MMVQ kernel runs on the
+    // same graph-safe conditions as the mmvq branch below
+    if (ggml_cuda_tt_mmid_grouped_ok(src0, src1, dst->src[2], dst, cc)) {
+        return false;
     }
 
     if (dst->ne[2] <= MMVQ_MAX_BATCH_SIZE) {

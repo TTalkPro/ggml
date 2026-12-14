@@ -7134,6 +7134,145 @@ struct test_mul_mat_id_w4a4 : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID with the expert-grouped MMVQ kernel (private-ops.md §3.1 K10b):
+// 2 <= T <= 8 tokens with an id pattern per token: distinct experts, all slots
+// on one expert, or half of the slots skipped
+struct test_mul_mat_id_grouped : public test_mul_mat_id {
+    const int pattern; // 0 = distinct, 1 = duplicate, 2 = skipped
+
+    test_mul_mat_id_grouped(ggml_type type_a, int n_used, int64_t n, int pattern)
+        : test_mul_mat_id(type_a, GGML_TYPE_F32, 16, n_used, false, 64, n, 256), pattern(pattern) {}
+
+    std::string vars() override {
+        return test_mul_mat_id::vars() + ",pattern=" + std::to_string(pattern);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            } else if (!ggml_is_view_op(t->op)) {
+                // the ids storage: the pattern goes into the first n_used columns of every row
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<int32_t> data(t->ne[0], 0);
+                    for (int j = 0; j < n_used; j++) {
+                        switch (pattern) {
+                            case 0:  data[j] = (r + 3*j) % n_mats; break;          // distinct experts per token
+                            case 1:  data[j] = r % n_mats; break;                  // one expert for all slots
+                            default: data[j] = (j % 2 == 0) ? -1 : (r + j) % n_mats; break; // half skipped
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                }
+            }
+        }
+    }
+};
+
+// T invariance of the grouped kernel: the window (T = 8) and the tokens run
+// one by one (T = 1, the regular MMVQ kernel) must agree bitwise. The graph
+// subtracts the two results, so a bitwise match gives an all-zero output on
+// every backend. Only the output is compared (the intermediate MUL_MAT_ID
+// results are not expected to be bitwise equal to the reference backend).
+struct test_mul_mat_id_grouped_tinv : public test_case {
+    const ggml_type type_a;
+
+    static constexpr int64_t n_used = 8;
+    static constexpr int64_t n_tok  = 8; // k*T = 64 slots, the largest window
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ID_GROUPED_TINV";
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    // the node comparison of the test framework goes through the nmse hooks
+    double max_nmse_err() override {
+        return 0.0;
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 0.0;
+    }
+
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double max_diff = 0.0;
+        for (size_t i = 0; i < n; i++) {
+            max_diff = std::max(max_diff, (double) std::fabs(a[i] - b[i]));
+        }
+        return max_diff;
+    }
+
+    test_mul_mat_id_grouped_tinv(ggml_type type_a) : type_a(type_a) {}
+
+    std::string vars() override {
+        return VARS_TO_STR1(type_a);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // K is large enough that each lane holds several MMVQ blocks; with K =
+        // 256 each lane gets at most one, so the old fallback and grouped kernel
+        // could agree by accident.
+        constexpr int64_t k_x = 65536;
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k_x, 64, 16);
+        ggml_set_name(as, "as");
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k_x, n_used, n_tok);
+        ggml_set_name(b, "b");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n_tok);
+        ggml_set_name(ids, "ids");
+
+        // NVFP4 needs a per-expert weight scale (it folds into the mmvq epilogue)
+        ggml_tensor * s = nullptr;
+        if (ggml_needs_scale(type_a)) {
+            s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 16);
+            ggml_set_name(s, "s");
+        }
+
+        ggml_tensor * out = ggml_mul_mat_id_ext(ctx, as, b, ids, s, nullptr);
+
+        // one MUL_MAT_ID per token (T = 1) with views of the same inputs,
+        // stacked back into the shape of the window result
+        ggml_tensor * outs_t = nullptr;
+        for (int64_t t = 0; t < n_tok; t++) {
+            ggml_tensor * b_t   = ggml_view_3d(ctx, b, k_x, n_used, 1, b->nb[1], b->nb[2], t*b->nb[2]);
+            ggml_tensor * ids_t = ggml_view_2d(ctx, ids, n_used, 1, ids->nb[1], t*ids->nb[1]);
+            ggml_tensor * out_t = ggml_mul_mat_id_ext(ctx, as, b_t, ids_t, s, nullptr);
+            outs_t = outs_t == nullptr ? out_t : ggml_concat(ctx, outs_t, out_t, 2);
+        }
+        return ggml_sub(ctx, out, outs_t);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_I32) {
+                init_tensor_uniform(t);
+            } else if (!ggml_is_view_op(t->op)) {
+                // duplicate, distinct, skipped and mixed slots across the window
+                for (int64_t r = 0; r < ggml_nrows(t); r++) {
+                    std::vector<int32_t> data(t->ne[0], 0);
+                    for (int j = 0; j < n_used; j++) {
+                        switch (r % 4) {
+                            case 0:  data[j] = 0; break;                          // one expert for all slots
+                            case 1:  data[j] = (j + 1) % 16; break;               // distinct experts
+                            case 2:  data[j] = (j % 2 == 0) ? -1 : j % 16; break; // half skipped
+                            default: data[j] = (r/4 + j/2) % 16; break;           // pairs of duplicates
+                        }
+                    }
+                    ggml_backend_tensor_set(t, data.data(), r * t->nb[1], t->ne[0] * sizeof(int32_t));
+                }
+            }
+        }
+    }
+};
+
 // GGML_OP_MUL_MAT_ID + GGML_OP_ADD or GGML_OP_MUL
 struct test_mul_mat_id_fusion : public test_case {
     const ggml_type type_a;
@@ -14511,6 +14650,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // n_used == n_mats, so every expert can be skipped
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 4, 4, false, 512, 64, 256, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
+
+    // Keelson S-64 K10b (private-ops.md §3.1): the expert-grouped MMVQ kernel for
+    // 2 <= T <= 8, NVFP4 / Q4_K / Q8_0, with distinct, duplicate and skipped slots
+    for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {2, 3, 4, 8}) {
+            for (int pattern : {0, 1, 2}) {
+                test_cases.emplace_back(new test_mul_mat_id_grouped(type_a, 8, n, pattern));
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_id_grouped_tinv(type_a));
+    }
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
 
     for (int bs : {1, 4, 512}) {
