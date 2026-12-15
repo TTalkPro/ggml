@@ -180,7 +180,7 @@ static inline const void * ggml_moe_pool_get_chan(const struct ggml_tensor * op)
     return (const void *) (uintptr_t) v;
 }
 
-// slot [k,T] I32. res_all is used on the first ring when the change table is applied.
+// slot [k,T] I32. res_all is used when APPLY_TABLE is set (the host-chosen first ring of a channel).
 static inline struct ggml_tensor * ggml_moe_route_publish(struct ggml_context * ctx,
         struct ggml_tensor * sel, struct ggml_tensor * x, struct ggml_tensor * res_row,
         struct ggml_tensor * res_all, uint32_t ring, uint32_t layer, uint32_t flags,

@@ -41,7 +41,7 @@ void ggml_compute_forward_tt_moe_route_publish(
     const int64_t n_res = res_row->ne[0];
 
     if (params->ith == 0) {
-        if (chan != NULL && ring == 1 && (flags & GGML_MOE_PUBLISH_APPLY_TABLE) != 0) {
+        if (chan != NULL && (flags & GGML_MOE_PUBLISH_APPLY_TABLE) != 0) {
             ggml_moe_pool_table * table = ggml_moe_pool_changes(chan, n_rings, t_max, (uint32_t) d);
             const uint64_t table_seq = moe_atomic_load_u64(&ggml_moe_pool_table_seq(chan)->value);
             if (table_seq != 0 &&

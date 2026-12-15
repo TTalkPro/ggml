@@ -331,7 +331,7 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
 
 | id | 输出 | src | `op_params[8..15]` |
 |---|---|---|---|
-| `tt_moe_route_publish` | `slot [k, T] I32`（槽号或 −1） | 0 `sel [k, T] I32`（可非连续）· 1 `x [d, T] F32` · 2 `res_row [E] I32` · 3 `res_all [(L+1)·E] I32`（仅首环；可空） | 8 环号 r（≥ 1）· 9 标志（b0 首环应用改动表 · b1 写 x 行 · b2 写计时字）· 10 层号 · 12–13 通道指针（u64）· 14 T 上限 · 15 环数（实施时加，见「实施状态」） |
+| `tt_moe_route_publish` | `slot [k, T] I32`（槽号或 −1） | 0 `sel [k, T] I32`（可非连续）· 1 `x [d, T] F32` · 2 `res_row [E] I32` · 3 `res_all [(L+1)·E] I32`（b0 时按层步长应用；可空） | 8 环号 r（≥ 1）· 9 标志（b0 本通道首个门铃环应用改动表 · b1 写 x 行 · b2 写计时字）· 10 层号 · 12–13 通道指针（u64）· 14 T 上限 · 15 环数（实施时加，见「实施状态」） |
 | `tt_moe_wait_combine` | 有 `w`：`[d, T] F32`；无：`[d, k, T] F32` | 0 `ex [d, k, T] F32`（池上 down 的输出，−1 行为 0）· 1 `slot [k, T] I32` · 2 `w [1, k, T] F32`（可空）· 3 `rows [d, k, T] F32`（回环测试，可空） | 8 环号 r · 9 标志（b0 带权汇合 · b1 回环）· 10 超时 µs（0 = 200 000）· 11 层号 · 12–13 通道指针 · 14 T 上限 · 15 环数（实施时加） |
 | `tt_moe_route_count` | 1 个元素的 I32 占位（副作用：原地累加 src1 `cnt`；调用方要 `ggml_build_forward_expand` 它） | 0 `sel [k, T] I32` · 1 `cnt`（预分配） | 8 层号 · 9 E |
 
@@ -342,7 +342,7 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
 布局常量与访问函数放公开头 `include/ggml-moe-pool.h`（调用方与两端实现共用一份定义）。
 
 **CUDA 语义**（`src/ggml-cuda/moe-pool.cu`）：
-- PUBLISH：① 首环且改动表序号不等于回执 ⇒ 写 `res_all`、`__threadfence_system()`、写回执；② 查 `res_row[sel]` 写 `slot`，写 `ids_all`（专家号）/ `ids_cpu`（未命中 = 专家号，命中 = −1），块内归约 `n_miss`；
+- PUBLISH：① b0 且改动表序号不等于回执 ⇒ 写 `res_all`、`__threadfence_system()`、写回执；② 查 `res_row[sel]` 写 `slot`，写 `ids_all`（专家号）/ `ids_cpu`（未命中 = 专家号，命中 = −1），块内归约 `n_miss`；
   ③ `n_miss > 0` 且 b1 ⇒ 把 T 行 `x` 写进 x 区；④ 写环头、`__threadfence_system()`、`st.release.sys.u32 seq = r`。门铃每层都响。
 - WAIT_COMBINE：`slot` 无 −1 ⇒ 不等；否则每个 block 的 0 号线程 `ld.acquire.sys.u32` 轮询 `done ≥ r || abort`，`__nanosleep` 退避，`%globaltimer` 计时；
   超时 ⇒ `atomicCAS(abort, 0, code)` + 诊断字（环、层、ns），未命中行按 0；之后所有 WAIT 见 `abort` 直接过。然后合并 `ex` 与 y 区（零拷贝）里的未命中行。

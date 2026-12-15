@@ -324,7 +324,7 @@ int run_timeout_test(ggml_backend_t backend, void * chan, fail_count & fails) {
     return 0;
 }
 
-// The first ring applies the host change table to res_row / res_all and acknowledges it.
+// The host-chosen first ring of a channel applies the change table; multi-card layer split can start above ring 1.
 int run_table_test(ggml_backend_t backend, void * chan, fail_count & fails) {
     reset_channel(chan);
 
@@ -356,8 +356,9 @@ int run_table_test(ggml_backend_t backend, void * chan, fail_count & fails) {
     ggml_tensor * t_res_row = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, E);
     ggml_tensor * t_res_all = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, E, L + 1);
 
+    constexpr uint32_t TABLE_RING = 2;  // APPLY_TABLE follows the flag, not a hard-coded ring 1
     ggml_tensor * slot = ggml_moe_route_publish(ctx.get(), t_sel, t_x, t_res_row, t_res_all,
-        RING, LAYER, GGML_MOE_PUBLISH_APPLY_TABLE, T, N_RINGS, chan);
+        TABLE_RING, LAYER, GGML_MOE_PUBLISH_APPLY_TABLE, T, N_RINGS, chan);
     ggml_build_forward_expand(gf, slot);
 
     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));

@@ -72,7 +72,7 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_route_publi
 
     const int tid = threadIdx.x;
 
-    if (chan != NULL && ring == 1 && (flags & GGML_MOE_PUBLISH_APPLY_TABLE) != 0) {
+    if (chan != NULL && (flags & GGML_MOE_PUBLISH_APPLY_TABLE) != 0) {
         ggml_moe_pool_table * table = ggml_moe_pool_changes(chan, n_rings, t_max, d);
         const unsigned long long table_seq =
             moe_ld_acquire_sys_u64((const unsigned long long *) &ggml_moe_pool_table_seq(chan)->value);
