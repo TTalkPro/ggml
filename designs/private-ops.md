@@ -90,7 +90,7 @@ sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子
 
 - 文件：`src/ggml-cuda/tt-mmvq-grouped.cu/.cuh`（新）。钩子：`ggml-cuda.cu` 的 `ggml_cuda_mul_mat_id` 在 MMVQ 分支之前一个 `if (ggml_cuda_tt_mmid_grouped_ok(...)) return ggml_cuda_tt_mmid_grouped(...);`，
   `ggml_cuda_mul_mat_id_needs_sync` 同一条判断回 false（保 CUDA graph 可录）；`fusion.cu` 里 mmvq 的 gate/up 融合入口同样分派（一个钩子）。
-- 适用：`src1` F32、`dst` F32、`2 ≤ ne2(T) ≤ 8`、`src0` ∈ {NVFP4, Q4_K, Q8_0}、`ids` I32 `[k, T]`、开关 `GGML_CUDA_MMID_GROUPED`（缺省 1）。其余回落原路径（行为逐位不变）。
+- 适用：`src1` F32、`dst` F32、`2 ≤ ne2(T) ≤ 8`、`src0` ∈ {NVFP4, Q4_K, Q8_0}、`ids` I32 `[k, T]`、开关 `GGML_CUDA_MMID_GROUPED`（**缺省 0**；2026-12-15 按【问 S-64g】定：sm_120 上读数不快、略慢约 1%，核与开关留着，要开用 `=1`）。其余回落原路径（行为逐位不变）。
 - 语义：与 `MUL_MAT_ID` 完全相同（含 `id = −1` ⇒ 该槽输出 0，`ggml_cuda_mul_mat_id_zero_skipped`）。
 - 核：网格 `(⌈rows / rpb⌉, min(n_expert, k·T))`，每块先在共享内存把 `ids` 排成「专家 → 行表」（≤ 64 项），取第 `blockIdx.y` 个不同专家，没有则退出；
   warp 的 K 方向分工与 T=1 的 `mul_mat_vec_q` 相同，权重块读一次进寄存器，对该专家的每一行（q8_1 列）各点积一次；尾声照 `mul_mat_vec_q_moe`：gate·up 的 GLU、NVFP4 尺度、共享专家槽。

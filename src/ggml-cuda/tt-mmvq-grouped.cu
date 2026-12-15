@@ -511,8 +511,10 @@ void ggml_cuda_tt_mmid_grouped_launch(
 
 bool ggml_cuda_tt_mmid_grouped_ok(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
+    // the grouped kernel is off by default: on sm_120 it measured 1-2% slower than the
+    // stock path (Keelson S-64 K10b), so it is opt-in (GGML_CUDA_MMID_GROUPED=1)
     static const char * env = getenv("GGML_CUDA_MMID_GROUPED");
-    if (env != NULL && env[0] == '0') {
+    if (env == NULL || env[0] == '0') {
         return false;
     }
 
