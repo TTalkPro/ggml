@@ -11,6 +11,7 @@
 #include "ggml-moe-pool.h"
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -75,9 +76,14 @@ void reset_channel(void * chan) {
 }
 
 // The service reads x after the GPU release store, writes the missing y rows and rings done.
-void service(void * chan, const std::vector<float> & x_host, uint32_t delay_ms, std::atomic<bool> & x_ok) {
+// spin=true answers with a busy poll (S-68h: the real service must not sleep between polls).
+void service(void * chan, const std::vector<float> & x_host, uint32_t delay_ms, std::atomic<bool> & x_ok, bool spin) {
     while (load_u64(*ggml_moe_pool_seq(chan)) < RING) {
-        std::this_thread::sleep_for(std::chrono::microseconds(100));
+        if (spin) {
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
     }
     if (delay_ms > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
@@ -173,7 +179,7 @@ int run_combine_test(ggml_backend_t backend, void * chan, fail_count & fails,
     std::atomic<bool> x_ok{true};
     std::thread host;
     if (n_resident < E) {
-        host = std::thread(service, chan, std::cref(x_host), delay_ms, std::ref(x_ok));
+        host = std::thread(service, chan, std::cref(x_host), delay_ms, std::ref(x_ok), false);
     }
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -397,6 +403,115 @@ int run_table_test(ggml_backend_t backend, void * chan, fail_count & fails) {
     return 0;
 }
 
+// CUDA graph capture + replay (Keelson S-68 P0 (e) / F1): the same graph computed many
+// times with the service answering a real doorbell on every iteration, so the later
+// iterations run the PUBLISH / WAIT spin inside a replayed graph. Prints the per-iteration
+// wall time so the S-68 record gets the replay latency distribution.
+int run_replay_test(ggml_backend_t backend, void * chan, fail_count & fails) {
+    constexpr int    ITERS    = 64;
+    constexpr double MS_LIMIT = 100.0;  // sanity bound; the service answers immediately
+
+    reset_channel(chan);
+
+    ggml_init_params ip = {
+        ggml_tensor_overhead()*32 + ggml_graph_overhead(),
+        nullptr,
+        true,
+    };
+    ggml_context_ptr ctx(ggml_init(ip));
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+
+    ggml_tensor * t_sel     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, K, T);
+    ggml_tensor * t_x       = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, D, T);
+    ggml_tensor * t_res_row = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, E);
+    ggml_tensor * t_ex      = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, D, K, T);
+    ggml_tensor * t_w       = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, K, T);
+
+    ggml_tensor * slot = ggml_moe_route_publish(ctx.get(), t_sel, t_x, t_res_row, nullptr,
+        RING, LAYER, GGML_MOE_PUBLISH_WRITE_X, T, N_RINGS, chan);
+    ggml_tensor * out = ggml_moe_wait_combine(ctx.get(), t_ex, slot, t_w, nullptr,
+        RING, LAYER, GGML_MOE_WAIT_WEIGHTED, GGML_MOE_POOL_DEFAULT_TIMEOUT_US, T, N_RINGS, chan);
+    ggml_build_forward_expand(gf, out);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!check(buf != nullptr, "allocate tensors (replay)", fails)) {
+        return 1;
+    }
+
+    std::mt19937 rng(123);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<float> x_host(T*D), ex_host(K*T*D), w_host(K*T);
+    for (float & v : x_host)  v = dist(rng);
+    for (float & v : ex_host) v = dist(rng);
+    for (float & v : w_host)  v = dist(rng);
+    std::vector<int32_t> sel(K*T);
+    for (int i = 0; i < K*T; i++) {
+        sel[i] = (i*5) % E;
+    }
+    std::vector<int32_t> res_row(E, -1);
+    for (int e = 0; e < 2; e++) {  // 2 resident, 6 miss: a real doorbell every iteration
+        res_row[e] = e;
+    }
+
+    set_i32(t_sel, sel);
+    set_f32(t_x, x_host);
+    set_i32(t_res_row, res_row);
+    set_f32(t_ex, ex_host);
+    set_f32(t_w, w_host);
+
+    std::vector<double> ms(ITERS);
+    std::atomic<bool> x_ok{true};
+    enum ggml_status status = GGML_STATUS_SUCCESS;
+    for (int it = 0; it < ITERS; it++) {
+        reset_channel(chan);
+        std::thread host(service, chan, std::cref(x_host), 0, std::ref(x_ok), true);
+        const auto t0 = std::chrono::steady_clock::now();
+        status = ggml_backend_graph_compute(backend, gf);
+        ms[it] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        host.join();
+    }
+    check(status == GGML_STATUS_SUCCESS, "replay graph compute", fails);
+    check(x_ok.load(std::memory_order_acquire), "PUBLISH wrote x rows (replay)", fails);
+
+    // the last iteration's output: hits use ex, misses use the service rows, j order 0..k-1
+    std::vector<int32_t> got_slot = get_i32(slot);
+    std::vector<float> got = get_f32(out);
+    bool slot_ok = true, out_ok = true;
+    for (int t = 0; t < T; t++) {
+        for (int j = 0; j < K; j++) {
+            slot_ok = slot_ok && got_slot[j + t*K] == res_row[sel[j + t*K]];
+        }
+        for (int c = 0; c < D; c++) {
+            float expected = 0.0f, magnitude = 0.0f;
+            for (int j = 0; j < K; j++) {
+                const int32_t s = got_slot[j + t*K];
+                const float row = s >= 0 ? ex_host[j*D + t*K*D + c]
+                                         : 1000.0f + 10.0f*sel[j + t*K] + c;
+                const float v = w_host[j + t*K]*row;
+                magnitude += std::fabs(v);
+                expected += v;
+            }
+            out_ok = out_ok && std::fabs(got[c + t*D] - expected) <= 1e-6f*(1.0f + magnitude);
+        }
+    }
+    check(slot_ok, "PUBLISH slots (replay)", fails);
+    check(out_ok, "WAIT combined service rows in j order (replay)", fails);
+
+    double lo = ms[0], hi = ms[0], sum = 0.0;
+    for (double v : ms) {
+        lo = std::min(lo, v);
+        hi = std::max(hi, v);
+        sum += v;
+    }
+    std::vector<double> sorted(ms);
+    std::sort(sorted.begin(), sorted.end());
+    const double med = sorted[ITERS/2], p95 = sorted[(ITERS*95)/100];
+    printf("replay: %d iters, per-iter wall ms min %.3f / med %.3f / p95 %.3f / max %.3f\n",
+           ITERS, lo, med, p95, hi);
+    check(hi < MS_LIMIT, "every replay returns well before the timeout", fails);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -445,6 +560,7 @@ int main() {
 
     run_timeout_test(backend, chan, fails);
     run_table_test(backend, chan, fails);
+    run_replay_test(backend, chan, fails);
 
     ggml_backend_free(backend);
     if (fails.n != 0) {

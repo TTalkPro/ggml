@@ -400,6 +400,12 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
   `compute-sanitizer` memcheck / racecheck / synccheck / initcheck 均 0。
 - **未做**：标志 b2（写计时字）；`cudaPointerGetAttributes` 校验通道指针；主机 `done = 0xFFFFFFFF` 中途放行与两卡共用一块映射内存的用例；
   CUDA graph 捕获重放（本 fork 已无 graph capture API；参数在 `op_params` 里、捕获后不变，重放语义上没问题但没有实测）；linux01 验收。
+- **2026-12-15 补**：CUDA graph 捕获重放已实测（S-68 P0 (e) / S-68h 第 5 条）——`test-moe-doorbell.cpp` 加 `run_replay_test`：
+  同一图（PUBLISH + WAIT_WEIGHTED，2 常驻 6 未命中）连算 64 次、每轮重置通道 + 自旋服务线程应答；`GGML_CUDA_GRAPHS=ON` 的构建下
+  第 2 次 compute 捕获、之后重放（nsys：1 次 `cudaGraphInstantiate` + 63 次 `cudaGraphLaunch`）。**重放下的门铃往返：
+  每轮 wall 中位 13 µs、p95 14–21 µs、max 105–121 µs**（三次运行；慢的服务线程 sleep 100 µs 轮询时中位涨到 159 µs
+  ⇒ S-68h 的「服务线程自旋」是对的）。注意 ggml 的 graph 要同图 ≥ 2 次 compute 才捕获（warmup 语义），
+  H2 接线时每种图形状至少要跑 3 次才进重放。
 
 ### 3.4 Keelson S-69：qwen4exp 单步核（`tt_moe_ffn`、`tt_gdn_step`、`tt_qsa_*`，K2 的 PDL 改动）
 > 汇总进 `designs/private-ops.md` §3。设计细节以 Keelson `designs/qwen4exp-step-kernels.md` 为准；行号按 fork `d0ef2a1c`。
