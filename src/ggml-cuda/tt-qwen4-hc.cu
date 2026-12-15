@@ -18,6 +18,12 @@
 //   tt_hc_read_up    one CTA = 8 columns for one token. It reads lo, rs and R' from the output
 //                    tensor and writes mixed.
 //
+//                    (2026-12-15, keelson S-66 C: the down kernel has a template HC = hc for
+//                    hc ∈ {1, 2, 4, 8} with hc*d = 8192; its prologue loads every r / b / w_norm
+//                    value of the thread with one round trip to memory instead of one per column,
+//                    and the up kernel does 2 columns per warp with the loads of its epilogue
+//                    issued before the dot products. HC = 0 is the generic path, hc at run time.)
+//
 // The output is one flat F32 tensor with per token contiguous blocks:
 //
 //   [ mixed d*n | r' hc*d*n | inj hc*n | lo r_lo*n | rs hc*n ]
@@ -42,6 +48,24 @@
 // segments, so the result is deterministic).
 #define CUDA_TT_HC_DOWN_WPR 2
 #define CUDA_TT_HC_DOWN_ROWS_PER_CTA (CUDA_TT_HC_NWARPS / CUDA_TT_HC_DOWN_WPR)
+// the columns of W_up done by one warp of tt_hc_read_up
+#define CUDA_TT_HC_UP_COLS 2
+// The tokens of one CTA of tt_hc_read_down / tt_hc_read_up (blockIdx.y*TPB is its first token):
+// every chunk of the weights is read once and multiplied into the accumulator of every token;
+// the FMA order of a token is the order of the plain loop, the same as with one token per CTA,
+// so the results are the same.
+// MEASURED SLOWER, kept at 1 (RTX 5060 Ti, Qwen4-35B-A3B Q4_K_M, 2026-12-15): the reads are
+// bound by the prologue (every CTA recomputes R' and its norm: with one row of W_down per CTA
+// instead of 4, n = 1 went 12 → 21 us) and by the FMAs / shared memory loads of the dot products
+// (~5 us per token and read), not by the reads of the weights. The tokens of a CTA share the
+// weight loads but pay the rest again: with TPB = 3 a read took 21 / 40 / 48 us for n = 1 / 2 / 3
+// against 12 / 20 / 28 us with one token per CTA, and 19 / 23 / 24 us for the upstream graph
+// (rms_norm → mmvq → silu → mmvq → dsv4_hc_pre, plus dsv4_hc_post after the block).
+//   down: xs holds hc*d floats per token, 3 tokens of hc*d = 8192 are 96 KB: 2 CTAs per SM.
+//   up:   part holds 2 columns × hc streams × token accumulators in registers, the launch
+//         bounds cap the kernel at 64 registers per thread ⇒ 3 tokens for hc ≤ 4, 1 otherwise.
+#define CUDA_TT_HC_DOWN_TPB 1
+#define CUDA_TT_HC_UP_TPB   1
 
 // A weight type: the bytes of a row of n elements, the byte offset of the element n of a row and
 // one chunk of a row per lane (a block of 32 values for the quantized types, 4 values for the 16 bit
@@ -202,10 +226,12 @@ struct tt_hc_w<GGML_TYPE_Q5_0> {
 // The iterations of the row are split between the warps of a CTA: the warp does the iterations
 // [it_begin, it_end) of the row, the partial sums of the warps are added in shared memory by the
 // caller (in the order of the segments, so the result is deterministic).
-template <ggml_type T, int N, int R>
+// M = the tokens of the CTA (1 = one token per CTA): the chunk of every row is multiplied into
+// acc[m] with the values of the token m at x + m*xs_stride; only the first nt tokens are valid.
+template <ggml_type T, int N, int R, int M = 1>
 static __device__ __forceinline__ void tt_hc_dot_rows_range(
         const char * row0, size_t row_stride, float * acc, const float * x, int n,
-        int it_begin, int it_end, int lane, int warp_size) {
+        int it_begin, int it_end, int lane, int warp_size, int xs_stride = 0, int nt = 1) {
     using W = tt_hc_w<T>;
 
     const int cpi    = warp_size / W::lanes;                   // chunks per iteration
@@ -232,7 +258,16 @@ static __device__ __forceinline__ void tt_hc_dot_rows_range(
             for (int r = 0; r < R; ++r) {
                 const int chunk = (it0 + u)*cpi + ci;
                 if (it0 + u < it_end && chunk < nchunk) {
-                    w[u][r].fma(x, chunk*W::elems, lane, acc[r]);
+                    if constexpr (M == 1) {
+                        w[u][r].fma(x, chunk*W::elems, lane, acc[r]);
+                    } else {
+#pragma unroll
+                        for (int m = 0; m < M; ++m) {
+                            if (m < nt) {
+                                w[u][r].fma(x + m*xs_stride, chunk*W::elems, lane, acc[r*M + m]);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -252,30 +287,6 @@ static __device__ __forceinline__ void tt_hc_dot_rows(
     tt_hc_dot_rows_range<T, N, R>(row0, row_stride, acc, x, n, 0, iters, lane, warp_size);
 }
 
-// the rows of W_up of the column c, one per stream (R = hc), dotted with x in one go; the
-// iterations are 8/R so that a lane holds 8 chunks whichever hc is (the registers of a CTA are
-// capped by the launch bounds, see tt_hc_read_up). part is the part[] of the warp, R entries of
-// it are accumulated into with compile time indices. R = 0: hc is not 1 / 2 / 4 / 8, one row at a
-// time (part is indexed at run time, it lives in local memory; the launch picks R per hc so that
-// this path is not compiled into the kernels of the powers of two).
-template <ggml_type T, int R>
-static __device__ __forceinline__ void tt_hc_up_dot(
-        const char * w_up, float (&part)[CUDA_TT_HC_MAX_HC], const float * x, int n, int c, int d,
-        int row_bytes, int l0, int hc, int lane, int warp_size) {
-    if constexpr (R > 0) {
-        constexpr int N = 8 / R < 1 ? 1 : 8 / R;
-
-        const char * row0 = w_up + (size_t) c*row_bytes + tt_hc_w<T>::elem_offset(l0);
-
-        tt_hc_dot_rows<T, N, R>(row0, (size_t) d*row_bytes, part, x, n, lane, warp_size);
-    } else {
-        for (int s = 0; s < hc; ++s) {
-            tt_hc_dot_rows<T, 2, 1>(
-                w_up + (size_t) (c + s*d)*row_bytes + tt_hc_w<T>::elem_offset(l0), 0, &part[s], x, n, lane, warp_size);
-        }
-    }
-}
-
 static __device__ __forceinline__ float tt_hc_sigmoid(float x) {
     return 1.0f/(1.0f + expf(-x));
 }
@@ -284,8 +295,9 @@ static __device__ __forceinline__ float tt_hc_silu(float x) {
     return x/(1.0f + expf(-x));
 }
 
-template <ggml_type T>
-static __global__ void __launch_bounds__(CUDA_TT_HC_NWARPS*ggml_cuda_get_physical_warp_size())
+// HC = hc of the launch (1 / 2 / 4 / 8, see the batched prologue), 0 = generic (hc at run time)
+template <ggml_type T, int HC>
+static __global__ void __launch_bounds__(CUDA_TT_HC_NWARPS*ggml_cuda_get_physical_warp_size(), HC > 0 ? 2 : 1)
 tt_hc_read_down(
         const float * r,
         const float * b,           // bo (BLOCK) or parts (PARTS)
@@ -305,21 +317,24 @@ tt_hc_read_down(
         const int     r_inj,
         const int     rows,
         const int64_t n,
+        const int64_t tpb,        // the tokens of one CTA (blockIdx.y*tpb is its first token)
         const int64_t inj_stride,  // floats between the tokens of inj_prev
         const float   eps) {
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int TPB = HC > 0 ? CUDA_TT_HC_DOWN_TPB : 1;      // the tokens of this CTA at most
 
-    extern __shared__ float xs[]; // hc*d: R', then xn
-    __shared__ float rs_s[CUDA_TT_HC_MAX_HC];
+    extern __shared__ float xs[]; // hc*d per token: R', then xn
+    __shared__ float rs_s[TPB*CUDA_TT_HC_MAX_HC];
     __shared__ float warp_sum[CUDA_TT_HC_MAX_HC][CUDA_TT_HC_NWARPS];
-    __shared__ float part_s[CUDA_TT_HC_DOWN_ROWS_PER_CTA][CUDA_TT_HC_DOWN_WPR];
+    __shared__ float part_s[CUDA_TT_HC_DOWN_ROWS_PER_CTA][CUDA_TT_HC_DOWN_WPR][TPB];
 
     const int tid      = threadIdx.x;
     const int nthreads = CUDA_TT_HC_NWARPS*warp_size;
     const int warp     = tid / warp_size;
     const int lane     = tid % warp_size;
-    const int t        = blockIdx.y;
+    const int t0       = blockIdx.y*tpb;                       // the first token of this CTA
+    const int nt       = min((int) tpb, (int) (n - t0));      // its valid tokens
     const int rr       = warp / CUDA_TT_HC_DOWN_WPR;            // the row of this CTA
     const int seg      = warp % CUDA_TT_HC_DOWN_WPR;            // the segment of the row
     const int my_row   = blockIdx.x*CUDA_TT_HC_DOWN_ROWS_PER_CTA + rr;
@@ -354,130 +369,386 @@ tt_hc_read_down(
     float * rs    = lo    + (size_t) r_lo*n;
 
     // R' = r + bo * 2*sigmoid(inj_prev/hc). The square sum of every stream is accumulated on the
-    // way for the norm (per stream the columns are taken in the order of the c loop, the same as
-    // a separate pass). The loads of the streams of a column are issued together: one round trip
-    // to memory per column instead of one per value. s is a compile time index, ss and the loaded
-    // values stay in registers.
+    // way for the norm. s is a compile time index, ss and the loaded values stay in registers.
+    //
+    // The tokens of the CTA are done one after the other (the values of a batch of one token are
+    // in registers while they are used; the batch of the next token is loaded right after): xs
+    // holds TPB blocks of hc*d floats, one per token. hc > 0 and hc*d = 8192: the batched
+    // prologue (HC = hc), the generic path (HC = 0, TPB = 1) has one token per CTA.
     float gate[CUDA_TT_HC_MAX_HC] = { 0.0f };
     float ss[CUDA_TT_HC_MAX_HC] = { 0.0f };
-#pragma unroll
-    for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
-        if (s < hc && mode != GGML_TT_HC_NONE) {
-            gate[s] = 2.0f*tt_hc_sigmoid(inj_prev[s + t*inj_stride]/hc);
-        }
-    }
 
-    for (int c = tid; c < d; c += nthreads) {
-        float v[CUDA_TT_HC_MAX_HC];
+    if constexpr (HC > 0) {
+        // the columns per thread of one batch (every value of r of a token with hc*d = 8192
+        //   is loaded by exactly one thread); the batches cover d
+        constexpr int B = 8192/(CUDA_TT_HC_NWARPS*warp_size*HC);
+        static_assert(HC == 0 || B >= 1, "hc*d = 8192 does not fit one value per thread");
 
 #pragma unroll
-        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
-            if (s < hc) {
-                v[s] = r[c + s*d + (size_t) t*hcd];
+        for (int tt = 0; tt < TPB; ++tt) {
+            if (tt >= nt) {
+                break;
             }
-        }
+            const int t = t0 + tt;
 
-        float bo = 0.0f;
-        if (mode == GGML_TT_HC_BLOCK) {
-            bo = b[c + (size_t) t*d];
-        } else if (mode == GGML_TT_HC_PARTS) {
-            for (int j = 0; j < k; ++j) {
-                bo += w[j + (size_t) t*k]*b[c + j*d + (size_t) t*d*k];
-            }
-            if (has_shared) {
-                bo += sg[t]*shared[c + (size_t) t*d];
-            }
-        }
-
+            // the loads of inj_prev are issued first, the gates need them before the values of r
+            float ip[HC] = { 0.0f };
+            if (mode != GGML_TT_HC_NONE) {
 #pragma unroll
-        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
-            if (s < hc) {
-                if (mode != GGML_TT_HC_NONE) {
-                    v[s] += bo*gate[s];
+                for (int s = 0; s < HC; ++s) {
+                    ip[s] = inj_prev[s + t*inj_stride];
                 }
-                const int i = c + s*d;
-                xs[i] = v[s];
+            }
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                gate[s] = mode != GGML_TT_HC_NONE ? 2.0f*tt_hc_sigmoid(ip[s]/HC) : 0.0f;
+                ss[s]   = 0.0f;
+            }
+
+            // the loads of a batch (b and the HC streams of the B columns) are issued together: one
+            // round trip to memory per batch instead of one per column. With one column per round
+            // trip the prologue was 8 dependent round trips for d = 2048 and most of the kernel
+            // (16 us for the 4 rows of W_down of the CTA on the RTX 5060 Ti).
+            for (int c0 = 0; c0 < d; c0 += B*nthreads) {
+                const bool first_batch = (c0 == 0);
+                float v[B][HC];
+                float bo[B];
+
+#pragma unroll
+                for (int kk = 0; kk < B; ++kk) {
+                    const int c = c0 + kk*nthreads + tid;
+                    bo[kk] = 0.0f;
+                    if (c < d) {
+                        if (mode == GGML_TT_HC_BLOCK) {
+                            bo[kk] = b[c + (size_t) t*d];
+                        } else if (mode == GGML_TT_HC_PARTS) {
+                            for (int j = 0; j < k; ++j) {
+                                bo[kk] += w[j + (size_t) t*k]*b[c + j*d + (size_t) t*d*k];
+                            }
+                            if (has_shared) {
+                                bo[kk] += sg[t]*shared[c + (size_t) t*d];
+                            }
+                        }
+                    }
+#pragma unroll
+                    for (int s = 0; s < HC; ++s) {
+                        v[kk][s] = 0.0f;
+                        if (c < d) {
+                            v[kk][s] = r[c + s*d + (size_t) t*hcd];
+                        }
+                    }
+                }
+
+#pragma unroll
+                for (int kk = 0; kk < B; ++kk) {
+                    const int c = c0 + kk*nthreads + tid;
+                    if (c < d) {
+#pragma unroll
+                        for (int s = 0; s < HC; ++s) {
+                            if (mode != GGML_TT_HC_NONE) {
+                                v[kk][s] += bo[kk]*gate[s];
+                            }
+                            const int i = c + s*d;
+                            xs[tt*hcd + i] = v[kk][s];
+                            if (first && first_batch) {
+                                rp[i + (size_t) t*hcd] = v[kk][s];
+                            }
+                            ss[s] = fmaf(v[kk][s], v[kk][s], ss[s]);
+                        }
+                    }
+                }
+            }
+
+            // the norm of every stream: rs[s] = 1/sqrt(mean_c(R'^2) + eps)
+#pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                ss[s] = warp_reduce_sum<warp_size>(ss[s]);
+                if (lane == 0) {
+                    warp_sum[s][warp] = ss[s];
+                }
+            }
+            __syncthreads();
+            if (tid < HC) {
+                float sum = 0.0f;
+                for (int i = 0; i < CUDA_TT_HC_NWARPS; ++i) {
+                    sum += warp_sum[tid][i];
+                }
+                rs_s[tt*HC + tid] = 1.0f/sqrtf(sum/d + eps);
                 if (first) {
-                    rp[i + (size_t) t*hcd] = v[s];
+                    rs[tid + (size_t) t*hc] = rs_s[tt*HC + tid];
                 }
-                ss[s] = fmaf(v[s], v[s], ss[s]);
             }
-        }
-    }
+            __syncthreads();
 
-    // the norm of every stream: rs[s] = 1/sqrt(mean_c(R'^2) + eps)
+            // xn[i] = R'[i] * rs[s] * w_norm[i]; the w_norm of a batch are loaded together
+            for (int c0 = 0; c0 < d; c0 += B*nthreads) {
+                float wn[B][HC];
+
 #pragma unroll
-    for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
-        if (s < hc) {
-            ss[s] = warp_reduce_sum<warp_size>(ss[s]);
-            if (lane == 0) {
-                warp_sum[s][warp] = ss[s];
+                for (int kk = 0; kk < B; ++kk) {
+                    const int c = c0 + kk*nthreads + tid;
+#pragma unroll
+                    for (int s = 0; s < HC; ++s) {
+                        wn[kk][s] = 0.0f;
+                        if (c < d) {
+                            wn[kk][s] = w_norm[c + s*d];
+                        }
+                    }
+                }
+
+#pragma unroll
+                for (int kk = 0; kk < B; ++kk) {
+                    const int c = c0 + kk*nthreads + tid;
+                    if (c < d) {
+#pragma unroll
+                        for (int s = 0; s < HC; ++s) {
+                            xs[tt*hcd + c + s*d] *= rs_s[tt*HC + s]*wn[kk][s];
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // generic: one token per CTA, hc at run time
+        const int t = t0;
+#pragma unroll
+        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+            if (s < hc && mode != GGML_TT_HC_NONE) {
+                gate[s] = 2.0f*tt_hc_sigmoid(inj_prev[s + t*inj_stride]/hc);
+            }
+        }
+
+        // the loads of the streams of a column are issued together: one round trip to memory per
+        // column instead of one per value
+        for (int c = tid; c < d; c += nthreads) {
+            float v[CUDA_TT_HC_MAX_HC];
+
+#pragma unroll
+            for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+                if (s < hc) {
+                    v[s] = r[c + s*d + (size_t) t*hcd];
+                }
+            }
+
+            float bo = 0.0f;
+            if (mode == GGML_TT_HC_BLOCK) {
+                bo = b[c + (size_t) t*d];
+            } else if (mode == GGML_TT_HC_PARTS) {
+                for (int j = 0; j < k; ++j) {
+                    bo += w[j + (size_t) t*k]*b[c + j*d + (size_t) t*d*k];
+                }
+                if (has_shared) {
+                    bo += sg[t]*shared[c + (size_t) t*d];
+                }
+            }
+
+#pragma unroll
+            for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+                if (s < hc) {
+                    if (mode != GGML_TT_HC_NONE) {
+                        v[s] += bo*gate[s];
+                    }
+                    const int i = c + s*d;
+                    xs[i] = v[s];
+                    if (first) {
+                        rp[i + (size_t) t*hcd] = v[s];
+                    }
+                    ss[s] = fmaf(v[s], v[s], ss[s]);
+                }
             }
         }
     }
-    __syncthreads();
-    if (tid < hc) {
-        float sum = 0.0f;
-        for (int i = 0; i < CUDA_TT_HC_NWARPS; ++i) {
-            sum += warp_sum[tid][i];
-        }
-        rs_s[tid] = 1.0f/sqrtf(sum/d + eps);
-        if (first) {
-            rs[tid + (size_t) t*hc] = rs_s[tid];
-        }
-    }
-    __syncthreads();
 
-    // xn[i] = R'[i] * rs[s] * w_norm[i], the w_norm of the streams of a column are loaded together
-    for (int c = tid; c < d; c += nthreads) {
-        float wn[CUDA_TT_HC_MAX_HC];
-
+    if constexpr (HC == 0) {
+        // the norm of every stream: rs[s] = 1/sqrt(mean_c(R'^2) + eps)
 #pragma unroll
         for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
             if (s < hc) {
-                wn[s] = w_norm[c + s*d];
+                ss[s] = warp_reduce_sum<warp_size>(ss[s]);
+                if (lane == 0) {
+                    warp_sum[s][warp] = ss[s];
+                }
             }
         }
+        __syncthreads();
+        if (tid < hc) {
+            float sum = 0.0f;
+            for (int i = 0; i < CUDA_TT_HC_NWARPS; ++i) {
+                sum += warp_sum[tid][i];
+            }
+            rs_s[tid] = 1.0f/sqrtf(sum/d + eps);
+            if (first) {
+                rs[tid + (size_t) t0*hc] = rs_s[tid];
+            }
+        }
+        __syncthreads();
+
+        // xn[i] = R'[i] * rs[s] * w_norm[i]
+        for (int c = tid; c < d; c += nthreads) {
+            float wn[CUDA_TT_HC_MAX_HC];
+
 #pragma unroll
-        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
-            if (s < hc) {
-                xs[c + s*d] *= rs_s[s]*wn[s];
+            for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+                if (s < hc) {
+                    wn[s] = w_norm[c + s*d];
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+                if (s < hc) {
+                    xs[c + s*d] *= rs_s[s]*wn[s];
+                }
             }
         }
     }
     __syncthreads();
 
     // the rows of W_down: di[m] = sum_i w_down[m, i]*xn[i]
-    // the row is split between the warps of the CTA, the partial sums are added in shared memory
-    float acc = 0.0f;
+    // The row is split between the warps of the CTA, the partial sums of the warps are added in
+    // shared memory. One pass over the row for every token of the CTA: the chunk of the row is
+    // loaded once and multiplied into the accumulator of every token (the loads are the cost, the
+    // FMAs of the extra tokens are free).
+    float acc[TPB] = { };
     if (my_row < rows) {
         const char * row = w_down + (size_t) my_row*row_bytes;
-        tt_hc_dot_rows_range<T, CUDA_TT_HC_DOWN_N, 1>(row, 0, &acc, xs, hcd, it_begin, it_end, lane, warp_size);
-        acc = warp_reduce_sum<warp_size>(acc);
+        if constexpr (TPB == 1) {
+            tt_hc_dot_rows_range<T, CUDA_TT_HC_DOWN_N, 1>(row, 0, acc, xs, hcd, it_begin, it_end, lane, warp_size);
+        } else {
+            tt_hc_dot_rows_range<T, CUDA_TT_HC_DOWN_N, 1, TPB>(row, 0, acc, xs, hcd, it_begin, it_end, lane, warp_size, hcd, nt);
+        }
+#pragma unroll
+        for (int tt = 0; tt < TPB; ++tt) {
+            if (tt < nt) {
+                acc[tt] = warp_reduce_sum<warp_size>(acc[tt]);
+            }
+        }
     }
     if (lane == 0) {
-        part_s[rr][seg] = acc;
+#pragma unroll
+        for (int tt = 0; tt < TPB; ++tt) {
+            part_s[rr][seg][tt] = acc[tt];
+        }
     }
     __syncthreads();
 
     ggml_cuda_pdl_lc();
 
     if (seg == 0 && lane == 0 && my_row < rows) {
-        float sum = 0.0f;
 #pragma unroll
-        for (int k = 0; k < CUDA_TT_HC_DOWN_WPR; ++k) {
-            sum += part_s[rr][k];
-        }
-        if (my_row < r_lo) {
-            lo[my_row + (size_t) t*r_lo] = tt_hc_silu(sum/hc);
-        } else {
-            inj[my_row - r_lo + (size_t) t*hc] = sum;
+        for (int tt = 0; tt < TPB; ++tt) {
+            if (tt < nt) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int k = 0; k < CUDA_TT_HC_DOWN_WPR; ++k) {
+                    sum += part_s[rr][k][tt];
+                }
+                const int t = t0 + tt;
+                if (my_row < r_lo) {
+                    lo[my_row + (size_t) t*r_lo] = tt_hc_silu(sum/hc);
+                } else {
+                    inj[my_row - r_lo + (size_t) t*hc] = sum;
+                }
+            }
         }
     }
 }
 
-// R = hc (1 / 2 / 4 / 8), 0 for the other values (see tt_hc_up_dot). At least 4 CTAs per SM: the
-// 256 CTAs of the launch (d = 2048) are 2 waves instead of 7 with 255 registers per thread.
+// M = the tokens of the CTA (1 = one token per CTA): the chunk of a row is multiplied into
+// acc[cc][r][m] with the values of the token m at x + m*xs_stride; only the first nt tokens are
+// valid. RA is the stream dimension of the accumulator: R for the powers of two, CUDA_TT_HC_MAX_HC
+// for the generic path (R = 0, indexed at run time).
+template <ggml_type T, int N, int R, int RA, int M = 1>
+static __device__ __forceinline__ void tt_hc_dot_rows_pair(
+        const char * row0, size_t row_stride, size_t col_stride, float (&acc)[CUDA_TT_HC_UP_COLS][RA][M],
+        const float * x, int n, int ncols, int lane, int warp_size, int xs_stride = 0, int nt = 1) {
+    using W = tt_hc_w<T>;
+
+    const int cpi    = warp_size / W::lanes;
+    const int ci     = lane / W::lanes;
+    const int nchunk = n / W::elems;
+    const int iters  = (nchunk + cpi - 1) / cpi;
+
+    W w[N][CUDA_TT_HC_UP_COLS][R];
+
+    for (int it0 = 0; it0 < iters; it0 += N) {
+#pragma unroll
+        for (int u = 0; u < N; ++u) {
+#pragma unroll
+            for (int cc = 0; cc < CUDA_TT_HC_UP_COLS; ++cc) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int chunk = (it0 + u)*cpi + ci;
+                    if (it0 + u < iters && chunk < nchunk && cc < ncols) {
+                        w[u][cc][r] = W::load(row0 + cc*col_stride + r*row_stride, chunk, lane);
+                    }
+                }
+            }
+        }
+
+#pragma unroll
+        for (int u = 0; u < N; ++u) {
+#pragma unroll
+            for (int cc = 0; cc < CUDA_TT_HC_UP_COLS; ++cc) {
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const int chunk = (it0 + u)*cpi + ci;
+                    if (it0 + u < iters && chunk < nchunk && cc < ncols) {
+                        if constexpr (M == 1) {
+                            w[u][cc][r].fma(x, chunk*W::elems, lane, acc[cc][r][0]);
+                        } else {
+#pragma unroll
+                            for (int m = 0; m < M; ++m) {
+                                if (m < nt) {
+                                    w[u][cc][r].fma(x + m*xs_stride, chunk*W::elems, lane, acc[cc][r][m]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// the CUDA_TT_HC_UP_COLS columns of the warp, one per stream (R = hc), dotted with lo in one go;
+// a lane holds 4 chunks per column whichever hc is (the registers of a CTA are capped by the
+// launch bounds, see tt_hc_read_up). l0 is the offset of the chunk of lo staged in lo_s (one
+// chunk of CUDA_TT_HC_LO_CHUNK floats per token of the CTA, TPB of them). R = 0: hc is not 1 / 2 /
+// 4 / 8, the columns are done one at a time (part is indexed at run time, it lives in local
+// memory; the launch picks R per hc so that this path is not compiled into the kernels of the
+// powers of two) and there is one token per CTA.
+template <ggml_type T, int R, int TPB>
+static __device__ __forceinline__ void tt_hc_up_dot_cols(
+        const char * w_up, float (&part)[CUDA_TT_HC_UP_COLS][R > 0 ? R : CUDA_TT_HC_MAX_HC][TPB], const float * lo_s,
+        int ln, int c, int nc, int d, int row_bytes, int l0, int hc, int nt, int lane, int warp_size) {
+    if constexpr (R > 0) {
+        // a lane holds 4 chunks per column whichever hc is (8 in all, the same as with one column
+        // per warp; the launch bounds cap the kernel at 64 registers per thread)
+        constexpr int N = 4/R < 1 ? 1 : 4/R;
+
+        const char * row0 = w_up + (size_t) c*row_bytes + tt_hc_w<T>::elem_offset(l0);
+
+        if constexpr (TPB == 1) {
+            tt_hc_dot_rows_pair<T, N, R, R, 1>(row0, (size_t) d*row_bytes, (size_t) row_bytes, part, lo_s, ln, nc, lane, warp_size);
+        } else {
+            tt_hc_dot_rows_pair<T, N, R, R, TPB>(row0, (size_t) d*row_bytes, (size_t) row_bytes, part, lo_s, ln, nc, lane, warp_size,
+                                                 CUDA_TT_HC_LO_CHUNK, nt);
+        }
+    } else {
+        for (int cc = 0; cc < nc; ++cc) {
+            for (int s = 0; s < hc; ++s) {
+                tt_hc_dot_rows<T, 2, 1>(
+                    w_up + (size_t) (c + cc + s*d)*row_bytes + tt_hc_w<T>::elem_offset(l0), 0, &part[cc][s][0], lo_s, ln, lane, warp_size);
+            }
+        }
+    }
+}
+
+// R = hc (1 / 2 / 4 / 8), 0 for the other values (see tt_hc_up_dot_cols). One warp = 2 columns
+// (CUDA_TT_HC_UP_COLS): the 128 CTAs of the launch (d = 2048) are one wave on the 36 SMs of the
+// RTX 5060 Ti (256 CTAs of one column were two). At least 4 CTAs per SM: one wave instead of
+// two with 255 registers per thread. TPB = the tokens of one CTA (blockIdx.y*tpb is its first
+// token): 3 for hc ≤ 4, one token per CTA otherwise (the accumulators are 2 × hc × TPB registers).
 template <ggml_type T, int R>
 static __global__ void __launch_bounds__(CUDA_TT_HC_NWARPS*ggml_cuda_get_physical_warp_size(), 4)
 tt_hc_read_up(
@@ -487,25 +758,30 @@ tt_hc_read_up(
         const int     d,
         const int     hc,
         const int     r_lo,
-        const int64_t n) {
+        const int64_t n,
+        const int64_t tpb) {
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int C = CUDA_TT_HC_UP_COLS;
+    constexpr int TPB = (R > 0 && R <= 4) ? CUDA_TT_HC_UP_TPB : 1;
+    constexpr int RA = R > 0 ? R : CUDA_TT_HC_MAX_HC;
 
-    extern __shared__ float lo_s[]; // a chunk of lo
-    __shared__ float rs_s[CUDA_TT_HC_MAX_HC];
+    extern __shared__ float lo_s[]; // a chunk of lo per token of the CTA
 
     const int tid   = threadIdx.x;
     const int warp  = tid / warp_size;
     const int lane  = tid % warp_size;
-    const int t     = blockIdx.y;
-    const int c     = blockIdx.x*CUDA_TT_HC_NWARPS + warp; // the column of this warp
+    const int t0    = blockIdx.y*tpb;                          // the first token of this CTA
+    const int nt    = min((int) tpb, (int) (n - t0));         // its valid tokens
+    const int c     = (blockIdx.x*CUDA_TT_HC_NWARPS + warp)*C;  // the first column of this warp
+    const int nc    = c < d ? min(C, d - c) : 0;                // the valid columns of this warp
     const int hcd   = hc*d;
     const int row_bytes = tt_hc_w<T>::row_bytes(r_lo);
 
     // the weights are constant, they can be read before the PDL wait
-    if (c < d) {
+    for (int cc = 0; cc < nc; ++cc) {
         for (int s = 0; s < hc; ++s) {
-            const char * row = w_up + (size_t) (c + s*d)*row_bytes;
+            const char * row = w_up + (size_t) (c + cc + s*d)*row_bytes;
             for (int off = 128*lane; off < row_bytes; off += 128*warp_size) {
                 ggml_cuda_prefetch_l2(row + off);
             }
@@ -520,50 +796,89 @@ tt_hc_read_up(
     const float * lo    = rp    + (size_t) hcd*n + (size_t) hc*n;
     const float * rs    = lo    + (size_t) r_lo*n;
 
-    float part[CUDA_TT_HC_MAX_HC] = { 0.0f };
+    // the values of the epilogue (xn = R' * rs * w_norm of the columns of the warp) are staged in
+    // shared memory by the lanes of the warp before the dot products: they do not depend on lo, so
+    // the latency of their loads is hidden by the dot products, and they do not take registers
+    // (the launch bounds cap the kernel at 64 registers per thread). epi[tt][warp][cc][s] = { rp, rs, w_norm }.
+    __shared__ float epi[TPB][CUDA_TT_HC_NWARPS][CUDA_TT_HC_UP_COLS][CUDA_TT_HC_MAX_HC][3];
+
+    if (nc > 0) {
+#pragma unroll
+        for (int tt = 0; tt < TPB; ++tt) {
+            if (tt < nt && lane < nc*hc*3) {
+                const int cc  = lane/(hc*3);
+                const int rem = lane%(hc*3);
+                const int s   = rem/3;
+                const int i   = c + cc + s*d;
+                const int t   = t0 + tt;
+                epi[tt][warp][cc][s][rem%3] = rem%3 == 0 ? rp[i + (size_t) t*hcd] : rem%3 == 1 ? rs[s + (size_t) t*hc] : w_norm[i];
+            }
+        }
+    }
+
+    float part[C][RA][TPB] = { };
 
     for (int l0 = 0; l0 < r_lo; l0 += CUDA_TT_HC_LO_CHUNK) {
         const int ln = min(r_lo - l0, CUDA_TT_HC_LO_CHUNK);
 
-        __syncthreads(); // lo_s and rs_s are free to be written
-        for (int l = tid; l < ln; l += CUDA_TT_HC_NWARPS*warp_size) {
-            lo_s[l] = lo[l0 + l + (size_t) t*r_lo];
-        }
-        if (l0 == 0 && tid < hc) {
-            rs_s[tid] = rs[tid + (size_t) t*hc];
+        __syncthreads(); // lo_s is free to be written
+#pragma unroll
+        for (int tt = 0; tt < TPB; ++tt) {
+            if (tt < nt) {
+                for (int l = tid; l < ln; l += CUDA_TT_HC_NWARPS*warp_size) {
+                    lo_s[tt*CUDA_TT_HC_LO_CHUNK + l] = lo[l0 + l + (size_t) (t0 + tt)*r_lo];
+                }
+            }
         }
         __syncthreads();
 
-        if (c < d) {
-            tt_hc_up_dot<T, R>(w_up, part, lo_s, ln, c, d, row_bytes, l0, hc, lane, warp_size);
+        if (nc > 0) {
+            tt_hc_up_dot_cols<T, R, TPB>(w_up, part, lo_s, ln, c, nc, d, row_bytes, l0, hc, nt, lane, warp_size);
         }
     }
 
-    if (c >= d) {
+    if (nc == 0) {
         return;
     }
 
     // the streams with compile time indices (part stays in registers)
 #pragma unroll
-    for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
-        if (s < hc) {
-            part[s] = warp_reduce_sum<warp_size>(part[s]);
+    for (int cc = 0; cc < C; ++cc) {
+#pragma unroll
+        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+            if (s < hc && cc < nc) {
+#pragma unroll
+                for (int tt = 0; tt < TPB; ++tt) {
+                    if (tt < nt) {
+                        part[cc][s][tt] = warp_reduce_sum<warp_size>(part[cc][s][tt]);
+                    }
+                }
+            }
         }
     }
 
     ggml_cuda_pdl_lc();
 
     if (lane == 0) {
-        float acc = 0.0f;
 #pragma unroll
-        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
-            if (s < hc) {
-                const int i = c + s*d;
-                const float xn = rp[i + (size_t) t*hcd]*rs_s[s]*w_norm[i];
-                acc += xn*tt_hc_sigmoid(part[s]);
+        for (int tt = 0; tt < TPB; ++tt) {
+            if (tt < nt) {
+#pragma unroll
+                for (int cc = 0; cc < C; ++cc) {
+                    if (cc < nc) {
+                        float acc = 0.0f;
+#pragma unroll
+                        for (int s = 0; s < CUDA_TT_HC_MAX_HC; ++s) {
+                            if (s < hc) {
+                                const float xn = epi[tt][warp][cc][s][0]*epi[tt][warp][cc][s][1]*epi[tt][warp][cc][s][2];
+                                acc += xn*tt_hc_sigmoid(part[cc][s][tt]);
+                            }
+                        }
+                        mixed[c + cc + (size_t) (t0 + tt)*d] = acc/hc;
+                    }
+                }
             }
         }
-        mixed[c + (size_t) t*d] = acc/hc;
     }
 }
 
@@ -688,7 +1003,7 @@ bool ggml_cuda_tt_qwen4_hc_read_supported(const ggml_tensor * op) {
     return op->ne[0] == d*n + hc*d*n + hc*n + r_lo*n + hc*n;
 }
 
-template <ggml_type T>
+template <ggml_type T, int HC>
 static void tt_hc_read_launch_down(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * r, const ggml_tensor * b, const ggml_tensor * inj_prev, const ggml_tensor * w,
@@ -701,10 +1016,17 @@ static void tt_hc_read_launch_down(
     const int block_size = CUDA_TT_HC_NWARPS*warp_size;
 
     const dim3 block_dims(block_size, 1, 1);
-    const dim3 block_nums((rows + CUDA_TT_HC_DOWN_ROWS_PER_CTA - 1)/CUDA_TT_HC_DOWN_ROWS_PER_CTA, n, 1);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, d*hc*sizeof(float), ctx.stream());
+    // the tokens of one CTA: up to CUDA_TT_HC_DOWN_TPB with the batched prologue (xs holds
+    // hc*d floats per token), one with the generic path
+    const int tpb = (int) (HC > 0 ? std::min<int64_t>(n, CUDA_TT_HC_DOWN_TPB) : 1);
+    const dim3 block_nums((rows + CUDA_TT_HC_DOWN_ROWS_PER_CTA - 1)/CUDA_TT_HC_DOWN_ROWS_PER_CTA, (n + tpb - 1)/tpb, 1);
+    const size_t xs_bytes = (size_t) tpb*d*hc*sizeof(float);
+    if (xs_bytes > 48*1024) {
+        CUDA_SET_SHARED_MEMORY_LIMIT((tt_hc_read_down<T, HC>), CUDA_TT_HC_DOWN_TPB*d*hc*sizeof(float));
+    }
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, xs_bytes, ctx.stream());
 
-    ggml_cuda_kernel_launch(tt_hc_read_down<T>, launch_params,
+    ggml_cuda_kernel_launch(tt_hc_read_down<T, HC>, launch_params,
         (const float *) r->data,
         b ? (const float *) b->data : nullptr,
         inj_prev ? (const float *) inj_prev->data : nullptr,
@@ -715,8 +1037,51 @@ static void tt_hc_read_launch_down(
         (const char *) w_down->data,
         (float *) dst->data,
         mode, has_shared,
-        (int) d, (int) hc, (int) k, (int) r_lo, (int) r_inj, (int) rows, n,
+        (int) d, (int) hc, (int) k, (int) r_lo, (int) r_inj, (int) rows, n, (int64_t) tpb,
         inj_prev ? inj_prev->nb[1]/sizeof(float) : 0, eps);
+}
+
+// hc = HC of the kernel (1 / 2 / 4 / 8: the batched prologue), 0 = generic
+template <ggml_type T, int HC>
+static void tt_hc_read_launch_down_hc(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * r, const ggml_tensor * b, const ggml_tensor * inj_prev, const ggml_tensor * w,
+        const ggml_tensor * shared, const ggml_tensor * sg, const ggml_tensor * w_norm, const ggml_tensor * w_down,
+        const int mode, const int has_shared, const int64_t d, const int64_t hc, const int64_t k, const int64_t r_lo,
+        const int64_t r_inj, const int64_t rows, const int64_t n, const float eps) {
+
+    if (HC > 0 && hc*d != 8192) {
+        // the batched prologue is sized for hc*d = 8192, other shapes take the generic path
+        tt_hc_read_launch_down_hc<T, 0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+        return;
+    }
+    tt_hc_read_launch_down<T, HC>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+}
+
+template <ggml_type T>
+static void tt_hc_read_launch_down_type(
+        ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+        const ggml_tensor * r, const ggml_tensor * b, const ggml_tensor * inj_prev, const ggml_tensor * w,
+        const ggml_tensor * shared, const ggml_tensor * sg, const ggml_tensor * w_norm, const ggml_tensor * w_down,
+        const int mode, const int has_shared, const int64_t d, const int64_t hc, const int64_t k, const int64_t r_lo,
+        const int64_t r_inj, const int64_t rows, const int64_t n, const float eps) {
+
+    switch (hc) {
+        case 1:
+            tt_hc_read_launch_down_hc<T, 1>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        case 2:
+            tt_hc_read_launch_down_hc<T, 2>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        case 4:
+            tt_hc_read_launch_down_hc<T, 4>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        case 8:
+            tt_hc_read_launch_down_hc<T, 8>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            break;
+        default:
+            tt_hc_read_launch_down_hc<T, 0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+    }
 }
 
 template <ggml_type T, int R>
@@ -730,14 +1095,16 @@ static void tt_hc_read_launch_up_r(
     const int block_size = CUDA_TT_HC_NWARPS*warp_size;
 
     const dim3 block_dims(block_size, 1, 1);
-    const dim3 block_nums((d + CUDA_TT_HC_NWARPS - 1)/CUDA_TT_HC_NWARPS, n, 1);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, CUDA_TT_HC_LO_CHUNK*sizeof(float), ctx.stream());
+    // the tokens of one CTA (CUDA_TT_HC_UP_TPB for hc <= 4, see tt_hc_read_up)
+    const int tpb = (int) std::min<int64_t>(n, R > 0 && R <= 4 ? CUDA_TT_HC_UP_TPB : 1);
+    const dim3 block_nums((d + CUDA_TT_HC_NWARPS*CUDA_TT_HC_UP_COLS - 1)/(CUDA_TT_HC_NWARPS*CUDA_TT_HC_UP_COLS), (n + tpb - 1)/tpb, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, (size_t) tpb*CUDA_TT_HC_LO_CHUNK*sizeof(float), ctx.stream());
 
     ggml_cuda_kernel_launch(tt_hc_read_up<T, R>, launch_params,
         (const float *) w_norm->data,
         (const char *) w_up->data,
         (float *) dst->data,
-        (int) d, (int) hc, (int) r_lo, n);
+        (int) d, (int) hc, (int) r_lo, n, (int64_t) tpb);
 }
 
 template <ggml_type T>
@@ -803,19 +1170,19 @@ void ggml_cuda_tt_qwen4_hc_read(ggml_backend_cuda_context & ctx, ggml_tensor * d
 
     switch (w_down->type) {
         case GGML_TYPE_Q8_0:
-            tt_hc_read_launch_down<GGML_TYPE_Q8_0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            tt_hc_read_launch_down_type<GGML_TYPE_Q8_0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
             break;
         case GGML_TYPE_Q5_0:
-            tt_hc_read_launch_down<GGML_TYPE_Q5_0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            tt_hc_read_launch_down_type<GGML_TYPE_Q5_0>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
             break;
         case GGML_TYPE_BF16:
-            tt_hc_read_launch_down<GGML_TYPE_BF16>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            tt_hc_read_launch_down_type<GGML_TYPE_BF16>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
             break;
         case GGML_TYPE_F16:
-            tt_hc_read_launch_down<GGML_TYPE_F16>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            tt_hc_read_launch_down_type<GGML_TYPE_F16>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
             break;
         case GGML_TYPE_F32:
-            tt_hc_read_launch_down<GGML_TYPE_F32>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
+            tt_hc_read_launch_down_type<GGML_TYPE_F32>(ctx, dst, r, b, inj_prev, w, shared, sg, w_norm, w_down, mode, has_shared, d, hc, k, r_lo, r_inj, rows, n, eps);
             break;
         default:
             GGML_ABORT("tt_qwen4_hc_read: unsupported weight type %s\n", ggml_type_name(w_down->type));

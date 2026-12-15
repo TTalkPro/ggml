@@ -209,6 +209,15 @@ GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
 - **Q5_0 权重**（2026-12-15 补，keelson S-66 C）：Qwen4 的 GGUF 包（unsloth Q4_K_M / Q8_0 / NVFP4）的 HC 权重都是 **Q5_0**，
   原来的四种类型（Q8_0 / BF16 / F16 / F32）都不认 ⇒ 加了 Q5_0：CPU 参照走 `dequantize_row_q5_0`，CUDA 核按 ggml 的位排法解 5 bit
   （低 4 bit 在 `qs[0..15]`、高 bit 在 `qh`，lane l 取第 l 与 l+16 个值），量化类型的行长要 32 的倍数。
+- **核调优（2026-12-15，keelson S-66 C，RTX 5060 Ti / Qwen4-35B-A3B Q4_K_M）**：
+  - down 核加模板 `HC`（hc ∈ {1, 2, 4, 8} 且 hc·d = 8192；其它走 HC = 0 的通用路径），prologue 一个线程的一批值一次往返；
+    up 核每 warp 2 列（`CUDA_TT_HC_UP_COLS`），尾声的值先放共享内存；每 CTA 可带多个 token（`CUDA_TT_HC_DOWN_TPB` / `CUDA_TT_HC_UP_TPB`，
+    权重块读一次、乘进每个 token 的累加器，FMA 次序不变 ⇒ 结果与单 token 相同）。
+  - 读数（一次读 = down + up 的链跨度，nsys 按 n 分）：单 token / CTA **21 / 36 / 48 µs**（n = 1 / 2 / 3）；对 upstream 拼法 19 / 23 / 24 µs。
+    多 token / CTA（TPB = 3）**21 / 40 / 48 µs**，每 CTA 一行 W_down（260 个 CTA）n = 1 **12 → 21 µs** ⇒ 两个方向都更慢，`*_TPB` 定为 1。
+  - 原因：核的主项是每个 CTA 重算的 R′ / 范数（约 5 µs）与点积的 FMA / 共享内存读（每 token 约 5 µs），不是权重读（1.4 MB 一趟 ≈ 3 µs 下限）。
+    再往下：prologue 不每 CTA 重算（单独的小核或跨 CTA 分摊）、Q5_0 的取数从每块 3 条小 load 改成一条 4 B + shuffle（现在扇区放大 4.4×）。
+    sextant 侧据此把缺省留在 upstream 拼法（`tasks/S-66.md` 2026-12-15）。
 - **CUDA 限制**（`supported` 里挡掉，不静默算错）：`n ≤ 8`；`1 ≤ hc ≤ 8`；`hc·d ≤ 8192`（R′ 放共享内存，≤ 32 KB）；
   `hc·d % 4 == 0`（W_down 按 4 元素读）；`r_lo % 4 == 0`（Q8_0 还要 `% 32 == 0`）；
   权重类型 Q8_0 / Q5_0 / BF16 / F16 / F32（量化类型的行长要 32 的倍数）；`inj_prev` 允许 `nb[1]` 跨步（只要求 `nb[0] == 4`）。
