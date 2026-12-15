@@ -68,6 +68,7 @@ typedef struct ggml_moe_pool_ring {
     uint32_t flags;
     uint32_t ids_all[GGML_MOE_POOL_MAX_IDS];  // expert id, or -1 after the routing decision
     uint32_t ids_cpu[GGML_MOE_POOL_MAX_IDS];  // expert id for misses, otherwise -1
+    uint64_t wait_ns;                        // S-68 H2-b: the device-side spin window of the WAIT node (ns; 0 = no wait)
 } ggml_moe_pool_ring;
 
 typedef struct ggml_moe_pool_diag {

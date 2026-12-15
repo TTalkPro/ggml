@@ -136,8 +136,10 @@ void ggml_compute_forward_tt_moe_wait_combine(
         }
 
         bool timed_out = false;
+        uint64_t wait_ns = 0;
         if (wait) {
-            const auto deadline = std::chrono::steady_clock::now() +
+            const auto t_spin = std::chrono::steady_clock::now();
+            const auto deadline = t_spin +
                 std::chrono::microseconds(timeout_us ? timeout_us : GGML_MOE_POOL_DEFAULT_TIMEOUT_US);
             while (true) {
                 const uint64_t done  = moe_atomic_load_u64(&ggml_moe_pool_done(chan)->value);
@@ -159,6 +161,13 @@ void ggml_compute_forward_tt_moe_wait_combine(
                     timed_out = true;
                     break;
                 }
+            }
+            wait_ns = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - t_spin).count();
+            if (chan != NULL) {
+                // S-68 H2-b: the host reads this back for the per-layer wait statistics
+                ggml_moe_pool_ring * rw = const_cast<ggml_moe_pool_ring *>(ggml_moe_pool_ring_at(chan, ring));
+                rw->wait_ns = wait_ns;
             }
         }
 

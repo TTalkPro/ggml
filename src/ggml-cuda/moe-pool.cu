@@ -191,9 +191,11 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combin
     wait = __syncthreads_or(wait);
 
     bool timed_out = false;
+    unsigned long long wait_ns = 0;
     if (wait && tid == 0) {
         const unsigned long long deadline_ns =
             moe_globaltimer_ns() + (unsigned long long) (timeout_us ? timeout_us : GGML_MOE_POOL_DEFAULT_TIMEOUT_US)*1000ull;
+        const unsigned long long t_spin = moe_globaltimer_ns();  // S-68 H2-b: the device-side wait window
         while (true) {
             const unsigned long long done =
                 moe_ld_acquire_sys_u64((const unsigned long long *) &ggml_moe_pool_done(chan)->value);
@@ -218,8 +220,14 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combin
             }
             __nanosleep(100);
         }
+        wait_ns = moe_globaltimer_ns() - t_spin;
     }
     timed_out = __syncthreads_or(timed_out);
+    if (wait && tid == 0 && chan != NULL) {
+        // S-68 H2-b: the host reads this back for the per-layer wait statistics
+        ggml_moe_pool_ring * rw = const_cast<ggml_moe_pool_ring *>(ggml_moe_pool_ring_at(chan, ring));
+        rw->wait_ns = wait_ns;
+    }
 
     if (weighted) {
         for (int c = tid; c < d; c += CUDA_MOE_BLOCK_SIZE) {
