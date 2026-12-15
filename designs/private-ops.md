@@ -346,6 +346,8 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
   ③ `n_miss > 0` 且 b1 ⇒ 把 T 行 `x` 写进 x 区；④ 写环头、`__threadfence_system()`、`st.release.sys.u32 seq = r`。门铃每层都响。
 - WAIT_COMBINE：`slot` 无 −1 ⇒ 不等；否则每个 block 的 0 号线程 `ld.acquire.sys.u32` 轮询 `done ≥ r || abort`，`__nanosleep` 退避，`%globaltimer` 计时；
   超时 ⇒ `atomicCAS(abort, 0, code)` + 诊断字（环、层、ns），未命中行按 0；之后所有 WAIT 见 `abort` 直接过。然后合并 `ex` 与 y 区（零拷贝）里的未命中行。
+  计时（2026-12-15，S-68 H2-b）：WAIT 等到后把本次自旋窗口写回环头 `wait_ns`（CPU 参考用 `steady_clock`、CUDA 用 `%globaltimer`，超时路径也写实际等待时长）；
+  主机从环头读回做逐层等待统计，不新增算子参数。
 - 两个核不作 PDL 早启（首版）；参数在捕获后恒定，CUDA graph 重放不需要更新；`graph_optimize` / 并发流不把它们分进并发组（屏障节点）。
 - `route_count`：每条 `atomicAdd(&cnt[layer·E + e], 1)`。
 
