@@ -145,6 +145,9 @@ GGML_MOE_POOL_FN float * ggml_moe_pool_y_at(const void * pool, uint32_t n_rings,
                                          uint32_t d, uint32_t ring, uint32_t expert) {
     // The y region follows the x region, so t_max must be the value the channel was
     // allocated with (see ggml_moe_pool_y_offset).
+    // The last argument is the ENTRY index (j + token*k, 0 .. k*T-1), not the expert id:
+    // one expert may serve several tokens of a ring, and every entry needs its own row.
+    // WAIT_COMBINE reads the row of entry m at y_at(.., m); the host service writes it there.
     return (float *) ((uint8_t *) (uintptr_t) pool + ggml_moe_pool_y_offset(n_rings, t_max, d) +
         (((uint64_t)ring*GGML_MOE_POOL_MAX_IDS + expert)*d)*sizeof(float));
 }

@@ -102,7 +102,7 @@ void service(void * chan, const std::vector<float> & x_host, uint32_t delay_ms, 
             if ((int32_t) e < 0) {
                 continue;
             }
-            float * y = ggml_moe_pool_y_at(chan, N_RINGS, T, D, RING, e);
+            float * y = ggml_moe_pool_y_at(chan, N_RINGS, T, D, RING, j + t*K);  // y is indexed by entry, not by expert
             for (int c = 0; c < D; c++) {
                 y[c] = 1000.0f + 10.0f*e + c;
             }

@@ -176,9 +176,7 @@ void ggml_compute_forward_tt_moe_wait_combine(
                         row = (const float *) ((const uint8_t *) rows->data +
                             (j*rows->ne[0] + tt*rows->ne[0]*rows->ne[1])*sizeof(float));
                     } else if (chan != NULL && !timed_out) {
-                        const ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
-                        const uint32_t e = r->ids_cpu[j + tt*k];
-                        row = ggml_moe_pool_y_at(chan, n_rings, t_max, (uint32_t) d, ring, e);
+                        row = ggml_moe_pool_y_at(chan, n_rings, t_max, (uint32_t) d, ring, (uint32_t) (j + tt*k));
                     } else {
                         row = NULL;
                     }
@@ -199,9 +197,8 @@ void ggml_compute_forward_tt_moe_wait_combine(
                     row = (const float *) ((const uint8_t *) rows->data +
                         (j*rows->ne[0] + tt*rows->ne[0]*rows->ne[1])*sizeof(float));
                 } else if (chan != NULL && !timed_out) {
-                    const ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
-                    const uint32_t e = r->ids_cpu[j + tt*k];
-                row = ggml_moe_pool_y_at(chan, n_rings, t_max, (uint32_t) d, ring, e);
+                    // y rows are indexed by entry (j + tt*k): one expert may serve several tokens of the ring
+                    row = ggml_moe_pool_y_at(chan, n_rings, t_max, (uint32_t) d, ring, (uint32_t) (j + tt*k));
                 } else {
                     row = NULL;
                 }

@@ -233,8 +233,8 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combin
                 } else if (loopback && rows != NULL) {
                     row = rows + (size_t) j*d + (size_t) tt*k*d;
                 } else if (chan != NULL && !timed_out) {
-                    const ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
-                    row = ggml_moe_pool_y_at(chan, n_rings, t_max, d, ring, r->ids_cpu[j + tt*k]);
+                    // y rows are indexed by entry (j + tt*k): one expert may serve several tokens of the ring
+                    row = ggml_moe_pool_y_at(chan, n_rings, t_max, d, ring, (uint32_t) (j + tt*k));
                 }
                 acc = acc + weight*(row != NULL ? row[c] : 0.0f);
             }
@@ -252,8 +252,7 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combin
             } else if (loopback && rows != NULL) {
                 row = rows + (size_t) j*d + (size_t) tt*k*d;
             } else if (chan != NULL && !timed_out) {
-                const ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
-                row = ggml_moe_pool_y_at(chan, n_rings, t_max, d, ring, r->ids_cpu[j + tt*k]);
+                row = ggml_moe_pool_y_at(chan, n_rings, t_max, d, ring, (uint32_t) (j + tt*k));
             }
             dst[i + (size_t) tt*k*d] = row != NULL ? row[c] : 0.0f;
         }

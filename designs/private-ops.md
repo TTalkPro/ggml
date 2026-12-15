@@ -388,6 +388,8 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
     所以 PUBLISH 与 WAIT 都多带环数（槽 15）与 T 上限（槽 14），构造函数相应为
     `ggml_moe_route_publish(ctx, sel, x, res_row, res_all, ring, layer, flags, t_max, n_rings, chan)`、
     `ggml_moe_wait_combine(ctx, ex, slot, w, rows, ring, layer, flags, timeout_us, t_max, n_rings, chan)`；
+  - y 区的行按**条目序号**（`j + tt*k`，0 … k·T−1）索引，不按专家号：一个专家可能服务同一环里的多个 token，每个条目要自己的一行
+    （S-68 H2 接线时发现并改正；CUDA 核 / CPU 参考 / `test-moe-doorbell` 同步）。`ggml_moe_pool_y_at(.., ring, entry)` 的最后一个参数就是它。
     WAIT 的层号在槽 11（槽 10 是超时）。**这些参数必须与分配通道时的一致**，传 0 会指到别的区。
   - 两个门铃核与 `route_count` 直接 `<<<>>>` 发，不走 `ggml_cuda_kernel_launch`：后者对 PTX ≥ 90 的核一律带
     programmatic stream serialization 属性，而门铃核不发 `griddepcontrol.wait`，前一个核（K2 改过的 mmvq 等）提前放行时
