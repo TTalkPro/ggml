@@ -338,11 +338,11 @@ CPU 在 `src/ggml-cpu/ops.cpp` 的 `ggml_internal_ops[]` 按 id 找实现，CUDA
 约束：PUBLISH 要求 `k·T ≤ 256`（一个 256 线程 block，一线程一条）；超过由调用方改走 prefill 路径（`route_count` + 普通 `mul_mat_id`）。WAIT 的 `[d, T]` 汇合按 j = 0..k−1 依次 `acc = acc + w_j·row_j`（fp32，与 `ggml_mul` + 逐个 `ggml_add` 的舍入次序相同）。
 
 **通道**（调用方分配，映射锁页；CUDA 上用 `ggml_backend_dev_host_buffer_type` 即 cudaMallocHost，64 位 UVA 下主机指针 = 设备指针；CUDA 实现首次见到指针时 `cudaPointerGetAttributes` 校验一次并缓存）：
-头（`seq` GPU 写、`done` 主机写、`abort`、改动表序号 / 回执，各占 64 B）+ 环 `[R] {n_tok, layer, n_miss, flags, ids_all[256], ids_cpu[256]}` + x 区 `[R][Tmax][d] f32` + y 区 `[R][256][d] f32` + 改动表 `{n, (u16 层, u16 专家, i32 槽)[4096]}` + 计时字。
+头（`seq` GPU 写、`done` 主机写、`abort`、改动表序号 / 回执，各占 64 B）+ 环 `[R] {n_tok, layer, n_miss, flags, ids_all[256], ids_cpu[256]}` + x 区 `[R][Tmax][d] f32` + y 区 `[R][256][d] f32` + 改动表 `{n, (u16 层, u16 专家, i32 槽)[4096]}` + 计时字。`ids_all` 始终写选中的专家号（命中 / 未命中都要给主机画像）；`ids_cpu` 仍是未命中专家号、命中 −1。改动表回执后同一序号不重放。
 布局常量与访问函数放公开头 `include/ggml-moe-pool.h`（调用方与两端实现共用一份定义）。
 
 **CUDA 语义**（`src/ggml-cuda/moe-pool.cu`）：
-- PUBLISH：① 首环且改动表序号变了 ⇒ 写 `res_all`、`__threadfence_system()`、写回执；② 查 `res_row[sel]` 写 `slot`，写 `ids_all` / `ids_cpu`（未命中 = 专家号，命中 = −1），块内归约 `n_miss`；
+- PUBLISH：① 首环且改动表序号不等于回执 ⇒ 写 `res_all`、`__threadfence_system()`、写回执；② 查 `res_row[sel]` 写 `slot`，写 `ids_all`（专家号）/ `ids_cpu`（未命中 = 专家号，命中 = −1），块内归约 `n_miss`；
   ③ `n_miss > 0` 且 b1 ⇒ 把 T 行 `x` 写进 x 区；④ 写环头、`__threadfence_system()`、`st.release.sys.u32 seq = r`。门铃每层都响。
 - WAIT_COMBINE：`slot` 无 −1 ⇒ 不等；否则每个 block 的 0 号线程 `ld.acquire.sys.u32` 轮询 `done ≥ r || abort`，`__nanosleep` 退避，`%globaltimer` 计时；
   超时 ⇒ `atomicCAS(abort, 0, code)` + 诊断字（环、层、ns），未命中行按 0；之后所有 WAIT 见 `abort` 直接过。然后合并 `ex` 与 y 区（零拷贝）里的未命中行。

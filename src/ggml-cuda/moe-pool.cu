@@ -76,7 +76,9 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_route_publi
         ggml_moe_pool_table * table = ggml_moe_pool_changes(chan, n_rings, t_max, d);
         const unsigned long long table_seq =
             moe_ld_acquire_sys_u64((const unsigned long long *) &ggml_moe_pool_table_seq(chan)->value);
-        if (table_seq != 0) {
+        const unsigned long long table_ack =
+            moe_ld_acquire_sys_u64((const unsigned long long *) &ggml_moe_pool_table_ack(chan)->value);
+        if (table_seq != 0 && table_seq != table_ack) {
             const uint32_t n = table->n;
             for (uint32_t i = tid; i < n && i < GGML_MOE_POOL_TABLE_SIZE; i += CUDA_MOE_BLOCK_SIZE) {
                 const ggml_moe_pool_change ch = table->entries[i];
@@ -111,7 +113,7 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_route_publi
 
         if (chan != NULL) {
             ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
-            r->ids_all[m] = s >= 0 ? (uint32_t) -1 : (uint32_t) e;
+            r->ids_all[m] = (uint32_t) e;
             r->ids_cpu[m] = s >= 0 ? (uint32_t) -1 : (uint32_t) e;
             if (s < 0) {
                 atomicAdd(&n_miss_sh, 1u);

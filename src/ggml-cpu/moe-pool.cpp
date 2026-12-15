@@ -44,7 +44,8 @@ void ggml_compute_forward_tt_moe_route_publish(
         if (chan != NULL && ring == 1 && (flags & GGML_MOE_PUBLISH_APPLY_TABLE) != 0) {
             ggml_moe_pool_table * table = ggml_moe_pool_changes(chan, n_rings, t_max, (uint32_t) d);
             const uint64_t table_seq = moe_atomic_load_u64(&ggml_moe_pool_table_seq(chan)->value);
-            if (table_seq != 0) {
+            if (table_seq != 0 &&
+                table_seq != moe_atomic_load_u64(&ggml_moe_pool_table_ack(chan)->value)) {
                 for (uint32_t i = 0; i < table->n && i < GGML_MOE_POOL_TABLE_SIZE; i++) {
                     const ggml_moe_pool_change & ch = table->entries[i];
                     if (res_all != NULL && (int64_t) ch.layer + 1 < res_all->ne[1]) {
@@ -70,7 +71,7 @@ void ggml_compute_forward_tt_moe_route_publish(
 
                 if (chan != NULL) {
                     ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
-                    r->ids_all[m] = s >= 0 ? (uint32_t) -1 : (uint32_t) e;
+                    r->ids_all[m] = (uint32_t) e;
                     r->ids_cpu[m] = s >= 0 ? (uint32_t) -1 : (uint32_t) e;
                     if (s < 0) {
                         n_miss++;
