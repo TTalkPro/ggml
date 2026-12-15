@@ -206,8 +206,9 @@ GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
   2. `inj_prev` 的长度是 `hc`（每流一个标量），`r_inj ≤ hc`；`inj` 输出按 `q = m - r_lo` 存进 `hc·n` 区块。
   3. `r'` 的输出按 `r'[t·hc·d + c + s·d]` 平铺（与 `mixed` 同为 d 连续）。
   4. 每 token 独立、与 `n` 无关 ⇒ 结果确定。
-- **Q5_0 权重**（2026-12-15 补，keelson S-66 C）：Qwen4 的 GGUF 包（unsloth Q4_K_M / Q8_0 / NVFP4）的 HC 权重都是 **Q5_0**，
-  原来的四种类型（Q8_0 / BF16 / F16 / F32）都不认 ⇒ 加了 Q5_0：CPU 参照走 `dequantize_row_q5_0`，CUDA 核按 ggml 的位排法解 5 bit
+- **Q5_0 权重**（2026-12-15 补，keelson S-66 C）：当时按「unsloth Q4_K_M / Q8_0 / NVFP4 的 HC 权重是 Q5_0」加的；
+  **同日核对 GGUF 头后更正：这些包的 HC 权重是 Q8_0**（`hc_*_down_inject` 2 263 040 B / 2 129 920 值 = 1.0625 B/值），只有
+  unsloth Q4_K_M 里 MTP 那层（`blk.40.*`）是 Q5_K。Q5_0 路径留着（`test-backend-ops` 仍覆盖），但下面的读数都走 Q8_0 路径：CPU 参照走 `dequantize_row_q5_0`，CUDA 核按 ggml 的位排法解 5 bit
   （低 4 bit 在 `qs[0..15]`、高 bit 在 `qh`，lane l 取第 l 与 l+16 个值），量化类型的行长要 32 的倍数。
 - **核调优（2026-12-15，keelson S-66 C，RTX 5060 Ti / Qwen4-35B-A3B Q4_K_M）**：
   - down 核加模板 `HC`（hc ∈ {1, 2, 4, 8} 且 hc·d = 8192；其它走 HC = 0 的通用路径），prologue 一个线程的一批值一次往返；
@@ -216,7 +217,7 @@ GGML_API struct ggml_tensor * ggml_tt_qwen4_hc_read(struct ggml_context * ctx,
   - 读数（一次读 = down + up 的链跨度，nsys 按 n 分）：单 token / CTA **21 / 36 / 48 µs**（n = 1 / 2 / 3）；对 upstream 拼法 19 / 23 / 24 µs。
     多 token / CTA（TPB = 3）**21 / 40 / 48 µs**，每 CTA 一行 W_down（260 个 CTA）n = 1 **12 → 21 µs** ⇒ 两个方向都更慢，`*_TPB` 定为 1。
   - 原因：核的主项是每个 CTA 重算的 R′ / 范数（约 5 µs）与点积的 FMA / 共享内存读（每 token 约 5 µs），不是权重读（1.4 MB 一趟 ≈ 3 µs 下限）。
-    再往下：prologue 不每 CTA 重算（单独的小核或跨 CTA 分摊）、Q5_0 的取数从每块 3 条小 load 改成一条 4 B + shuffle（现在扇区放大 4.4×）。
+    再往下：prologue 不每 CTA 重算（单独的小核或跨 CTA 分摊）。（Q5_0 取数的扇区放大 4.4× 是代码上看到的，但本机包是 Q8_0 ⇒ 与上面的读数无关。）
     sextant 侧据此把缺省留在 upstream 拼法（`tasks/S-66.md` 2026-12-15）。
 - **CUDA 限制**（`supported` 里挡掉，不静默算错）：`n ≤ 8`；`1 ≤ hc ≤ 8`；`hc·d ≤ 8192`（R′ 放共享内存，≤ 32 KB）；
   `hc·d % 4 == 0`（W_down 按 4 元素读）；`r_lo % 4 == 0`（Q8_0 还要 `% 32 == 0`）；
