@@ -1326,6 +1326,17 @@ struct test_case {
     }
 
     virtual bool run_whole_graph() { return false; }
+
+    // The fork: a test case can restrict itself to some backends.  It is used
+    // for the properties of the CUDA-only kernels (e.g. the bitwise T
+    // invariance of the expert-grouped MMVQ kernel): the other backends do
+    // not have to satisfy them, so the test is reported as "not supported"
+    // there instead of failing.
+    virtual bool skip_backend(ggml_backend_t backend) {
+        GGML_UNUSED(backend);
+        return false;
+    }
+
     // the output must be the same in each run on the same backend
     virtual bool deterministic(ggml_backend_t backend) {
         GGML_UNUSED(backend);
@@ -1458,6 +1469,16 @@ struct test_case {
         if (!matches_filter(out, op_names_filter)) {
             //printf("  %s: skipping\n", op_desc(out).c_str());
             return test_status_t::SKIPPED;
+        }
+
+        // the fork: the backends the test case does not want to run on
+        if (skip_backend(backend1)) {
+            test_result result(ggml_backend_name(backend1), current_op_name, vars(), "test",
+                               false, false, "not supported");
+
+            print_test_result_locked(output_printer, result);
+
+            return test_status_t::NOT_SUPPORTED;
         }
 
         // check if the backends support the ops
@@ -7768,6 +7789,15 @@ struct test_mul_mat_id_grouped_tinv : public test_case {
 
     bool run_whole_graph() override {
         return true;
+    }
+
+    // The bitwise T invariance is the property of the expert-grouped CUDA
+    // kernel: it sums every token of the window in the same order as the
+    // T = 1 path.  The other backends sum the window of T tokens in one go
+    // (and the Vulkan backend does not even agree with its own per-token
+    // results), so the test only runs on CUDA.
+    bool skip_backend(ggml_backend_t backend) override {
+        return backend == nullptr || std::strncmp(ggml_backend_name(backend), "CUDA", 4) != 0;
     }
 
     double err(const float * a, const float * b, size_t n) override {
