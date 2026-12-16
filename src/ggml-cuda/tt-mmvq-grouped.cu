@@ -10,7 +10,7 @@
 // 2 <= T <= 8 tokens (private-ops.md §3.1). The semantics are the ones of
 // MUL_MAT_ID (a slot whose id is -1 is skipped, its dst row is zeroed by
 // tt_mmid_zero_skipped_slots), it replaces the per-slot MoE kernel
-// (mul_mat_vec_q_moe in mmvq.cu) when the weights are NVFP4 / Q4_K / Q8_0.
+// (mul_mat_vec_q_moe in mmvq.cu) when the weights are NVFP4 / Q4_K / Q8_0 / IQ4_XS.
 //
 // The grid is (row blocks, min(n_expert, k*T) [+1 with the shared expert]). Every
 // block sorts the k*T slots by expert in shared memory and takes the group
@@ -60,6 +60,8 @@ static constexpr __device__ vec_dot_t get_vec_dot(ggml_type type) {
         case GGML_TYPE_Q8_0:  return vec_dot_q8_0_q8_1;
         case GGML_TYPE_Q4_K:  return vec_dot_q4_K_q8_1;
         case GGML_TYPE_NVFP4: return vec_dot_nvfp4_q8_1;
+        // Keelson S-65: IQ4_XS (qi = 32, vdr = 4 ⇒ qi/vdr = 8 | 32, 4 warps at T = 1 like Q4_K)
+        case GGML_TYPE_IQ4_XS: return vec_dot_iq4_xs_q8_1;
         default:              return nullptr;
     }
 }
@@ -504,6 +506,11 @@ void ggml_cuda_tt_mmid_grouped_launch(
                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
                 stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
             break;
+        case GGML_TYPE_IQ4_XS:
+            tt_mmvq_moe_grouped_launch<GGML_TYPE_IQ4_XS>(pool, stream, warp_size,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
+                stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
+            break;
         default:
             GGML_ABORT("fatal error");
     }
@@ -536,6 +543,7 @@ bool ggml_cuda_tt_mmid_grouped_ok(
         case GGML_TYPE_NVFP4:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q8_0:
+        case GGML_TYPE_IQ4_XS:
             break;
         default:
             return false;

@@ -15982,8 +15982,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
 
     // Keelson S-64 K10b (private-ops.md §3.1): the expert-grouped MMVQ kernel for
-    // 2 <= T <= 8, NVFP4 / Q4_K / Q8_0, with distinct, duplicate and skipped slots
-    for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0}) {
+    // 2 <= T <= 8, NVFP4 / Q4_K / Q8_0 / IQ4_XS, with distinct, duplicate and skipped slots
+    for (ggml_type type_a : {GGML_TYPE_NVFP4, GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_XS}) {
         for (int64_t n : {2, 3, 4, 8}) {
             for (int pattern : {0, 1, 2}) {
                 test_cases.emplace_back(new test_mul_mat_id_grouped(type_a, 8, n, pattern));
