@@ -143,6 +143,10 @@ sextant 侧在非 CUDA 后端上一律构建通用算子图，不发私有算子
 - `tt_candidate_path`：`122ddd05`。CPU 参考定语义；CUDA 一块、R 线程、每位置两次同步，`pred·h` 只算一次且 i 升序 FMA，
   与 CPU 逐位一致；pred/succ 支持 BF16 / F32。用例 rows/R/K/P × 两种类型 × 负候选，两卡 20/20。
   模板核签名不能用 `GGML_CUDA_RESTRICT`（host/device 两遍签名不一致），改为函数体内局部指针限定。
+- `tt_candidate_path` 取表步长修正：CPU 与 CUDA 都把码本行按 `r*rows + i` 取（应为 `[R, rows]` 的 `r*R + i`），
+  两边同错所以对拍查不出；keelson 接上真表 `[256, 24001]` 后 CUDA 越界读（sanitizer 定位到核内 `succ`）。
+  两处改为步长 R；用例加 rows=2048、候选行号布满整表（错步长必越界），两卡 24/24；
+  独立复现程序（真实形状 + cast/concat/fill 拼法）与手写 CPU 参考 7 位逐位相同。
 
 #### 4. 合并上游时
 

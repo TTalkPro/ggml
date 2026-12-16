@@ -29,6 +29,11 @@ __device__ __forceinline__ float tt_to_float<nv_bfloat16>(nv_bfloat16 x) {
 // one block, R threads: the products pred[i, prev] * h[i, p] are computed once per
 // position and the sums are accumulated in the order of i, so that the result is the
 // same as the one of the CPU reference implementation.
+//
+// the codebook tables are [R, rows] (pred[i, r] is at r*R + i): the row stride is R,
+// not rows (keelson S-65 D7: with the real tables [256, 24001] the stride `rows` read
+// past the end of the table; the cross-backend test could not see it because both
+// implementations used the same wrong stride).
 template <typename T>
 static __global__ void tt_candidate_path_kernel(
         const float   * lp_ptr,
@@ -38,7 +43,7 @@ static __global__ void tt_candidate_path_kernel(
         const T       * succ_ptr,
         const int32_t * anchor_ptr,
         float         * dst_ptr,
-        const int K, const int P, const int R, const int rows) {
+        const int K, const int P, const int R) {
 
     // the restrict qualifiers are applied to the local pointers, they must not be part
     // of the signature of a template kernel (the signature has to be the same in the
@@ -67,7 +72,7 @@ static __global__ void tt_candidate_path_kernel(
 
     for (int p = 0; p < P; p++) {
         if (tid < R) {
-            prod[tid] = tt_to_float(pred[tid + s_prev[0]*rows]) * h[tid + p*R];
+            prod[tid] = tt_to_float(pred[tid + s_prev[0]*R]) * h[tid + p*R];
         }
         __syncthreads();
 
@@ -78,7 +83,7 @@ static __global__ void tt_candidate_path_kernel(
             } else {
                 float v = 0.0f;
                 for (int i = 0; i < R; i++) {
-                    v = fmaf(prod[i], tt_to_float(succ[i + c*rows]), v);
+                    v = fmaf(prod[i], tt_to_float(succ[i + c*R]), v);
                 }
                 scores[tid] = lp[tid + p*K] + v;
             }
@@ -185,7 +190,6 @@ void ggml_cuda_tt_candidate_path(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int K    = lp->ne[0];
     const int P    = lp->ne[1];
     const int R    = h->ne[0];
-    const int rows = pred->ne[1];
 
     const int block_size = R >= K ? R : K;
 
@@ -202,7 +206,7 @@ void ggml_cuda_tt_candidate_path(ggml_backend_cuda_context & ctx, ggml_tensor * 
             (const nv_bfloat16 *) succ->data,
             (const int32_t *) anchor->data,
             (float *) dst->data,
-            K, P, R, rows);
+            K, P, R);
     } else {
         ggml_cuda_kernel_launch(
             tt_candidate_path_kernel<float>,
@@ -214,6 +218,6 @@ void ggml_cuda_tt_candidate_path(ggml_backend_cuda_context & ctx, ggml_tensor * 
             (const float *) succ->data,
             (const int32_t *) anchor->data,
             (float *) dst->data,
-            K, P, R, rows);
+            K, P, R);
     }
 }

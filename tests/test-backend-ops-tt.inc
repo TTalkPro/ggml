@@ -99,7 +99,8 @@ struct test_tt_candidate_path : public test_case {
         // the candidate rows have to be valid indices of the codebook tables
         std::vector<int32_t> cand_data(K*P);
         for (int64_t i = 0; i < K*P; i++) {
-            cand_data[i] = (int32_t) (i % rows);
+            // spread over the whole table (977 is odd, so it is coprime with the powers of two used for rows)
+            cand_data[i] = (int32_t) ((i * 977) % rows);
         }
         if (neg) {
             // every third candidate is skipped
@@ -647,6 +648,8 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_tt_candidate_path(128, 256, 16, 7, type, neg));
             test_cases.emplace_back(new test_tt_candidate_path(64,   64,  8, 3, type, neg));
             test_cases.emplace_back(new test_tt_candidate_path(16,   32,  4, 2, type, neg));
+            // rows >> R: a wrong row stride (rows instead of R) reads past the end of the table
+            test_cases.emplace_back(new test_tt_candidate_path(2048, 256, 16, 7, type, neg));
         }
     }
 

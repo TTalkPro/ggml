@@ -314,13 +314,13 @@ void ggml_compute_forward_tt_candidate_path(
     const int64_t K    = lp->ne[0];
     const int64_t P    = lp->ne[1];
     const int64_t R    = h->ne[0];
-    const int64_t rows = pred->ne[1];
 
     GGML_ASSERT(cand->ne[0] == K && cand->ne[1] == P);
     GGML_ASSERT(h->ne[1] == P);
-    GGML_ASSERT(pred->ne[0] == R && succ->ne[0] == R && succ->ne[1] == rows);
+    GGML_ASSERT(pred->ne[0] == R && succ->ne[0] == R && succ->ne[1] == pred->ne[1]);
     GGML_ASSERT(dst->ne[0] == P && dst->ne[1] == 2);
 
+    // the codebook tables are [R, rows]: the row stride is R, not rows (see the CUDA kernel)
     // the op is sequential over P
     if (params->ith != 0) {
         return;
@@ -339,7 +339,7 @@ void ggml_compute_forward_tt_candidate_path(
 
     for (int64_t p = 0; p < P; p++) {
         for (int64_t i = 0; i < R; i++) {
-            prod[i] = ggml_tt_get_f32(pred->data, pred->type, i + prev*rows) * h_d[i + p*R];
+            prod[i] = ggml_tt_get_f32(pred->data, pred->type, i + prev*R) * h_d[i + p*R];
         }
 
         int64_t best_k = -1;
@@ -353,7 +353,7 @@ void ggml_compute_forward_tt_candidate_path(
             }
             float v = 0.0f;
             for (int64_t i = 0; i < R; i++) {
-                v += prod[i] * ggml_tt_get_f32(succ->data, succ->type, i + c*rows);
+                v += prod[i] * ggml_tt_get_f32(succ->data, succ->type, i + c*R);
             }
             score[k] = lp_d[k + p*K] + v;
             if (best_k < 0 || score[k] > best_score) {
