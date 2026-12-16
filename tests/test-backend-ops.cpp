@@ -11508,11 +11508,12 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const ggml_type type_KV;
     const bool empty_slice;
     const bool v_is_view_of_k;
+    const bool pad_head;    // padding at the head of the list instead of the tail (S-69 K7a: rows sorted ascending put -1 first)
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR10(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k);
+        return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, pad_head);
     }
 
     double max_nmse_err() override {
@@ -11521,7 +11522,11 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false)
-        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k) {}
+        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k), pad_head(false) {}
+
+    test_flash_attn_ext_kv_rows(int64_t hs, int64_t nh, int64_t gqa, int64_t n_cells, int64_t kv,
+                                int64_t nb, int64_t n_slices, ggml_type type_KV, bool empty_slice, bool v_is_view_of_k, bool pad_head)
+        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k), pad_head(pad_head) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -11555,7 +11560,7 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     void initialize_tensors(ggml_context * ctx) override {
         std::mt19937 gen(0x6B76);
 
-        // per slice: distinct random cells, the tail of the list is padding
+        // per slice: distinct random cells, the tail (or head with pad_head) of the list is padding
         rows.assign(kv*n_slices, -1);
         std::vector<int32_t> order(n_cells);
         for (int64_t s = 0; s < n_slices - empty_slice; ++s) {
@@ -11564,8 +11569,35 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             }
             std::shuffle(order.begin(), order.end(), gen);
             const int64_t n_used = std::min<int64_t>(n_cells, kv - (s*37) % std::max<int64_t>(1, kv/2));
-            for (int64_t i = 0; i < n_used; ++i) {
-                rows[s*kv + i] = order[i];
+            if (pad_head) {
+                // S-69 K7a layout: the list is sorted ascending by cell number with -1 for dead picks,
+                // so the padding is at the head and is processed by the kernel (the live cells at the
+                // tail keep the KV_max scan from skipping the head blocks).
+                const int64_t pad = kv - n_used;
+                std::sort(order.begin(), order.begin() + n_used);
+                for (int64_t i = 0; i < n_used; ++i) {
+                    rows[s*kv + pad + i] = order[i];
+                }
+            } else {
+                for (int64_t i = 0; i < n_used; ++i) {
+                    rows[s*kv + i] = order[i];
+                }
+            }
+        }
+
+        // pad_head: build a peaked K so that every query is dominated by one specific live cell.
+        // Cells with c % 8 == 3 are amplified (x4); query j points at cell 3 + 8*(j % (n_cells/8))
+        // (its Q is 4x that cell's K), so out ~= V[cell] and a dropped / duplicated / misplaced live
+        // cell is an O(1) error instead of the ~1/n_live error of uniform attention.
+        std::vector<float> k_amp;
+        if (pad_head) {
+            k_amp.resize(hs*nh*n_cells);
+            std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+            for (int64_t c = 0; c < n_cells; ++c) {
+                const float scale = c % 8 == 3 ? 4.0f : 1.0f;
+                for (int64_t e = 0; e < hs*nh; ++e) {
+                    k_amp[c*hs*nh + e] = scale*dis(gen);
+                }
             }
         }
 
@@ -11590,6 +11622,187 @@ struct test_flash_attn_ext_kv_rows : public test_case {
                 std::vector<ggml_fp16_t> h(f.size());
                 ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
                 ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t);
+                if (pad_head) {
+                    if (strcmp(t->name, "k0") == 0) {
+                        if (type_KV == GGML_TYPE_F16) {
+                            std::vector<ggml_fp16_t> h(k_amp.size());
+                            ggml_fp32_to_fp16_row(k_amp.data(), h.data(), h.size());
+                            ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+                        } else {
+                            // hs is a multiple of the block size, so one chunk covers the whole cache
+                            const int64_t blck = ggml_blck_size(type_KV);
+                            std::vector<uint8_t> dataq(ggml_nbytes(t));
+                            ggml_quantize_chunk(type_KV, k_amp.data(), dataq.data(), 0, k_amp.size()/blck, blck, nullptr);
+                            ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+                        }
+                    } else if (strcmp(t->name, "q") == 0) {
+                        const int64_t n_targets = n_cells/8;
+                        std::vector<float> f(ggml_nelements(t));
+                        for (int64_t s = 0; s < n_slices; ++s) {
+                            for (int64_t hq = 0; hq < nh*gqa; ++hq) {
+                                for (int64_t j = 0; j < nb; ++j) {
+                                    const int64_t c = 3 + 8*(j % n_targets);
+                                    const int64_t kh = hq / gqa;
+                                    for (int64_t e = 0; e < hs; ++e) {
+                                        // q[hs, nb, nh*gqa, n_slices]
+                                        f[((s*nh*gqa + hq)*nb + j)*hs + e] = 4.0f*k_amp[(c*nh + kh)*hs + e];
+                                    }
+                                }
+                            }
+                        }
+                        ggml_backend_tensor_set(t, f.data(), 0, f.size()*sizeof(float));
+                    }
+                }
+            }
+        }
+    }
+};
+
+// S-69 K7a: the QSA row list as keelson builds it:
+//   - the K/V cache has n_cells rows, every slice has its own list of kv entries,
+//   - the list is sorted ascending by cache row, the dead picks (-1) are at the head,
+//   - the mask is 0 for the live positions and -inf for the dead ones,
+//   - one query per slice (nb = 1),
+//   - the K of one cache row per slice is amplified and the query points at it, so that the
+//     output is dominated by that row: a mis-indexed row shows up as an O(1) error.
+struct test_flash_attn_ext_kv_rows_qsa : public test_case {
+    const int64_t hs;
+    const int64_t nh;       // K/V heads
+    const int64_t gqa;
+    const int64_t n_cells;  // rows of the K/V cache
+    const int64_t kv;       // list length per slice
+    const int64_t n_live;   // live rows per list
+    const int64_t n_slices;
+    const ggml_type type_KV;
+    const bool   peaked;    // amplify one cache row per slice and point the query at it
+
+    std::vector<int32_t> rows;
+
+    std::string vars() override {
+        return VARS_TO_STR9(hs, nh, gqa, n_cells, kv, n_live, n_slices, type_KV, peaked);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_kv_rows_qsa(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 4096,
+                                     int64_t kv = 2304, int64_t n_live = 2050, int64_t n_slices = 369,
+                                     ggml_type type_KV = GGML_TYPE_F32, bool peaked = true)
+        : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), n_live(n_live), n_slices(n_slices),
+          type_KV(type_KV), peaked(peaked) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, 1, nh*gqa, n_slices);
+        ggml_set_name(q, "q");
+
+        // cache layout [hs, nh, n_cells], shared by all slices
+        ggml_tensor * k0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
+        ggml_set_name(k0, "k0");
+        ggml_tensor * v0 = ggml_new_tensor_3d(ctx, type_KV, hs, nh, n_cells);
+        ggml_set_name(v0, "v0");
+
+        ggml_tensor * k = ggml_permute(ctx, k0, 0, 2, 1, 3);
+        ggml_tensor * v = ggml_permute(ctx, v0, 0, 2, 1, 3);
+
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, 1, 1, n_slices);
+        ggml_set_name(m, "m");
+
+        ggml_tensor * r = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, n_slices);
+        ggml_set_name(r, "r");
+
+        ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x6B76);
+        std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+
+        // the live rows are sorted ascending, the dead ones (-1) are at the head of the list
+        rows.assign(kv*n_slices, -1);
+        std::vector<int32_t> order(n_cells);
+        for (int64_t c = 0; c < n_cells; ++c) {
+            order[c] = c;
+        }
+        std::vector<int64_t> target(n_slices, -1);
+        for (int64_t s = 0; s < n_slices; ++s) {
+            std::shuffle(order.begin(), order.end(), gen);
+            std::sort(order.begin(), order.begin() + n_live);
+            for (int64_t i = 0; i < n_live; ++i) {
+                rows[s*kv + kv - n_live + i] = order[i];
+            }
+            if (peaked) {
+                // the target is the first live row of the list that no other slice uses
+                for (int64_t i = kv - n_live; i < kv; ++i) {
+                    if (std::find(target.begin(), target.end(), rows[s*kv + i]) == target.end()) {
+                        target[s] = rows[s*kv + i];
+                        break;
+                    }
+                }
+            }
+        }
+
+        // the K cache with the amplified target rows
+        std::vector<float> kf((size_t)hs*nh*n_cells);
+        for (size_t i = 0; i < kf.size(); ++i) {
+            kf[i] = dis(gen);
+        }
+        for (int64_t s = 0; s < n_slices; ++s) {
+            if (!peaked || target[s] < 0) {
+                continue;
+            }
+            for (int64_t e = 0; e < hs*nh; ++e) {
+                kf[(size_t)target[s]*hs*nh + e] *= 2.0f;
+            }
+        }
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src) {
+                continue;
+            }
+            if (strcmp(t->name, "r") == 0) {
+                ggml_backend_tensor_set(t, rows.data(), 0, rows.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<float> f(ggml_nelements(t));
+                for (int64_t s = 0; s < n_slices; ++s) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        f[s*kv + i] = rows[s*kv + i] < 0 ? -INFINITY : 0.0f;
+                    }
+                }
+                std::vector<ggml_fp16_t> h(f.size());
+                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else if (strcmp(t->name, "k0") == 0) {
+                if (type_KV == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> h(kf.size());
+                    ggml_fp32_to_fp16_row(kf.data(), h.data(), h.size());
+                    ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+                } else if (type_KV == GGML_TYPE_F32) {
+                    ggml_backend_tensor_set(t, kf.data(), 0, kf.size()*sizeof(float));
+                } else {
+                    const int64_t blck = ggml_blck_size(type_KV);
+                    std::vector<uint8_t> dataq(ggml_nbytes(t));
+                    ggml_quantize_chunk(type_KV, kf.data(), dataq.data(), 0, kf.size()/blck, blck, nullptr);
+                    ggml_backend_tensor_set(t, dataq.data(), 0, dataq.size());
+                }
+            } else if (strcmp(t->name, "q") == 0) {
+                std::vector<float> f(ggml_nelements(t));
+                for (int64_t s = 0; s < n_slices; ++s) {
+                    for (int64_t hq = 0; hq < nh*gqa; ++hq) {
+                        const int64_t kh = hq / gqa;
+                        for (int64_t e = 0; e < hs; ++e) {
+                            const float kv0 = peaked && target[s] >= 0 ? kf[(size_t)target[s]*hs*nh + kh*hs + e] : 0.0f;
+                            f[((size_t)s*nh*gqa + hq)*hs + e] = peaked ? kv0 : dis(gen);
+                        }
+                    }
+                }
+                ggml_backend_tensor_set(t, f.data(), 0, f.size()*sizeof(float));
             } else {
                 init_tensor_uniform(t);
             }
@@ -16706,6 +16919,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 32768, nb*2304, nb, 4, type_KV));
         }
     }
+    // S-69 K7a: rows sorted ascending put the -1 padding at the head, inside the blocks the kernel processes
+    for (ggml_type type_KV : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_F32}) {
+        for (int64_t n_slices : {1, 3, 8, 369}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 2432, 2304, 1, n_slices, type_KV, false, false, true));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 12, 8192, 2304, 1, 4, type_KV, false, false, true));
+    }
+    // S-69 K7a: the QSA row list exactly as keelson builds it (dead picks at the head, mask 0/-inf)
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304, 2050, 1,   GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304, 2050, 369, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304, 2050, 369, GGML_TYPE_F32, false));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304,  512, 369, GGML_TYPE_F32, true));
+    // the number of dead rows at the head of the list decides whether the first tile is fully masked
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304, 2049, 369, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304, 2048, 369, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304, 1792, 369, GGML_TYPE_F32, true));
+    test_cases.emplace_back(new test_flash_attn_ext_kv_rows_qsa(256, 2, 8, 4096, 2304, 2050, 369, GGML_TYPE_F16, true));
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {
