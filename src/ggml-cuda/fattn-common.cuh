@@ -1717,7 +1717,12 @@ void launch_fattn(
     GGML_ASSERT(block_dim.x % warp_size == 0);
 
     ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num, block_dim, nbytes_shared, main_stream);
-    ggml_cuda_kernel_launch(fattn_kernel, launch_params,
+    // Launch the main FA kernel without PDL: its args are GGML_CUDA_RESTRICT and the
+    // compiler may hoist those read-only loads above the entry ggml_cuda_pdl_sync(),
+    // which made it consume selection-chain outputs (kv_rows indices, compact mask)
+    // before the producer grids finished. Verified on sm_120: FA-rows long-context
+    // output was wrong with PDL launch, correct without (S-69).
+    fattn_kernel<<<launch_params.block_nums, launch_params.block_dims, launch_params.shmem, launch_params.stream>>>(
         (const float2 *) Q->data,
         (const char *) K_data,
         (const char *) V_data,
