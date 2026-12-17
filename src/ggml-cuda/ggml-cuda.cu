@@ -208,7 +208,10 @@ static bool ggml_cuda_fusion_disabled() {
     // S-69 TINV: the graph-level fusions are not bitwise T-invariant and the
     // verify windows compare against the per-token decode, so TINV implies
     // unfused graphs (the fused kernels stay available without TINV).
-    return disabled || ggml_cuda_tinv_mmvq();
+    // S-72: the two are decoupled at runtime — the host can keep TINV on for
+    // the whole process while letting a throughput-bound graph (prefill) use
+    // the fusions (measured: TINV globally ⇒ prefill 3.5x slower).
+    return disabled || (ggml_cuda_tinv_mmvq() && ggml_cuda_tinv_unfused());
 }
 
 static bool ggml_cuda_p2p_enabled() {
@@ -4330,6 +4333,21 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    // S-72: runtime TINV switches. The host (sextant) dlopens the CUDA
+    // backend at runtime, so it cannot link against these — it resolves them
+    // through ggml_backend_reg_get_proc_address() instead.
+    if (strcmp(name, "ggml_cuda_set_tinv") == 0) {
+        return (void *)ggml_cuda_set_tinv;
+    }
+    if (strcmp(name, "ggml_cuda_get_tinv") == 0) {
+        return (void *)ggml_cuda_get_tinv;
+    }
+    if (strcmp(name, "ggml_cuda_set_tinv_unfused") == 0) {
+        return (void *)ggml_cuda_set_tinv_unfused;
+    }
+    if (strcmp(name, "ggml_cuda_get_tinv_unfused") == 0) {
+        return (void *)ggml_cuda_get_tinv_unfused;
     }
     return nullptr;
 }

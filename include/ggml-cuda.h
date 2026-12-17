@@ -42,6 +42,17 @@ GGML_BACKEND_API void ggml_backend_cuda_unregister_host_buffer(void * buffer);
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cuda_reg(void);
 
+// S-72: runtime TINV switches (batch-invariant quantized matmul).
+// The host dlopens the CUDA backend, so it resolves these through
+// ggml_backend_reg_get_proc_address(reg, "ggml_cuda_set_tinv") & co.
+//   set_tinv(0/1)        : turn the batch-invariant path on/off at runtime
+//                          (< 0 restores the GGML_CUDA_TINV env default)
+//   set_tinv_unfused(0/1): when TINV is on, also disable the graph fusions?
+GGML_BACKEND_API void ggml_cuda_set_tinv(int enabled);
+GGML_BACKEND_API int  ggml_cuda_get_tinv(void);
+GGML_BACKEND_API void ggml_cuda_set_tinv_unfused(int enabled);
+GGML_BACKEND_API int  ggml_cuda_get_tinv_unfused(void);
+
 #ifdef  __cplusplus
 }
 #endif

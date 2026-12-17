@@ -13,6 +13,14 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 // batch size (the speculative verify windows compare against decode).
 bool ggml_cuda_tinv_mmvq();
 
+// S-72: runtime switches (the env constant became a runtime flag so that the
+// host can pick a different mode per graph phase — prefill vs decode/verify).
+void ggml_cuda_set_tinv(int enabled);          // < 0 ⇒ back to the env default
+int  ggml_cuda_get_tinv(void);
+void ggml_cuda_set_tinv_unfused(int enabled);   // TINV on ⇒ disable graph fusions?
+int  ggml_cuda_get_tinv_unfused(void);
+bool ggml_cuda_tinv_unfused(void);
+
 // the vector dots per quant block for the mmvq kernels (shared with tt-mmvq-grouped.cu)
 static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
     switch (type) {

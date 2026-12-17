@@ -116,6 +116,7 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
 }
 
 bool ggml_cuda_tinv_mmvq();
+bool ggml_cuda_tinv_unfused();
 template <int warp_size, int nwarps, int I, int J, int stride_tile,
               bool use_cp_async, bool oob_check, bool use_sparse, bool KV_indirection, bool use_swizzle,
               typename T_src, typename T_dst>

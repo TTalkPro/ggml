@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 
 #include <cstdint>
 #include <type_traits>
@@ -470,12 +471,72 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     return ne11 <= MMVQ_MAX_BATCH_SIZE;
 }
 
-bool ggml_cuda_tinv_mmvq() {
-    static const bool tinv = [] {
+// S-72: the TINV switch used to be a *process-wide, env-cached constant* ⇒ it was
+// all-or-nothing for the whole process. That is wrong for the speculative
+// (DFlash2) path: the verify windows have to be bitwise comparable with the
+// per-token decode (so they need TINV + unfused graphs), while the prefill is
+// throughput-bound and does not need either (attention would drop to one query
+// per launch, and the graph fusions get disabled) — measured 3.5x slower
+// prefill when TINV was on globally.
+//
+// So: two runtime flags (atomic, process-wide) instead of an env constant.
+//   g_tinv        : batch-invariant (T=1 grouping) quantized matmul path
+//   g_tinv_unfused: when TINV is on, also disable the graph-level fusions
+//                   (the fused kernels are not bitwise T-invariant)
+// Both default to the env behaviour, so nothing changes for existing users.
+namespace {
+
+std::atomic<int> g_tinv{-1};          // -1 = not initialized yet
+std::atomic<int> g_tinv_unfused{1};   // default: TINV implies unfused (old behaviour)
+
+void ggml_cuda_tinv_lazy_init() {
+    int expected = -1;
+    if (g_tinv.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
         const char * env = getenv("GGML_CUDA_TINV");
-        return env != nullptr && strcmp(env, "0") != 0;
-    }();
-    return tinv;
+        const bool on = env != nullptr && strcmp(env, "0") != 0;
+        g_tinv.store(on ? 1 : 0, std::memory_order_release);
+    }
+}
+
+} // namespace
+
+bool ggml_cuda_tinv_mmvq() {
+    int s = g_tinv.load(std::memory_order_acquire);
+    if (s < 0) {
+        ggml_cuda_tinv_lazy_init();
+        s = g_tinv.load(std::memory_order_acquire);
+    }
+    return s == 1;
+}
+
+// S-72 runtime switch. `enabled` < 0 restores the env default.
+void ggml_cuda_set_tinv(int enabled) {
+    if (enabled < 0) {
+        g_tinv.store(-1, std::memory_order_release);
+        ggml_cuda_tinv_lazy_init();
+        return;
+    }
+    g_tinv.store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+int ggml_cuda_get_tinv(void) {
+    return ggml_cuda_tinv_mmvq() ? 1 : 0;
+}
+
+// When TINV is on, the graph fusions have to be off for the result to stay
+// bitwise T-invariant. This flag decouples the two so that a throughput-bound
+// graph (prefill) can keep the fusions while a verify/decode graph keeps them
+// off.
+void ggml_cuda_set_tinv_unfused(int enabled) {
+    g_tinv_unfused.store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+int ggml_cuda_get_tinv_unfused(void) {
+    return g_tinv_unfused.load(std::memory_order_acquire);
+}
+
+bool ggml_cuda_tinv_unfused(void) {
+    return g_tinv_unfused.load(std::memory_order_acquire) != 0;
 }
 
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
