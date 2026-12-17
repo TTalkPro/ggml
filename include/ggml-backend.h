@@ -506,6 +506,63 @@ extern "C" {
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
 
+    //
+    // Weight tier buffer type
+    //
+    // Registration-only allocator used by three-tier weight residency. Tier selection is done
+    // in tensor load order: if the bounded tier0 pool is full the tensor falls through to the
+    // bounded tier1 pool, and then to tier2. Tier2 only records disk metadata in B1; B2/B3 add
+    // prefetch/evict and the disk mapping/copy primitives.
+
+    enum ggml_weight_tier {
+        GGML_WEIGHT_TIER_0_VRAM = 0,
+        GGML_WEIGHT_TIER_1_HOST = 1,
+        GGML_WEIGHT_TIER_2_DISK = 2,
+    };
+
+    struct ggml_weight_tier_info {
+        enum ggml_weight_tier tier;
+        enum ggml_type        type;
+        // Offset relative to the start of the selected tier pool. For tier2 this is SIZE_MAX
+        // until the future disk layer maps GGUF/safetensors offsets into an address space.
+        size_t                tier_offset;
+        // Disk-relative offset supplied by the loader before registration.
+        size_t                disk_offset;
+        size_t                size;
+        int64_t               ne[GGML_MAX_DIMS];
+    };
+
+    struct ggml_weight_tier_params {
+        ggml_backend_buffer_type_t vram_buft; // backing buft for tier0; can be CPU in tests
+        ggml_backend_buffer_type_t host_buft; // backing buft for tier1; should be host/pinned
+        size_t                     vram_limit;
+        size_t                     host_limit;
+        // Optional B1 admission hook. B2/B3 callbacks should be added around these hooks.
+        void (*on_tensor_assigned)(const struct ggml_tensor * tensor,
+                                   const struct ggml_weight_tier_info * info, void * user_data);
+        void * user_data;
+    };
+
+    // The returned type owns an admission context and must remain valid for the lifetime of all
+    // tensors registered through it. It is intended for explicit weight registration, not the
+    // graph compute allocator.
+    GGML_API ggml_backend_buffer_type_t ggml_backend_weight_tier_buffer_type(
+        const struct ggml_weight_tier_params * params);
+
+    // Set the loader-known file offset before batch registration.
+    GGML_API bool ggml_backend_weight_tier_set_disk_offset(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor, size_t disk_offset);
+
+    // Register one tensor in load order. Tier0/tier1 tensors get a backing allocation; tier2 is
+    // metadata-only in B1. Returns GGML_STATUS_SUCCESS even for a tier2 tensor.
+    GGML_API enum ggml_status ggml_backend_weight_tier_register_tensor(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor, size_t disk_offset);
+
+    // Returns false if tensor was not registered with this buffer type.
+    GGML_API bool ggml_backend_weight_tier_get_info(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor,
+        struct ggml_weight_tier_info * info);
+
 #ifdef  __cplusplus
 }
 #endif
