@@ -625,6 +625,98 @@ struct test_tt_moe_ffn_tinv : public test_case {
     }
 };
 
+// tt_moe_ffn perf: the real shape of the NVFP4 routed expert FFN of
+// Qwen4-35B-A3B (embedding_length 2048, expert_feed_forward_length 512,
+// 256 experts, top 8). The point of the case is the slope between T = 1
+// (decode) and T = 8 (a verify window): a bandwidth bound kernel barely
+// grows with the window, a latency bound one grows linearly.
+struct test_tt_moe_ffn_perf : public test_case {
+    const int64_t t;
+
+    std::string vars() override {
+        return VARS_TO_STR1(t);
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return GGML_TT_OP_MOE_FFN;
+    }
+
+    test_tt_moe_ffn_perf(int64_t t = 1) : t(t) {}
+
+    static constexpr int64_t d = 2048, ff = 512, e = 256, k = 8;
+
+    // the weights of the experts of the window: 8 experts x 3 matrices
+    static size_t bytes_per_run() {
+        return (size_t) (k*3*ff*d/2);
+    }
+
+    // the perf mode derives the number of runs from the size of the op, the
+    // real size (12.6 MB) would give thousands of runs (and all of them would
+    // read the same experts, so they would be L2 hot), one run per graph keeps
+    // the weights of the window cold
+    size_t op_size(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return (size_t) 1 << 40;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x       = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, t);
+        ggml_tensor * ids     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, t);
+        ggml_tensor * wts     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, k, t);
+        ggml_tensor * gate    = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, d, ff, e);
+        ggml_tensor * up      = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, d, ff, e);
+        ggml_tensor * down    = ggml_new_tensor_3d(ctx, GGML_TYPE_NVFP4, ff, d, e);
+        ggml_tensor * scales  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, e);
+        ggml_tensor * sh      = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, t);
+        ggml_tensor * sh_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, t);
+        ggml_set_name(ids, "ids");
+
+        return ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh, sh_gate, 8);
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+
+        // all the tokens of the window use the same 8 experts: the weights are
+        // read once for the whole window
+        std::vector<int32_t> data(ggml_nelements(ggml_get_tensor(ctx, "ids")));
+        for (int64_t tk = 0; tk < t; tk++) {
+            for (int64_t j = 0; j < k; j++) {
+                data[j + k*tk] = (int32_t) j;
+            }
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), data.data(), 0, data.size()*sizeof(int32_t));
+    }
+
+    // the experts of the window change from run to run: the weights are then
+    // read cold (the whole set of the experts is 402 MB, the L2 of the card is
+    // smaller), which is what the model does (every layer uses other experts)
+    void reinit_perf_iter(ggml_context * ctx) override {
+        static int64_t shift = 0;
+
+        std::vector<int32_t> data(ggml_nelements(ggml_get_tensor(ctx, "ids")));
+        for (int64_t tk = 0; tk < t; tk++) {
+            for (int64_t j = 0; j < k; j++) {
+                data[j + k*tk] = (int32_t) ((shift + j) % e);
+            }
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "ids"), data.data(), 0, data.size()*sizeof(int32_t));
+        shift += k;
+    }
+};
+
+static void tt_register_perf_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // Keelson S-69 K4: the NVFP4 routed expert FFN at the real shape of
+    // Qwen4-35B-A3B (the decode window and the verify window)
+    for (int64_t t : {1, 8}) {
+        if (getenv("GGML_TT_PERF_T") && t != atoi(getenv("GGML_TT_PERF_T"))) {
+            continue;
+        }
+        test_cases.emplace_back(new test_tt_moe_ffn_perf(t));
+    }
+}
+
 static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cases) {
     for (int64_t half = 0; half < 2; half++) {
         for (int64_t mode = 0; mode < 2; mode++) {

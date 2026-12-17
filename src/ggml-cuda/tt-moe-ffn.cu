@@ -38,9 +38,18 @@
 // of a row for its A fragment.
 
 #define TT_MOE_T_MAX      8
-#define TT_MOE_ROWS       64  // weight rows per CTA (4 warps x 16 rows)
-#define TT_MOE_THREADS    128
+#define TT_MOE_ROWS       64   // weight rows per CTA (4 warps x 16 rows)
 #define TT_MOE_SA_STRIDE  72  // 64 + 8: the B fragment loads of the 8 tokens are then conflict free
+#define TT_MOE_THREADS    128  // 4 warps per CTA
+
+// gate_up: one CTA per (expert, 16 rows), the 4 warps of the CTA split the
+// contraction (d) into 4 parts. The rows alone do not fill the card: only 8
+// experts are routed, so 8 x 512 = 4096 rows = 256 warps, which is 7 warps
+// per SM on a 36 SM card - not enough memory level parallelism to reach the
+// bandwidth of the down kernel (which has 4x more rows and 1024 warps). The
+// split of the contraction gives 4x more warps over the same weights.
+#define TT_MOE_GU_WARPS   4
+#define TT_MOE_GU_ROWS    16  // one mma tile of rows
 
 // The kernels are declared for every architecture (the host side needs them for
 // the launch), the bodies that use the e2m1 cvt are only compiled for Blackwell.
@@ -80,20 +89,14 @@ static __device__ __forceinline__ void a_frag(const block_nvfp4 * blk, int s, in
     hi = __halves2half2(__high2half(c0), __high2half(c1));
 }
 
-// stage sa[t][k] = f16(src[k  t*stride]) for the tokens of the window, the
-// rows of the unused tokens stay zero (the array was zeroed once)
-static __device__ __forceinline__ void stage_x(__shared__ half (*sa)[TT_MOE_SA_STRIDE], const float * src, int64_t stride, int t) {
-    const int tid = threadIdx.x;
-    for (int i = tid; i < t*QK_NVFP4; i += TT_MOE_THREADS) {
-        const int kk = i % QK_NVFP4;
-        const int tt = i / QK_NVFP4;
-        sa[tt][kk] = __float2half(src[kk + (int64_t) tt*stride]);
-    }
-}
-
-// one CTA: expert blockIdx.y, the rows [64*blockIdx.x, +64) of gate and up
+// one CTA: expert blockIdx.y, the 16 rows [16*blockIdx.x, +16) of gate and up.
+// The 4 warps of the CTA split the contraction: warp w sums the blocks
+// [w*kbw, (w+1)*kbw) and the partial sums are added through shared memory at
+// the end. The rows alone do not fill the card (only 8 experts are routed, so
+// 8 x 512 rows = 256 warps = 7 warps per SM on a 36 SM card), the split gives
+// 4x more warps over the same weights.
 template <bool HAS_SCALES>
-static __global__ __launch_bounds__(TT_MOE_THREADS) void tt_moe_ffn_gate_up(
+static __global__ __launch_bounds__(32*TT_MOE_GU_WARPS) void tt_moe_ffn_gate_up(
         const float * x,
         const int32_t * ids,
         const block_nvfp4 * gate,
@@ -112,67 +115,135 @@ static __global__ __launch_bounds__(TT_MOE_THREADS) void tt_moe_ffn_gate_up(
     const int tid = threadIdx.x;
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
+    const int m     = lane % 4;
 
-    // the tokens routed to this expert (ids is [k, T]: slot idx belongs to token idx / k)
-    uint32_t used = 0;
-    for (int idx = 0; idx < k*t; idx++) {
-        used |= (uint32_t) (ids[idx] == e) << (idx / k);
+    // the tokens routed to this expert (ids is [k, T]: slot idx belongs to
+    // token idx / k). Only warp 0 scans ids: the scan used to run in every
+    // thread with a runtime idx/k division per element, which dominated the
+    // 7936 empty CTAs of the (ff/16, 256) grid. The mask is broadcast through
+    // shared memory.
+    __shared__ uint32_t s_used;
+    if (warp == 0) {
+        uint32_t u = 0;
+        for (int tok = 0; tok < t; tok++) {
+            for (int j = lane; j < k; j += WARP_SIZE) {
+                u |= (uint32_t) (ids[j + k*tok] == e) << tok;
+            }
+        }
+#pragma unroll
+        for (int off = WARP_SIZE/2; off > 0; off /= 2) {
+            u |= __shfl_xor_sync(0xffffffff, u, off);
+        }
+        if (lane == 0) {
+            s_used = u;
+        }
     }
+    __syncthreads();
+    const uint32_t used = s_used;
     if (used == 0) {
         return;
     }
 
-    const float sg = HAS_SCALES ? scales[e]             : 1.0f;
-    const float su = HAS_SCALES ? scales[e_total + e]   : 1.0f;
+    const float sg = HAS_SCALES ? scales[e]           : 1.0f;
+    const float su = HAS_SCALES ? scales[e_total + e] : 1.0f;
 
-    // the rows of this lane: row_a and row_a + 8, the quad index m
-    const int row_a = TT_MOE_ROWS*blockIdx.x + 16*warp + lane/4;
-    const int m     = lane % 4;
-    const int64_t db = d / QK_NVFP4;  // blocks per row
+    const int64_t db  = d / QK_NVFP4;               // blocks per row
+    const int64_t kbw = db / TT_MOE_GU_WARPS;       // blocks per warp
+    const int64_t kb0 = warp*kbw;
+
+    // the rows of this lane: row_l and row_l + 8
+    const int row_l = TT_MOE_GU_ROWS*blockIdx.x + lane/4;
     const int64_t eb = (int64_t) e*d*ff / QK_NVFP4;
-    const block_nvfp4 * ga = gate + row_a*db + eb;
-    const block_nvfp4 * ua = up   + row_a*db + eb;
+    const block_nvfp4 * ga = gate + row_l*db + eb;
+    const block_nvfp4 * ua = up   + row_l*db + eb;
 
-    __shared__ half sa[TT_MOE_T_MAX][TT_MOE_SA_STRIDE];
-    for (int i = tid; i < TT_MOE_T_MAX*TT_MOE_SA_STRIDE; i += TT_MOE_THREADS) {
-        ((half *) sa)[i] = __float2half(0.0f);
+    // one accumulator per sub-block: the four mma of a block are then
+    // independent, the accumulator dependency chain is 4x shorter
+    d_tile dg[QK_NVFP4/QK_NVFP4_SUB] = {};
+    d_tile du[QK_NVFP4/QK_NVFP4_SUB] = {};
+
+    // the columns of the mma are the tokens; x is [d, T] f32 and is read by
+    // every CTA of every expert, so it stays in L1/L2 and is converted on the
+    // fly (the unused columns t < 8 read token 0, their results are dropped by
+    // the epilogue)
+    const int tok = lane/4 < t ? lane/4 : 0;
+
+    // the weights of the next block are prefetched while the current block is
+    // converted and multiplied (the a_frag loads are the latency critical path)
+    a_tile ag_n;
+    a_tile au_n;
+    a_frag(ga + kb0,        0, m, ag_n.x[0], ag_n.x[2]);
+    a_frag(ga + kb0 + 8*db, 0, m, ag_n.x[1], ag_n.x[3]);
+    a_frag(ua + kb0,        0, m, au_n.x[0], au_n.x[2]);
+    a_frag(ua + kb0 + 8*db, 0, m, au_n.x[1], au_n.x[3]);
+
+    for (int64_t kb = kb0; kb < kb0 + kbw; kb++) {
+        const float * xb = x + kb*QK_NVFP4 + (int64_t) tok*d;
+        a_tile ag = ag_n;
+        a_tile au = au_n;
+        if (kb + 1 < kb0 + kbw) {
+            a_frag(ga + kb + 1,        0, m, ag_n.x[0], ag_n.x[2]);
+            a_frag(ga + kb + 1 + 8*db, 0, m, ag_n.x[1], ag_n.x[3]);
+            a_frag(ua + kb + 1,        0, m, au_n.x[0], au_n.x[2]);
+            a_frag(ua + kb + 1 + 8*db, 0, m, au_n.x[1], au_n.x[3]);
+        }
+#pragma unroll
+        for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
+            a_tile ag_s;
+            a_tile au_s;
+            b_tile b;
+            if (s == 0) {
+                ag_s = ag;
+                au_s = au;
+            } else {
+                a_frag(ga + kb,        s, m, ag_s.x[0], ag_s.x[2]);
+                a_frag(ga + kb + 8*db, s, m, ag_s.x[1], ag_s.x[3]);
+                a_frag(ua + kb,        s, m, au_s.x[0], au_s.x[2]);
+                a_frag(ua + kb + 8*db, s, m, au_s.x[1], au_s.x[3]);
+            }
+            const float2 x0 = *(const float2 *) (xb + 16*s + 2*m);
+            const float2 x1 = *(const float2 *) (xb + 16*s + 8 + 2*m);
+            b.x[0] = __floats2half2_rn(x0.x, x0.y);
+            b.x[1] = __floats2half2_rn(x1.x, x1.y);
+            mma(dg[s], ag_s, b);
+            mma(du[s], au_s, b);
+        }
+    }
+
+    // the partial sums of the warps: sp[row within the tile][token][warp],
+    // D.x[l] is row lane/4 + 8*(l/2) of the tile, column 2*m + (l % 2)
+    __shared__ float spg[TT_MOE_GU_ROWS][TT_MOE_T_MAX][TT_MOE_GU_WARPS];
+    __shared__ float spu[TT_MOE_GU_ROWS][TT_MOE_T_MAX][TT_MOE_GU_WARPS];
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+        float g = 0.0f;
+        float u = 0.0f;
+#pragma unroll
+        for (int q = 0; q < QK_NVFP4/QK_NVFP4_SUB; q++) {
+            g += dg[q].x[l];
+            u += du[q].x[l];
+        }
+        spg[lane/4 + (l/2)*8][2*m + (l % 2)][warp] = g;
+        spu[lane/4 + (l/2)*8][2*m + (l % 2)][warp] = u;
     }
     __syncthreads();
 
-    d_tile dg = {};
-    d_tile du = {};
-
-    for (int64_t kb = 0; kb < db; kb++) {
-        stage_x(sa, x + kb*QK_NVFP4, d, t);
-        __syncthreads();
-
-#pragma unroll
-        for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; s++) {
-            a_tile ag;
-            a_tile au;
-            b_tile b;
-            a_frag(ga + kb,        s, m, ag.x[0], ag.x[2]);
-            a_frag(ga + kb + 8*db, s, m, ag.x[1], ag.x[3]);
-            a_frag(ua + kb,        s, m, au.x[0], au.x[2]);
-            a_frag(ua + kb + 8*db, s, m, au.x[1], au.x[3]);
-            b.x[0] = *(const half2 *) (sa[lane/4] + 16*s + 2*m);
-            b.x[1] = *(const half2 *) (sa[lane/4] + 16*s + 8 + 2*m);
-            mma(dg, ag, b);
-            mma(du, au, b);
-        }
-        __syncthreads();
-    }
-
-    // SwiGLU epilogue: D.x[0], D.x[1] = row_a, D.x[2], D.x[3] = row_a + 8,
-    // the columns are the tokens 2*m and 2*m + 1
+    // SwiGLU epilogue: the partial sums are added in the order of the warps
     half * he = h + (int64_t) e*ff*t;
 #pragma unroll
     for (int l = 0; l < 4; l++) {
         const int tok = 2*m + (l % 2);
         if (tok < t && (used & (1u << tok))) {
-            const float g = sg*dg.x[l];
-            const float u = su*du.x[l];
-            he[(row_a + (l/2)*8)*t + tok] = __float2half((g/(1.0f + expf(-g)))*u);
+            float g = 0.0f;
+            float u = 0.0f;
+#pragma unroll
+            for (int w = 0; w < TT_MOE_GU_WARPS; w++) {
+                g += spg[lane/4 + (l/2)*8][tok][w];
+                u += spu[lane/4 + (l/2)*8][tok][w];
+            }
+            g = sg*g;
+            u = su*u;
+            he[(row_l + (l/2)*8)*t + tok] = __float2half((g/(1.0f + expf(-g)))*u);
         }
     }
 #else
@@ -199,11 +270,25 @@ static __global__ __launch_bounds__(TT_MOE_THREADS) void tt_moe_ffn_down(
     const int warp = tid / WARP_SIZE;
     const int lane = tid % WARP_SIZE;
 
-    bool any = false;
-    for (int idx = 0; idx < k*t; idx++) {
-        any |= ids[idx] == e;
+    // only warp 0 scans ids (see the gate_up kernel), broadcast through shared
+    __shared__ uint32_t s_used;
+    if (warp == 0) {
+        uint32_t u = 0;
+        for (int tok = 0; tok < t; tok++) {
+            for (int j = lane; j < k; j += WARP_SIZE) {
+                u |= (uint32_t) (ids[j + k*tok] == e) << tok;
+            }
+        }
+#pragma unroll
+        for (int off = WARP_SIZE/2; off > 0; off /= 2) {
+            u |= __shfl_xor_sync(0xffffffff, u, off);
+        }
+        if (lane == 0) {
+            s_used = u;
+        }
     }
-    if (!any) {
+    __syncthreads();
+    if (s_used == 0) {
         return;
     }
 
@@ -222,9 +307,13 @@ static __global__ __launch_bounds__(TT_MOE_THREADS) void tt_moe_ffn_down(
     d_tile dd = {};
 
     for (int64_t kb = 0; kb < fb; kb++) {
+        // the tokens of a row of h are contiguous: the loop walks the tokens
+        // first so that the loads of a warp are contiguous (the rows of h are
+        // strided by t, walking the rows first would fetch 16 B sectors for
+        // 2 B of data when t = 8)
         for (int i = tid; i < t*QK_NVFP4; i += TT_MOE_THREADS) {
-            const int kk = i % QK_NVFP4;
-            const int tt = i / QK_NVFP4;
+            const int tt = i % t;
+            const int kk = i / t;
             sa[tt][kk] = he[(kb*QK_NVFP4 + kk)*t + tt];
         }
         __syncthreads();
@@ -324,7 +413,7 @@ static void tt_moe_ffn_launch(
 
     const int e_total = (int) e;
     const cudaStream_t stream = ctx.stream();
-    const dim3 grid_gu(ff / TT_MOE_ROWS, (unsigned) e);
+    const dim3 grid_gu(ff / TT_MOE_GU_ROWS, (unsigned) e);
     const dim3 grid_dn(d / TT_MOE_ROWS,  (unsigned) e);
     const dim3 grid_rd(d / 256, (unsigned) t);
     const dim3 block(TT_MOE_THREADS);

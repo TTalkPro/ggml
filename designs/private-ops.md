@@ -495,6 +495,27 @@ ggml_tt_moe_ffn(ctx, x, ids, wts, gate, up, down, scales, sh /*nullable*/, sh_ga
   顺序累加不同），远在 5e-4 之下。
 - **未做**：TMA / cp.async 流水；常驻 block；`d` / `ff` 非 256 倍数的形状（`supported` 直接拒）；linux01 验收。
 
+**K4 核重写（2026-12-17，linux01，v3 定稿）**
+
+- 动机：nsys 实测 fork 三核每层步 106 µs 对 upstream mmvq 28+47=75 µs（119 对 168 GB/s），sextant e2e base 84.83 vs tt 74.35
+  tok/s（慢 12%）。perf 用例（`test_tt_moe_ffn_perf`，d=2048 / ff=512 / E=256 / k=8 真实形状，`op_size` 覆写让权重每轮冷读、
+  每轮换 8 个专家，`GGML_TT_PERF_T` 只跑单档）：旧核 T=1 总 96.5 µs（gu 73.9 + down 16.7 + rd 1.3）、T=8 总 147.5 µs
+  （gu 88.9 + down 52.0 + rd 1.4）。
+- 定稿核 v3（相对 HEAD 的改动，gate_up 重写 + down 的 ids 扫描修）：
+  - gate_up 16 行/CTA（`TT_MOE_GU_ROWS=16`，grid = ff/16，block 128 = 4 warp）、4 warp 切分 contraction（kbw = db/4）。
+  - 每个 sub-block 独立累加器（dg/du 各 4 个）砍 acc 依赖链：T=1 95→80.7 µs（−14 µs，最有效的一刀）。
+  - 下一个 block 的 a_frag 软件预取（s=0 of kb+1）：再 −2.5 µs。
+  - **ids 扫描去运行时整除**：旧核里 `idx/k` 是运行时除法，T=8 时 64 次除法 × 128 线程 × ~7,900 个空 CTA ≈ 100+ µs
+    （证据：让全部 8,192 CTA 都干活时核达 234 GB/s，与 down 的 251 GB/s 相当）。改为只有 warp 0 扫描 ids
+    （tok/j 嵌套循环、无除法，`shfl_xor` 归约）→ shared 广播 s_used → `syncthreads`。gate_up 与 down 都改。
+    down 同修后 T=8 52→41.8 µs（T=1 16.7→20.8 轻微回归，疑似 PDL 计时含自旋，未再追）。
+  - x 直接从 global 读（`__floats2half2_rn`，T=1 时 tok 钳到 0），不经 shared；x 读实验证明不是 T=8 的瓶颈（去掉 x loads T=8 不变）。
+  - spg/spu[16][8][4] shared 部分和按 warp 序相加；求和次序变化仍在 NMSE ≤ 5e-4 容差内，T 不变性逐位用例过。
+- 排除项：16 行/CTA + 4 warp 切分本身（T=1 无提升，收益来自多累加器）；f16 累加器（无提升）；per-warp shared staging
+  （`sx[GU_WARPS][T_MAX][72]`，B fragment 改读 shared）：T=1 96.0 / T=8 182 µs，两项都回归，放弃。
+- 定稿读数（`test-backend-ops perf` 中位数，3 轮）：T=1 **82.5 µs**、T=8 **152.5 µs**（旧核 96.5 / 147.5）；
+  nsys 分解：T=1 gu 54.6 + down 20.8 + rd 1.3 ≈ 76.7 µs（旧 91.9）。17/17 正确性过。
+
 #### `tt_gdn_step`（K5：GDN 单步融合，T ≤ 8）
 
 ```
