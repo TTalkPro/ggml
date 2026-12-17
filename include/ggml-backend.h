@@ -506,6 +506,120 @@ extern "C" {
     GGML_API ggml_backend_buffer_t      ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size);
     GGML_API ggml_backend_buffer_type_t ggml_backend_cpu_buffer_type(void);
 
+    //
+    // Weight tier buffer type
+    //
+    // Registration-only allocator used by three-tier weight residency. Tier selection is done
+    // in tensor load order: if the bounded tier0 pool is full the tensor falls through to the
+    // bounded tier1 pool, and then to tier2. Tier2 only records disk metadata in B1; B2/B3 add
+    // prefetch/evict and the disk mapping/copy primitives.
+
+    enum ggml_weight_tier {
+        GGML_WEIGHT_TIER_0_VRAM = 0,
+        GGML_WEIGHT_TIER_1_HOST = 1,
+        GGML_WEIGHT_TIER_2_DISK = 2,
+    };
+
+    struct ggml_weight_tier_info {
+        enum ggml_weight_tier tier;
+        enum ggml_type        type;
+        // Offset relative to the start of the selected tier pool. For tier2 this is SIZE_MAX
+        // until the future disk layer maps GGUF/safetensors offsets into an address space.
+        size_t                tier_offset;
+        // Disk-relative offset supplied by the loader before registration.
+        size_t                disk_offset;
+        size_t                size;
+        int64_t               ne[GGML_MAX_DIMS];
+    };
+
+    struct ggml_weight_tier_params {
+        ggml_backend_buffer_type_t vram_buft; // backing buft for tier0; can be CPU in tests
+        ggml_backend_buffer_type_t host_buft; // backing buft for tier1; should be host/pinned
+        size_t                     vram_limit;
+        size_t                     host_limit;
+        // Bytes of vram_limit kept out of load-time tier0 admission and reserved for the
+        // runtime tier1/tier2 cache (B2). 0 keeps the B1 behavior where tier0 admission may
+        // consume the whole vram budget.
+        size_t                     cache_reserve;
+        // Optional B1 admission hook. B2/B3 callbacks should be added around these hooks.
+        void (*on_tensor_assigned)(const struct ggml_tensor * tensor,
+                                   const struct ggml_weight_tier_info * info, void * user_data);
+        void * user_data;
+    };
+
+    // The returned type owns an admission context and must remain valid for the lifetime of all
+    // tensors registered through it. It is intended for explicit weight registration, not the
+    // graph compute allocator.
+    GGML_API ggml_backend_buffer_type_t ggml_backend_weight_tier_buffer_type(
+        const struct ggml_weight_tier_params * params);
+
+    // Set the loader-known file offset before batch registration.
+    GGML_API bool ggml_backend_weight_tier_set_disk_offset(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor, size_t disk_offset);
+
+    // Register one tensor in load order. Tier0/tier1 tensors get a backing allocation; tier2 is
+    // metadata-only in B1. Returns GGML_STATUS_SUCCESS even for a tier2 tensor.
+    GGML_API enum ggml_status ggml_backend_weight_tier_register_tensor(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor, size_t disk_offset);
+
+    // Returns false if tensor was not registered with this buffer type.
+    GGML_API bool ggml_backend_weight_tier_get_info(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor,
+        struct ggml_weight_tier_info * info);
+
+    // B2/B3 runtime residency. Tier1/tier2 tensors keep an authoritative copy at their home
+    // tier (host pool / disk file); ensure_resident caches the tensor in the bounded tier0
+    // pool, evicting the least recently used cache entries when the pool is full. Eviction
+    // never writes back: weights are read-only after load, so dropping the pool copy is
+    // enough to "move" the tensor down to its home tier.
+
+    // Backing file for tier2. The whole file is mapped read-only once (mmap); copy-in reads
+    // tensor bytes from map + disk_offset so page faults stream from disk.
+    GGML_API bool ggml_backend_weight_tier_set_disk_path(
+        ggml_backend_buffer_type_t buft, const char * path);
+
+    // Make tensor usable for compute: tier0 tensors are permanent, tier1/tier2 tensors are
+    // copied into the bounded cache pool (evicting LRU entries as needed). On success the
+    // tensor data/buffer point into the pool; after eviction they are restored to their home
+    // tier (tier2 restores to NULL until the next ensure_resident). Returns FAILED if the
+    // tensor is not registered, the cache pool is missing/too small, or no disk file is set
+    // for a tier2 tensor.
+    GGML_API enum ggml_status ggml_backend_weight_tier_ensure_resident(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor);
+
+    // True for tier0 tensors and for tier1/tier2 tensors currently cached in the pool.
+    GGML_API bool ggml_backend_weight_tier_is_resident(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
+
+    // Drop the pool copy of a cached tensor (restore its home data/buffer). Returns false if
+    // the tensor is not registered or not cached (tier0 tensors cannot be evicted).
+    GGML_API bool ggml_backend_weight_tier_evict(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
+
+    struct ggml_weight_tier_stats {
+        size_t   vram_used;      // tier0 permanent + cache pool used bytes
+        size_t   vram_permanent; // tier0 tensors admitted at load time
+        size_t   cache_used;
+        size_t   cache_capacity;
+        size_t   vram_limit;
+        size_t   host_used;      // tier1 pool bytes (authoritative copy lives here)
+        size_t   host_limit;
+        size_t   disk_used;      // tier2 tensor bytes (authoritative copy lives on disk)
+        uint64_t cache_hits;
+        uint64_t cache_misses;
+        uint64_t evictions;
+        uint64_t disk_reads;     // copy-ins served from the tier2 mmap
+    };
+
+    GGML_API bool ggml_backend_weight_tier_get_stats(
+        ggml_backend_buffer_type_t buft, struct ggml_weight_tier_stats * stats);
+
+    // Release the cache pool, the disk mapping, and the admission context. Registered
+    // tensors must not be used afterwards; the caller-owned admission buffer (returned by
+    // alloc_buffer_n) stays the caller's responsibility and should be freed first.
+    GGML_API void ggml_backend_weight_tier_buffer_type_free(
+        ggml_backend_buffer_type_t buft);
+
 #ifdef  __cplusplus
 }
 #endif

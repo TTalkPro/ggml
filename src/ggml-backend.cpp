@@ -20,6 +20,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <cstdint>
+#include <list>
+#include <mutex>
+#include <map>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -27,6 +32,15 @@
 #ifdef __APPLE__
 #include <sys/types.h>
 #include <sys/sysctl.h>
+#endif
+
+// Weight tier disk layer (B3). mmap is used so tier2 copy-ins stream from disk via page
+// faults; Windows can fall back to plain file reads later if needed.
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 
@@ -3407,4 +3421,730 @@ static ggml_backend_buffer_type_t ggml_backend_cpu_buffer_from_ptr_type(void) {
 ggml_backend_buffer_t ggml_backend_cpu_buffer_from_ptr(void * ptr, size_t size) {
     GGML_ASSERT((uintptr_t)ptr % TENSOR_ALIGNMENT == 0 && "buffer pointer must be aligned");
     return ggml_backend_buffer_init(ggml_backend_cpu_buffer_from_ptr_type(), ggml_backend_cpu_buffer_from_ptr_i, ptr, size);
+}
+
+// Weight tier buffer type (S-71 B1)
+//
+// This type tracks tensor admission for three-tier weight residency. It deliberately does not
+// plug into the dynamic graph allocator: weights are registered explicitly (or with
+// alloc_buffer_n), while compute buffers remain allocated with the backend's normal buft.
+//
+// B1 only performs admission accounting. Tier0 and tier1 use their configured backing bufts so
+// that tensors are valid after registration; tier2 is metadata-only until the B3 disk layer
+// supplies mmap and copy-in primitives. The callback below is the load-time hook around which
+// B2 can add prefetch/evict state and instrumentation.
+
+struct ggml_weight_tier_context {
+    std::mutex mutex;
+    ggml_backend_buffer_type_t vram_buft = NULL;
+    ggml_backend_buffer_type_t host_buft = NULL;
+    size_t vram_limit = 0;
+    size_t host_limit = 0;
+    size_t cache_reserve = 0;
+    size_t vram_used = 0;
+    size_t host_used = 0;
+    size_t disk_used = 0;
+
+    void (*on_tensor_assigned)(const struct ggml_tensor * tensor,
+                               const struct ggml_weight_tier_info * info, void * user_data) = NULL;
+    void * user_data = NULL;
+
+    std::unordered_map<const struct ggml_tensor *, size_t> pending_disk_offsets;
+    std::unordered_map<const struct ggml_tensor *, struct ggml_weight_tier_info> infos;
+
+    // B2 runtime cache in a single bounded pool carved out of vram_limit (below any
+    // cache_reserve). Entries live in an LRU list (front = most recently used) and occupy
+    // contiguous pool ranges tracked in by_offset for first-fit allocation.
+    struct cache_entry {
+        struct ggml_tensor * tensor;
+        size_t offset;
+        size_t size;        // pool bytes occupied (padded alloc size)
+        void * home_data;   // tier1: host pool pointer; tier2: NULL
+        ggml_backend_buffer_t home_buffer; // tier1: host backing buffer; tier2: NULL
+    };
+    ggml_backend_buffer_t cache_buffer = NULL;
+    char * cache_base = NULL;
+    size_t cache_capacity = 0;
+    size_t cache_used = 0;
+    std::list<cache_entry> lru;
+    std::map<size_t, std::list<cache_entry>::iterator> by_offset;
+    std::unordered_map<const struct ggml_tensor *, std::list<cache_entry>::iterator> resident;
+
+    uint64_t cache_hits = 0;
+    uint64_t cache_misses = 0;
+    uint64_t evictions = 0;
+    uint64_t disk_reads = 0;
+
+    // B3 disk layer: one read-only mapping of the backing file. Copy-in reads
+    // map + disk_offset, so page faults stream tensor bytes from disk.
+    std::string disk_path;
+    int disk_fd = -1;
+    void * disk_map = NULL;
+    size_t disk_map_size = 0;
+};
+
+static struct ggml_weight_tier_context * ggml_backend_weight_tier_context(
+        ggml_backend_buffer_type_t buft) {
+    GGML_ASSERT(buft != NULL);
+    return (struct ggml_weight_tier_context *)buft->context;
+}
+
+static const char * ggml_backend_weight_tier_get_name(ggml_backend_buffer_type_t buft) {
+    return "WEIGHT_TIER";
+
+    GGML_UNUSED(buft);
+}
+
+static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer(
+        ggml_backend_buffer_type_t buft, size_t size) {
+    // Single-buffer allocation has no per-tensor admission information. Callers must use
+    // ggml_backend_weight_tier_register_tensor or ggml_backend_buft_alloc_buffer_n.
+    if (size != 0) {
+        GGML_LOG_ERROR("%s: size %zu requires tensor registration\n", __func__, size);
+        return NULL;
+    }
+    return ggml_backend_buffer_init(buft, {}, NULL, 0);
+
+    GGML_UNUSED(buft);
+}
+
+static size_t ggml_backend_weight_tier_get_alignment(ggml_backend_buffer_type_t buft) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    if (ctx->vram_buft != NULL) {
+        return ggml_backend_buft_get_alignment(ctx->vram_buft);
+    }
+    if (ctx->host_buft != NULL) {
+        return ggml_backend_buft_get_alignment(ctx->host_buft);
+    }
+    return TENSOR_ALIGNMENT;
+}
+
+static size_t ggml_backend_weight_tier_padded_size(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor) {
+    ggml_backend_buffer_type_t backing = buft != NULL ? buft : ggml_backend_cpu_buffer_type();
+    const size_t alignment = ggml_backend_buft_get_alignment(backing);
+    return GGML_PAD(ggml_backend_buft_get_alloc_size(backing, tensor), alignment);
+}
+
+static void ggml_backend_weight_tier_fill_info(
+        struct ggml_weight_tier_info * info, const struct ggml_tensor * tensor,
+        enum ggml_weight_tier tier, size_t tier_offset, size_t disk_offset, size_t size) {
+    *info = {};
+    info->tier = tier;
+    info->type = tensor->type;
+    info->tier_offset = tier_offset;
+    info->disk_offset = disk_offset;
+    info->size = size;
+    for (int i = 0; i < GGML_MAX_DIMS; ++i) {
+        info->ne[i] = tensor->ne[i];
+    }
+}
+
+static bool ggml_backend_weight_tier_insert_info(
+        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor,
+        const struct ggml_weight_tier_info * info) {
+    if (ctx->infos.find(tensor) != ctx->infos.end()) {
+        return false;
+    }
+    ctx->infos.emplace(tensor, *info);
+    return true;
+}
+
+static size_t ggml_backend_weight_tier_vram_budget(
+        const struct ggml_weight_tier_context * ctx) {
+    // Load-time tier0 admission must leave the B2 cache reserve untouched; otherwise the
+    // runtime cache pool would have no room and tier1/tier2 tensors could never be pulled in.
+    return ctx->vram_limit > ctx->cache_reserve ? ctx->vram_limit - ctx->cache_reserve : 0;
+}
+
+static void ggml_backend_weight_tier_notify(
+        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor,
+        const struct ggml_weight_tier_info * info) {
+    if (ctx->on_tensor_assigned != NULL) {
+        ctx->on_tensor_assigned(tensor, info, ctx->user_data);
+    }
+}
+
+// B2 runtime cache. All helpers below assume ctx->mutex is held.
+
+static bool ggml_backend_weight_tier_cache_alloc(
+        struct ggml_weight_tier_context * ctx, size_t size, size_t * offset) {
+    // First fit in the gaps between the resident ranges. Entries are cached weights with
+    // roughly uniform sizes (per-block DiT/LLM weights), so fragmentation stays bounded.
+    size_t prev_end = 0;
+    for (const auto & entry : ctx->by_offset) {
+        if (entry.first >= prev_end + size) {
+            *offset = prev_end;
+            return true;
+        }
+        prev_end = entry.first + entry.second->size;
+    }
+    if (ctx->cache_capacity >= prev_end + size) {
+        *offset = prev_end;
+        return true;
+    }
+    return false;
+}
+
+static void ggml_backend_weight_tier_drop_entry(
+        struct ggml_weight_tier_context * ctx, std::list<struct ggml_weight_tier_context::cache_entry>::iterator it) {
+    // No write-back: weights are read-only after load, so the home-tier copy (host pool or
+    // disk) stays authoritative. Eviction is just dropping the pool copy.
+    struct ggml_tensor * tensor = it->tensor;
+    tensor->data = it->home_data;
+    tensor->buffer = it->home_buffer;
+    ctx->cache_used -= it->size;
+    ctx->by_offset.erase(it->offset);
+    ctx->resident.erase(tensor);
+    ctx->lru.erase(it);
+    ctx->evictions++;
+}
+
+static bool ggml_backend_weight_tier_ensure_pool(
+        struct ggml_weight_tier_context * ctx, size_t size) {
+    if (ctx->cache_buffer != NULL) {
+        if (ctx->cache_capacity >= size) {
+            return true;
+        }
+        GGML_LOG_ERROR("%s: cache pool (%zu bytes) is smaller than the %zu bytes needed\n",
+            __func__, ctx->cache_capacity, size);
+        return false;
+    }
+    // The pool is everything admission did not consume, i.e. at least cache_reserve.
+    const size_t capacity = ctx->vram_limit - ctx->vram_used;
+    if (capacity < size) {
+        GGML_LOG_ERROR("%s: no cache capacity for %zu bytes (vram_limit %zu, tier0 %zu bytes)\n",
+            __func__, size, ctx->vram_limit, ctx->vram_used);
+        return false;
+    }
+    ctx->cache_buffer = ggml_backend_buft_alloc_buffer(ctx->vram_buft, capacity);
+    if (ctx->cache_buffer == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate weight cache pool of %zu bytes\n",
+            __func__, capacity);
+        return false;
+    }
+    ctx->cache_base = (char *)ggml_backend_buffer_get_base(ctx->cache_buffer);
+    ctx->cache_capacity = capacity;
+    return true;
+}
+
+static enum ggml_status ggml_backend_weight_tier_copy_in(
+        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor,
+        const struct ggml_weight_tier_info * info, size_t offset) {
+    const void * src = NULL;
+    if (info->tier == GGML_WEIGHT_TIER_1_HOST) {
+        src = tensor->data; // home copy in the host pool, still intact here
+    } else {
+        if (ctx->disk_map == NULL) {
+            GGML_LOG_ERROR("%s: tensor %s is tier2 but no disk file was set\n",
+                __func__, tensor->name);
+            return GGML_STATUS_FAILED;
+        }
+        if (info->disk_offset > ctx->disk_map_size ||
+            ggml_nbytes(tensor) > ctx->disk_map_size - info->disk_offset) {
+            GGML_LOG_ERROR("%s: tensor %s disk range [%zu, %zu) exceeds mapped file (%zu bytes)\n",
+                __func__, tensor->name, info->disk_offset,
+                info->disk_offset + ggml_nbytes(tensor), ctx->disk_map_size);
+            return GGML_STATUS_FAILED;
+        }
+        src = (const char *)ctx->disk_map + info->disk_offset;
+        ctx->disk_reads++;
+    }
+
+    // Copy through the real tensor so the backing backend dispatches the copy (CUDA H2D).
+    struct ggml_tensor tmp = *tensor;
+    tmp.buffer = ctx->cache_buffer;
+    tmp.data = ctx->cache_base + offset;
+    tmp.view_src = NULL;
+    ggml_backend_tensor_set(&tmp, src, 0, ggml_nbytes(tensor));
+    return GGML_STATUS_SUCCESS;
+}
+
+static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+
+    if (n_tensors < 0 || (n_tensors > 0 && tensors == NULL)) {
+        GGML_LOG_ERROR("%s: invalid tensor list\n", __func__);
+        return NULL;
+    }
+    if ((ctx->vram_limit > 0 && ctx->vram_buft == NULL) ||
+        (ctx->host_limit > 0 && ctx->host_buft == NULL)) {
+        GGML_LOG_ERROR("%s: missing backing buffer type for a bounded tier\n", __func__);
+        return NULL;
+    }
+
+    struct admission {
+        struct ggml_tensor * tensor;
+        enum ggml_weight_tier tier;
+        size_t size;
+        size_t disk_offset;
+    };
+
+    std::vector<struct admission> admissions;
+    admissions.reserve(n_tensors);
+    size_t vram_size = 0;
+    size_t host_size = 0;
+    size_t disk_size = 0;
+
+    for (int i = 0; i < n_tensors; i++) {
+        struct ggml_tensor * tensor = tensors[i];
+        if (tensor == NULL || tensor->data != NULL || tensor->view_src != NULL ||
+            tensor->buffer != NULL) {
+            GGML_LOG_ERROR("%s: tensor %d is invalid or already initialized\n", __func__, i);
+            return NULL;
+        }
+        if (ctx->infos.find(tensor) != ctx->infos.end()) {
+            GGML_LOG_ERROR("%s: tensor %s is already registered\n", __func__, tensor->name);
+            return NULL;
+        }
+
+        const size_t vram_tensor_size = ggml_backend_weight_tier_padded_size(ctx->vram_buft, tensor);
+        const size_t host_tensor_size = ggml_backend_weight_tier_padded_size(ctx->host_buft, tensor);
+        if (ctx->vram_used + vram_size + vram_tensor_size <=
+                ggml_backend_weight_tier_vram_budget(ctx)) {
+            vram_size += vram_tensor_size;
+            admissions.push_back({ tensor, GGML_WEIGHT_TIER_0_VRAM, vram_tensor_size, SIZE_MAX });
+        } else if (ctx->host_used + host_size + host_tensor_size <= ctx->host_limit) {
+            host_size += host_tensor_size;
+            admissions.push_back({ tensor, GGML_WEIGHT_TIER_1_HOST, host_tensor_size, SIZE_MAX });
+        } else {
+            disk_size += ggml_nbytes(tensor);
+            admissions.push_back({ tensor, GGML_WEIGHT_TIER_2_DISK, ggml_nbytes(tensor), SIZE_MAX });
+        }
+    }
+
+    for (struct admission & admission : admissions) {
+        auto it = ctx->pending_disk_offsets.find(admission.tensor);
+        if (it != ctx->pending_disk_offsets.end()) {
+            admission.disk_offset = it->second;
+        }
+    }
+
+    ggml_backend_buffer_t vram_buffer = NULL;
+    ggml_backend_buffer_t host_buffer = NULL;
+    if (vram_size > 0) {
+        vram_buffer = ggml_backend_buft_alloc_buffer(ctx->vram_buft, vram_size);
+        if (vram_buffer == NULL) {
+            GGML_LOG_ERROR("%s: failed to allocate tier0 pool of %zu bytes\n", __func__, vram_size);
+            return NULL;
+        }
+    }
+    if (host_size > 0) {
+        host_buffer = ggml_backend_buft_alloc_buffer(ctx->host_buft, host_size);
+        if (host_buffer == NULL) {
+            GGML_LOG_ERROR("%s: failed to allocate tier1 pool of %zu bytes\n", __func__, host_size);
+            if (vram_buffer != NULL) {
+                ggml_backend_buffer_free(vram_buffer);
+            }
+            return NULL;
+        }
+    }
+
+    struct ggml_tallocr vram_alloc;
+    struct ggml_tallocr host_alloc;
+    if (vram_buffer != NULL) {
+        vram_alloc = ggml_tallocr_new(vram_buffer);
+    }
+    if (host_buffer != NULL) {
+        host_alloc = ggml_tallocr_new(host_buffer);
+    }
+
+    std::vector<struct ggml_weight_tier_info> infos;
+    infos.reserve(admissions.size());
+    bool failed = false;
+    for (struct admission & admission : admissions) {
+        struct ggml_weight_tier_info info = {};
+        if (admission.tier == GGML_WEIGHT_TIER_0_VRAM) {
+            enum ggml_status status = ggml_tallocr_alloc(&vram_alloc, admission.tensor);
+            if (status != GGML_STATUS_SUCCESS) {
+                GGML_LOG_ERROR("%s: failed to allocate tier0 tensor %s\n", __func__, admission.tensor->name);
+                failed = true;
+                break;
+            }
+            void * base = ggml_backend_buffer_get_base(vram_buffer);
+            const size_t tier_offset = (char *)admission.tensor->data - (char *)base;
+            ggml_backend_weight_tier_fill_info(&info, admission.tensor, admission.tier,
+                                               tier_offset, admission.disk_offset, admission.size);
+        } else if (admission.tier == GGML_WEIGHT_TIER_1_HOST) {
+            enum ggml_status status = ggml_tallocr_alloc(&host_alloc, admission.tensor);
+            if (status != GGML_STATUS_SUCCESS) {
+                GGML_LOG_ERROR("%s: failed to allocate tier1 tensor %s\n", __func__, admission.tensor->name);
+                failed = true;
+                break;
+            }
+            void * base = ggml_backend_buffer_get_base(host_buffer);
+            const size_t tier_offset = (char *)admission.tensor->data - (char *)base;
+            ggml_backend_weight_tier_fill_info(&info, admission.tensor, admission.tier,
+                                               tier_offset, admission.disk_offset, admission.size);
+        } else {
+            ggml_backend_weight_tier_fill_info(&info, admission.tensor, admission.tier,
+                                               SIZE_MAX, admission.disk_offset, admission.size);
+        }
+        infos.push_back(info);
+    }
+
+    if (failed) {
+        if (vram_buffer != NULL) {
+            ggml_backend_buffer_free(vram_buffer);
+        }
+        if (host_buffer != NULL) {
+            ggml_backend_buffer_free(host_buffer);
+        }
+        return NULL;
+    }
+
+    for (size_t i = 0; i < infos.size(); i++) {
+        struct ggml_tensor * tensor = admissions[i].tensor;
+        if (!ggml_backend_weight_tier_insert_info(ctx, tensor, &infos[i])) {
+            GGML_LOG_ERROR("%s: duplicate registration for tensor %s\n", __func__, tensor->name);
+            continue;
+        }
+        ctx->pending_disk_offsets.erase(tensor);
+        ggml_backend_weight_tier_notify(ctx, tensor, &infos[i]);
+    }
+    ctx->vram_used += vram_size;
+    ctx->host_used += host_size;
+    ctx->disk_used += disk_size;
+    GGML_LOG_INFO("%s: admitted %d tensors (vram %zu/%zu, host %zu/%zu, disk %zu bytes)\n",
+        __func__, n_tensors, ctx->vram_used, ctx->vram_limit, ctx->host_used,
+        ctx->host_limit, disk_size);
+
+    ggml_backend_buffer_t buffers[2] = { vram_buffer, host_buffer };
+    int n_buffers = (vram_buffer != NULL) + (host_buffer != NULL);
+    if (n_buffers == 1) {
+        return buffers[0];
+    }
+    if (n_buffers == 2) {
+        return ggml_backend_multi_buffer_alloc_buffer(buffers, n_buffers);
+    }
+    return ggml_backend_buffer_init(buft, {}, NULL, 0);
+}
+
+static bool ggml_backend_weight_tier_is_host(ggml_backend_buffer_type_t buft) {
+    return false;
+
+    GGML_UNUSED(buft);
+}
+
+ggml_backend_buffer_type_t ggml_backend_weight_tier_buffer_type(
+        const struct ggml_weight_tier_params * params) {
+    if (params == NULL || (params->vram_limit > 0 && params->vram_buft == NULL) ||
+        (params->host_limit > 0 && params->host_buft == NULL)) {
+        GGML_LOG_ERROR("%s: invalid weight tier parameters\n", __func__);
+        return NULL;
+    }
+
+    auto * context = new ggml_weight_tier_context();
+    context->vram_buft = params->vram_buft;
+    context->host_buft = params->host_buft;
+    context->vram_limit = params->vram_limit;
+    context->host_limit = params->host_limit;
+    context->cache_reserve = params->cache_reserve;
+    context->on_tensor_assigned = params->on_tensor_assigned;
+    context->user_data = params->user_data;
+
+    auto * buft = new ggml_backend_buffer_type();
+    *buft = {
+        /* .iface   = */ {
+            /* .get_name            = */ ggml_backend_weight_tier_get_name,
+            /* .alloc_buffer        = */ ggml_backend_weight_tier_alloc_buffer,
+            /* .alloc_buffer_n      = */ ggml_backend_weight_tier_alloc_buffer_n,
+            /* .get_alignment       = */ ggml_backend_weight_tier_get_alignment,
+            /* .get_max_size        = */ NULL, // overflow falls to the next tier
+            /* .get_alloc_size      = */ NULL, // defaults to ggml_nbytes
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_weight_tier_is_host,
+        },
+        /* .device  = */ params->vram_buft != NULL ? params->vram_buft->device : NULL,
+        /* .context = */ context,
+    };
+    return buft;
+}
+
+bool ggml_backend_weight_tier_set_disk_offset(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor, size_t disk_offset) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->infos.find(tensor) != ctx->infos.end()) {
+        return false;
+    }
+    ctx->pending_disk_offsets[tensor] = disk_offset;
+    return true;
+}
+
+enum ggml_status ggml_backend_weight_tier_register_tensor(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor, size_t disk_offset) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+
+    if (tensor == NULL || tensor->data != NULL || tensor->view_src != NULL ||
+        tensor->buffer != NULL) {
+        GGML_LOG_ERROR("%s: tensor is invalid or already initialized\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
+    if (ctx->infos.find(tensor) != ctx->infos.end()) {
+        GGML_LOG_ERROR("%s: tensor %s is already registered\n", __func__, tensor->name);
+        return GGML_STATUS_FAILED;
+    }
+
+    const size_t vram_tensor_size = ggml_backend_weight_tier_padded_size(ctx->vram_buft, tensor);
+    const size_t host_tensor_size = ggml_backend_weight_tier_padded_size(ctx->host_buft, tensor);
+
+    enum ggml_weight_tier tier;
+    ggml_backend_buffer_type_t backing_buft = NULL;
+    ggml_backend_buffer_t backing = NULL;
+    size_t backing_size = 0;
+    if (ctx->vram_used + vram_tensor_size <= ggml_backend_weight_tier_vram_budget(ctx)) {
+        tier = GGML_WEIGHT_TIER_0_VRAM;
+        backing_buft = ctx->vram_buft;
+        backing_size = vram_tensor_size;
+    } else if (ctx->host_used + host_tensor_size <= ctx->host_limit) {
+        tier = GGML_WEIGHT_TIER_1_HOST;
+        backing_buft = ctx->host_buft;
+        backing_size = host_tensor_size;
+    } else {
+        tier = GGML_WEIGHT_TIER_2_DISK;
+        ctx->disk_used += ggml_nbytes(tensor);
+    }
+
+    struct ggml_weight_tier_info info = {};
+    if (tier != GGML_WEIGHT_TIER_2_DISK) {
+        backing = ggml_backend_buft_alloc_buffer(backing_buft, backing_size);
+        if (backing == NULL) {
+            GGML_LOG_ERROR("%s: failed to allocate tier backing buffer of %zu bytes\n",
+                __func__, backing_size);
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+        struct ggml_tallocr alloc = ggml_tallocr_new(backing);
+        enum ggml_status status = ggml_tallocr_alloc(&alloc, tensor);
+        if (status != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(backing);
+            return status;
+        }
+        void * base = ggml_backend_buffer_get_base(backing);
+        const size_t tier_offset = (char *)tensor->data - (char *)base;
+        ggml_backend_weight_tier_fill_info(&info, tensor, tier, tier_offset,
+                                           disk_offset, backing_size);
+        ctx->infos.emplace(tensor, info);
+        if (tier == GGML_WEIGHT_TIER_0_VRAM) {
+            ctx->vram_used += backing_size;
+        } else {
+            ctx->host_used += backing_size;
+        }
+        ggml_backend_weight_tier_notify(ctx, tensor, &info);
+        return GGML_STATUS_SUCCESS;
+    }
+
+    ggml_backend_weight_tier_fill_info(&info, tensor, tier, SIZE_MAX, disk_offset,
+                                       ggml_nbytes(tensor));
+    ctx->infos.emplace(tensor, info);
+    ggml_backend_weight_tier_notify(ctx, tensor, &info);
+    return GGML_STATUS_SUCCESS;
+}
+
+bool ggml_backend_weight_tier_get_info(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor,
+        struct ggml_weight_tier_info * info) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    auto it = ctx->infos.find(tensor);
+    if (it == ctx->infos.end() || info == NULL) {
+        return false;
+    }
+    *info = it->second;
+    return true;
+}
+
+bool ggml_backend_weight_tier_set_disk_path(
+        ggml_backend_buffer_type_t buft, const char * path) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+
+    if (path == NULL || path[0] == '\0') {
+        GGML_LOG_ERROR("%s: empty disk path\n", __func__);
+        return false;
+    }
+
+#ifdef _WIN32
+    GGML_UNUSED(ctx);
+    GGML_LOG_ERROR("%s: tier2 mmap is not supported on Windows yet\n", __func__);
+    return false;
+#else
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        GGML_LOG_ERROR("%s: failed to open '%s'\n", __func__, path);
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        GGML_LOG_ERROR("%s: '%s' is not a readable regular file\n", __func__, path);
+        close(fd);
+        return false;
+    }
+    void * map = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (map == MAP_FAILED) {
+        GGML_LOG_ERROR("%s: failed to mmap '%s' (%zu bytes)\n", __func__, path,
+            (size_t)st.st_size);
+        close(fd);
+        return false;
+    }
+#ifdef MADV_RANDOM
+    // Tensor reads are random relative to the file; readahead would waste page cache.
+    madvise(map, st.st_size, MADV_RANDOM);
+#endif
+
+    if (ctx->disk_map != NULL) {
+        munmap(ctx->disk_map, ctx->disk_map_size);
+    }
+    if (ctx->disk_fd >= 0) {
+        close(ctx->disk_fd);
+    }
+    ctx->disk_fd = fd;
+    ctx->disk_map = map;
+    ctx->disk_map_size = (size_t)st.st_size;
+    ctx->disk_path = path;
+    GGML_LOG_INFO("%s: tier2 disk layer mapped '%s' (%zu bytes)\n",
+        __func__, path, ctx->disk_map_size);
+    return true;
+#endif
+}
+
+enum ggml_status ggml_backend_weight_tier_ensure_resident(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+
+    if (tensor == NULL) {
+        return GGML_STATUS_FAILED;
+    }
+    auto info_it = ctx->infos.find(tensor);
+    if (info_it == ctx->infos.end()) {
+        GGML_LOG_ERROR("%s: tensor %s was not registered\n", __func__, tensor->name);
+        return GGML_STATUS_FAILED;
+    }
+    const struct ggml_weight_tier_info & info = info_it->second;
+    if (info.tier == GGML_WEIGHT_TIER_0_VRAM) {
+        return GGML_STATUS_SUCCESS; // permanent tier0 resident, nothing to do
+    }
+
+    auto rit = ctx->resident.find(tensor);
+    if (rit != ctx->resident.end()) {
+        ctx->lru.splice(ctx->lru.begin(), ctx->lru, rit->second);
+        ctx->cache_hits++;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    const size_t slot = info.size; // padded slot for tier1, exact bytes for tier2
+    if (!ggml_backend_weight_tier_ensure_pool(ctx, slot)) {
+        return GGML_STATUS_ALLOC_FAILED;
+    }
+
+    size_t offset = 0;
+    while (!ggml_backend_weight_tier_cache_alloc(ctx, slot, &offset)) {
+        if (ctx->lru.empty()) {
+            GGML_LOG_ERROR("%s: cache pool (%zu bytes) cannot fit %s (%zu bytes)\n",
+                __func__, ctx->cache_capacity, tensor->name, slot);
+            return GGML_STATUS_ALLOC_FAILED;
+        }
+        ggml_backend_weight_tier_drop_entry(ctx, std::prev(ctx->lru.end()));
+    }
+
+    // Capture the home pointers before they are replaced by the pool copy.
+    const void * home_data = info.tier == GGML_WEIGHT_TIER_1_HOST ? tensor->data : NULL;
+    ggml_backend_buffer_t home_buffer = info.tier == GGML_WEIGHT_TIER_1_HOST ?
+        tensor->buffer : NULL;
+
+    enum ggml_status status = ggml_backend_weight_tier_copy_in(ctx, tensor, &info, offset);
+    if (status != GGML_STATUS_SUCCESS) {
+        return status;
+    }
+
+    tensor->data = ctx->cache_base + offset;
+    tensor->buffer = ctx->cache_buffer;
+
+    struct ggml_weight_tier_context::cache_entry entry = {
+        /* .tensor      = */ tensor,
+        /* .offset      = */ offset,
+        /* .size        = */ slot,
+        /* .home_data   = */ const_cast<void *>(home_data),
+        /* .home_buffer = */ home_buffer,
+    };
+    ctx->lru.push_front(entry);
+    ctx->resident[tensor] = ctx->lru.begin();
+    ctx->by_offset[offset] = ctx->lru.begin();
+    ctx->cache_used += slot;
+    ctx->cache_misses++;
+    GGML_LOG_DEBUG("%s: cached %s (tier %d, %zu bytes at pool offset %zu)\n",
+        __func__, tensor->name, (int)info.tier, slot, offset);
+    return GGML_STATUS_SUCCESS;
+}
+
+bool ggml_backend_weight_tier_is_resident(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    auto it = ctx->infos.find(tensor);
+    if (it == ctx->infos.end()) {
+        return false;
+    }
+    if (it->second.tier == GGML_WEIGHT_TIER_0_VRAM) {
+        return true;
+    }
+    return ctx->resident.find(tensor) != ctx->resident.end();
+}
+
+bool ggml_backend_weight_tier_evict(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    auto rit = ctx->resident.find(tensor);
+    if (rit == ctx->resident.end()) {
+        return false;
+    }
+    ggml_backend_weight_tier_drop_entry(ctx, rit->second);
+    return true;
+}
+
+bool ggml_backend_weight_tier_get_stats(
+        ggml_backend_buffer_type_t buft, struct ggml_weight_tier_stats * stats) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (stats == NULL) {
+        return false;
+    }
+    *stats = {};
+    stats->vram_used      = ctx->vram_used + ctx->cache_used;
+    stats->vram_permanent = ctx->vram_used;
+    stats->cache_used     = ctx->cache_used;
+    stats->cache_capacity = ctx->cache_capacity;
+    stats->vram_limit     = ctx->vram_limit;
+    stats->host_used      = ctx->host_used;
+    stats->host_limit     = ctx->host_limit;
+    stats->disk_used      = ctx->disk_used;
+    stats->cache_hits     = ctx->cache_hits;
+    stats->cache_misses   = ctx->cache_misses;
+    stats->evictions      = ctx->evictions;
+    stats->disk_reads     = ctx->disk_reads;
+    return true;
+}
+
+void ggml_backend_weight_tier_buffer_type_free(
+        ggml_backend_buffer_type_t buft) {
+    if (buft == NULL) {
+        return;
+    }
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    if (ctx->cache_buffer != NULL) {
+        ggml_backend_buffer_free(ctx->cache_buffer);
+    }
+    if (ctx->disk_map != NULL) {
+        munmap(ctx->disk_map, ctx->disk_map_size);
+    }
+    if (ctx->disk_fd >= 0) {
+        close(ctx->disk_fd);
+    }
+    delete ctx;
+    delete buft;
 }
