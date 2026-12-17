@@ -6,6 +6,10 @@
 // whether a mat-vec node can use the fused MMVQ path
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
 
+// Keelson S-65: 逐 fusion 开关 —— GGML_CUDA_FUSE_OFF=<名字,...> 里点名的 fusion 全部不 fuse(定位跨跑分岔用)。
+//   名字见 fusion.cu 里各个 ggml_cuda_try_fuse_* 的键(用 ggml_cuda_fuse_off("名字") 查)。
+bool ggml_cuda_fuse_off(const char * name);
+
 // try and fuse nodes starting at node i and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 

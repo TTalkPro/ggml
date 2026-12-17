@@ -589,3 +589,27 @@ ggml_tt_qsa_attn(ctx, q [hd,n_head,T], k [hd,n_kv_head,n_kv], v [..], picks [n_p
 `test-backend-ops -o CUSTOM`（含全部 `tt_*` 用例与 `test_internal_saxpy`）+ `MUL_MAT_ID`、`GATED_DELTA_NET`、`FLASH_ATTN_EXT`、`TOP_K`、`TOP_K_MASK`、`LIGHTNING_INDEXER`；
 检查上游这批有没有与 `tt_*` 同语义的新算子（尤其 GDN 融合、MoE FFN 融合）——有就改用上游的、私有的标废弃。
 
+#### S-69 跨跑分岔收口（2026-12-17，两处确定性修复）
+
+1. **`top-k.cu`：radix top-k 输出确定化**。上游 `f22fc6a2` 只把并列确定化落到 Metal / ROCm，CUDA 的
+   `top_k_radix_gather` 用 `atomicAdd` 放「大于阈值」的元素 ⇒ 集合相同、排列随调度变化；上游
+   `test-backend-ops` 的确定性检查只比集合（`same_output` 里 `std::sort`）所以不报。修法：
+   新增 `top_k_sort_key`（64 位键 = `(~top_k_float_to_ordered(v))<<32 | col`，升序排序 = 值降序、并列取列
+   升序，与 CPU 参照一致）+ `top_k_radix_sort`（shared memory bitonic，`k_pad*8 ≤ 48KB`；PDL 约定：
+   开头 `ggml_cuda_pdl_sync()`、指针 `GGML_CUDA_RESTRICT`）+ `top_k_radix_sort_rank`（`k>4096` 的
+   O(k²) rank 兜底）；gather 改写新 pool 缓冲 `gathered` 再排序写 dst。
+   验证：独立复现程序（ncols 24k/50k、k=16、并列 ndist 20/100）修前三组全「否」，修后全过；
+   `test-backend-ops -b CUDA0 -o TOP_K` 534/534。
+2. **`fusion.cu`：`gdn_cache` 融合的 pending 行 store 缺省停用**。`ggml_cuda_try_gdn_cache_fusion` 把
+   k/v/g/beta 进 pending 行的 4 条 cpy 融进 GDN 核，但 pending 行是**同缓冲读改写**：核内回放读
+   `[0, n_rep)` 行，store 写 `[0, len)` 行，同址且跨 CTA 无同步（不同 v 头共享 k 头、同头不同列块互读
+   互写）⇒ `n_rep>0` 的窗调度相关地读到旧值或新值 = sextant 块草稿跨跑分岔的残余根因
+   （`GGML_CUDA_FUSE_OFF=gdn_cache` 三跑即一致、PDL=0 仍分岔 ⇒ 与 PDL 无关）。不融合时这 4 条 cpy
+   是 GDN 之后的独立核，流序保证先读后写。缺省改为不融合；`GGML_CUDA_FUSE_GDN_STORES=1` 显式
+   opt-in 仅供无待定回放场景做性能对照。state 写 cache（同线程先读后写、分片互不重叠，MMA 核同）
+   保留融合。
+   验证（sextant smoke5 P=chat N=96，`/tmp/s65/fb.sh` 三跑逐位）：默认 fusion 修前「否 ✗ 首差 15」；
+   只停 store 融合（`GGML_CUDA_FUSE_OFF=gdn_cache_in`）「是 ✓」；改为缺省后默认配置「是 ✓」。
+3. 随本轮的调试设施：`GGML_CUDA_FUSE_OFF=<名字,...>` 逐 fusion 开关（`ggml_cuda_fuse_off`）与
+   `GGML_CUDA_FUSE_DEBUG=1` 命中追踪（`ggml_cuda_fuse_hit`，按图构建记）。
+

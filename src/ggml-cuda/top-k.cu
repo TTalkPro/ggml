@@ -88,6 +88,108 @@ static __device__ __forceinline__ uint32_t top_k_float_to_ordered(float value) {
     return bits ^ mask;
 }
 
+// tt (S-69): the radix gather writes the elements above the threshold with an atomic counter,
+// so their order depends on the thread schedule. The set of the selected columns is stable,
+// but the order is not: the same input gives a different order on different runs. The
+// consumers that sum over the picked elements (the DFlash2 selector sums the candidates in
+// the order of the picks) then get a different result, which flips the near-tie candidates
+// and the drafted tokens.
+//
+// The kernels below put the k selected columns of a row in a fixed order: by value
+// descending, ties by column ascending. The order matches the CPU reference (which sorts
+// by value descending), so the two backends agree on the order as well.
+static __device__ __forceinline__ uint64_t top_k_sort_key(float value, int col) {
+    const uint32_t u = top_k_float_to_ordered(value);
+    // the complement of the ordered key reverses the order, the column breaks the ties
+    return ((uint64_t) (~u) << 32) | (uint64_t) (uint32_t) col;
+}
+
+// bitonic sort of the k selected columns of a row, one block per row
+static __global__ void top_k_radix_sort(
+        const float * src,
+        const int   * idx,
+        int         * dst,
+        int ncols,
+        int k,
+        int k_pad) {
+    extern __shared__ uint64_t sh[];
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * GGML_CUDA_RESTRICT src_r = src;
+    const int   * GGML_CUDA_RESTRICT idx_r = idx;
+    int         * GGML_CUDA_RESTRICT dst_r = dst;
+
+    ggml_cuda_pdl_sync();
+
+    for (int i = tid; i < k_pad; i += blockDim.x) {
+        uint64_t key = UINT64_MAX;
+        if (i < k) {
+            const int col = idx_r[(size_t) row*k + i];
+            key = top_k_sort_key(src_r[(size_t) row*ncols + col], col);
+        }
+        sh[i] = key;
+    }
+    __syncthreads();
+
+    for (int size = 2; size <= k_pad; size *= 2) {
+        for (int stride = size / 2; stride > 0; stride /= 2) {
+            for (int i = tid; i < k_pad; i += blockDim.x) {
+                const int j = i ^ stride;
+                if (j > i) {
+                    const uint64_t a = sh[i];
+                    const uint64_t b = sh[j];
+                    const bool ascending = (i & size) == 0;
+                    if ((a > b) == ascending) {
+                        sh[i] = b;
+                        sh[j] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = tid; i < k; i += blockDim.x) {
+        dst_r[(size_t) row*k + i] = (int32_t) (uint32_t) (sh[i] & 0xFFFFFFFFU);
+    }
+}
+
+// fallback for the rows that do not fit in the shared memory: the rank of a candidate is
+// the number of the candidates that are better (by value, then by column), O(k^2) per row
+static __global__ void top_k_radix_sort_rank(
+        const float * src,
+        const int   * idx,
+        int         * dst,
+        int ncols,
+        int k) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * GGML_CUDA_RESTRICT src_r = src;
+    const int   * GGML_CUDA_RESTRICT idx_r = idx;
+    int         * GGML_CUDA_RESTRICT dst_r = dst;
+
+    ggml_cuda_pdl_sync();
+
+    for (int j = tid; j < k; j += blockDim.x) {
+        const int     col_j = idx_r[(size_t) row*k + j];
+        const uint32_t u_j  = top_k_float_to_ordered(src_r[(size_t) row*ncols + col_j]);
+
+        int rank = 0;
+        for (int c = 0; c < k; ++c) {
+            const int     col_c = idx_r[(size_t) row*k + c];
+            const uint32_t u_c  = top_k_float_to_ordered(src_r[(size_t) row*ncols + col_c]);
+            if (u_c > u_j || (u_c == u_j && col_c < col_j)) {
+                rank++;
+            }
+        }
+
+        dst_r[(size_t) row*k + rank] = col_j;
+    }
+}
+
 // one state per cache line, so the gather atomics of different rows do not compete
 struct alignas(128) top_k_radix_state {
     uint32_t prefix;
@@ -288,8 +390,17 @@ static void top_k_radix_cuda(
 
     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
     ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * NBINS);
+    // the gathered columns are put in a fixed order before they are written to dst
+    ggml_cuda_pool_alloc<int> gathered_alloc(pool, (size_t) chunk_nrows * k);
     top_k_radix_state * states = states_alloc.get();
     int * histograms = histograms_alloc.get();
+    int * gathered   = gathered_alloc.get();
+
+    // the bitonic sort of the k columns of a row needs shared memory, the rank based
+    // fallback is used for the rows that do not fit (it is O(k^2) per row)
+    const int    k_pad = next_power_of_2(k);
+    const size_t shmem = (size_t) k_pad * sizeof(uint64_t);
+    const bool   use_shared_sort = shmem <= 48*1024;
 
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         const int iter_nrows = std::min(chunk_nrows, nrows - i);
@@ -309,7 +420,19 @@ static void top_k_radix_cuda(
         }
 
         ggml_cuda_kernel_launch(top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>, row_params,
-            src, dst, histograms, states, (int) ncols, block_cols, (int) k, blocks_per_row);
+            src, gathered, histograms, states, (int) ncols, block_cols, (int) k, blocks_per_row);
+
+        if (use_shared_sort) {
+            const ggml_cuda_kernel_launch_params sort_params =
+                ggml_cuda_kernel_launch_params((int) iter_nrows, BLOCK_SIZE, shmem, stream);
+            ggml_cuda_kernel_launch(top_k_radix_sort, sort_params,
+                src, gathered, dst, (int) ncols, (int) k, k_pad);
+        } else {
+            const ggml_cuda_kernel_launch_params sort_params =
+                ggml_cuda_kernel_launch_params((int) iter_nrows, BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(top_k_radix_sort_rank, sort_params,
+                src, gathered, dst, (int) ncols, (int) k);
+        }
 
         src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;

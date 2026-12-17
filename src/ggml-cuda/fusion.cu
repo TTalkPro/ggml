@@ -21,6 +21,9 @@
 
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
+#include <set>
+#include <string>
 #include <unordered_map>
 
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
@@ -151,6 +154,9 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
 }
 
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+    if (ggml_cuda_fuse_off("mmvq_fold")) {
+        return false;
+    }
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -482,8 +488,12 @@ static int ggml_cuda_try_gdn_cache_fusion(
     fused_state_cpy.data        = (float *) dst->data; // rollback group 0 (newest)
     fused_state_cpy.slot_stride = K > 1 ? (int64_t) (dst->nb[2] / sizeof(float)) : 0;
 
-    // rs_replay: the next 4 real nodes may store the k, v, g, beta inputs into the pending rows
-    if (gdn->src[6] != nullptr && gdn->src[3]->ne[0] == 1) {
+    // rs_replay: the next 4 real nodes may store the k, v, g, beta inputs into the pending rows.
+    // ⚠️ 不缺省融合(S-69 跨跑分岔根因):pending 行是同缓冲读改写——核内回放读 [0,n_rep) 行,而本段
+    // store 写 [0,len) 行,同址;跨 CTA 无同步(不同 v 头共享 k 头、同头不同列块互读互写),n_rep>0 的窗
+    // 调度相关 ⇒ 读到旧值或新值。不融合时这 4 条 cpy 是 gdn 之后的独立核,流序保证先读后写。
+    // 要试性能可设 GGML_CUDA_FUSE_GDN_STORES=1(仅当确认无待定回放的场景)。
+    if (gdn->src[6] != nullptr && gdn->src[3]->ne[0] == 1 && getenv("GGML_CUDA_FUSE_GDN_STORES") != nullptr) {
         int    j = node_idx + skip + 1;
         int    skip_in = skip;
         float * in_dst[4];
@@ -1397,7 +1407,52 @@ static bool ggml_cuda_can_bcast_to(const ggml_tensor * src, const ggml_tensor * 
 }
 
 // [MUL by a per-column weight] -> L2_NORM -> SCALE [-> MUL by a per-channel/sample factor]
+
+// Keelson S-65: 逐 fusion 开关(GGML_CUDA_FUSE_OFF=a,b,c)——全局禁用只留 GGML_CUDA_DISABLE_FUSION 一档,
+//   定位是哪条 fusion 带来的跨跑分岔时要能一条一条关。名字用逗号分隔;环境变量只读一次(首次用到时)。
+// Keelson S-65: fusion 命中追踪(GGML_CUDA_FUSE_DEBUG=1)——某条 fusion 第一次真的 fuse 上时打一行,
+//   用来回答「这一张图里到底 fuse 了哪些」。
+void ggml_cuda_fuse_hit(const char * name) {
+    static const bool enabled = getenv("GGML_CUDA_FUSE_DEBUG") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    if (!seen.insert(name).second) {
+        return;
+    }
+    GGML_LOG_INFO("[fuse] %s\n", name);
+}
+
+bool ggml_cuda_fuse_off(const char * name) {
+    static const std::string off = []() {
+        const char * e = getenv("GGML_CUDA_FUSE_OFF");
+        return e ? std::string(e) : std::string();
+    }();
+    if (off.empty()) {
+        return false;
+    }
+    size_t pos = 0;
+    while (pos < off.size()) {
+        size_t end = off.find(',', pos);
+        if (end == std::string::npos) {
+            end = off.size();
+        }
+        if (off.compare(pos, end - pos, name) == 0) {
+            return true;
+        }
+        pos = end + 1;
+    }
+    return false;
+}
+
 static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("l2_clip")) {
+        return 0;
+    }
+
     const ggml_tensor * node  = cgraph->nodes[i];
     const bool          has_w = node->op == GGML_OP_MUL;
     if (!has_w && node->op != GGML_OP_L2_NORM) {
@@ -1454,6 +1509,7 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
         }
 
         ggml_cuda_op_l2_clip(*cuda_ctx, x, w, l2, sc, f, dst);
+        ggml_cuda_fuse_hit("l2_clip");
         return n - 1;
     }
 
@@ -1462,6 +1518,10 @@ static int ggml_cuda_try_fuse_l2_clip(ggml_backend_cuda_context * cuda_ctx, ggml
 
 // situ on the halves of a merged gate_up: SCALE -> TANH -> SCALE, SIGMOID, MUL, (up view) SCALE -> TANH -> SCALE, MUL
 static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("situ")) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = {
         GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_VIEW,
         GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_MUL,
@@ -1519,11 +1579,16 @@ static int ggml_cuda_try_fuse_situ(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     };
 
     ggml_cuda_op_situ(*cuda_ctx, gate, up, s, b, nd[9]);
+    ggml_cuda_fuse_hit("situ");
     return n - 1;
 }
 
 // depth mix: [RMS_NORM(cur)] -> CONCAT(stack, norm) -> [REPEAT(query)] -> MUL_MAT -> SOFT_MAX, TRANSPOSE -> CONT -> MUL_MAT
 static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("depth_mix")) {
+        return 0;
+    }
+
     const ggml_tensor * node     = cgraph->nodes[i];
     const bool          has_norm = node->op == GGML_OP_RMS_NORM;
 
@@ -1604,12 +1669,17 @@ static int ggml_cuda_try_fuse_depth_mix(ggml_backend_cuda_context * cuda_ctx, gg
 
     const float eps = has_norm ? ggml_get_op_params_f32(node, 0) : 0.0f;
     ggml_cuda_op_depth_mix(*cuda_ctx, stack, cur, has_norm, eps, query, ggml_get_op_params_f32(sm, 0), mm2);
+    ggml_cuda_fuse_hit("depth_mix");
     return n - 1;
 }
 
 // loop controller: CONCAT(cur, msg) -> RMS_NORM -> RESHAPE -> MUL_MAT(down) -> MUL_MAT(forget) -> TANH -> MUL(cur) -> SUB(cur),
 // MUL_MAT(gain) -> TANH -> MUL(msg) -> ADD, optionally after the copies of msg, or of cur and msg, from columns of [k, n, T] tensors
 static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("loop_ctrl")) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = {
         GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_SUB,
         GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD,
@@ -1746,12 +1816,17 @@ static int ggml_cuda_try_fuse_loop_ctrl(ggml_backend_cuda_context * cuda_ctx, gg
     }
 
     ggml_cuda_op_loop_ctrl(*cuda_ctx, cur_src, msg_src, ggml_get_op_params_f32(nd[1], 0), wd, wg, wf, nd[3], dst);
+    ggml_cuda_fuse_hit("loop_ctrl");
     return n_pre + n - 1;
 }
 
 // short conv: CONCAT(past, cur^T) -> the state store -> SSM_CONV -> RESHAPE -> [taps] -> ADD(cur) -> SCALE [-> ADD]
 // each tap: VIEW(x) -> TRANSPOSE -> CONT -> RESHAPE, [RESHAPE(dyn)], VIEW(dyn) -> MUL -> RESHAPE -> ADD
 static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("short_conv")) {
+        return 0;
+    }
+
     // the subgraph nodes: 5 for the concat, state store and conv, 7 per tap, 3 for the adds and the scale
     constexpr int MAX_NODES = 8 + 7*GGML_CUDA_SHORT_CONV_MAX_K;
 
@@ -2031,11 +2106,16 @@ static int ggml_cuda_try_fuse_short_conv(ggml_backend_cuda_context * cuda_ctx, g
     args.bias         = ggml_get_op_params_f32(sc, 1);
 
     ggml_cuda_op_short_conv(*cuda_ctx, args);
+    ggml_cuda_fuse_hit("short_conv");
     return n - 1;
 }
 
 // relative-position bias: PAD (zero rows after w) -> MUL_MAT(pad, r) -> SUB(one value per column)
 static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("rel_bias")) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = { GGML_OP_PAD, GGML_OP_MUL_MAT, GGML_OP_SUB };
     const int out = i + 2;
     if (!ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out, 1)) {
@@ -2076,12 +2156,17 @@ static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 
     ggml_cuda_op_rel_bias(*cuda_ctx, w, r, s, dst);
+    ggml_cuda_fuse_hit("rel_bias");
     return 2;
 }
 
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("ssm_conv_hist")) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = {
         GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
         GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
@@ -2176,12 +2261,17 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
     args.n_dst    = n_dst;
 
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+    ggml_cuda_fuse_hit("ssm_conv_hist");
     return n - 1;
 }
 
 // conv state of a recurrent layer without rollback (build_conv_state):
 // CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("ssm_conv_state")) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = {
         GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
     };
@@ -2271,6 +2361,7 @@ static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ct
     args.n_dst    = n_conv;
 
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
+    ggml_cuda_fuse_hit("ssm_conv_state");
     return n - 1;
 }
 
@@ -2403,6 +2494,10 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, 
 // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
 // GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
 static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("gdn_prologue")) {
+        return 0;
+    }
+
     static constexpr ggml_op ops[] = {
         GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
         GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_GATED_DELTA_NET,
@@ -2532,6 +2627,7 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     pro.a        = (const float *) a->data;
 
     ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, cache, pro);
+    ggml_cuda_fuse_hit("gdn_prologue");
     return n - 1 + skip;
 }
 
@@ -2572,6 +2668,10 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
 }
 
 static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("inkling2")) {
+        return 0;
+    }
+
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_CONCAT:
             if (int n = ggml_cuda_try_fuse_short_conv(cuda_ctx, cgraph, i)) {
@@ -2599,6 +2699,10 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
 
 // MUL -> ADD -> SIGMOID -> SCALE of the hyper-connection pre/post weights (deepseek4, glm5-next)
 static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (ggml_cuda_fuse_off("hc_weights")) {
+        return 0;
+    }
+
     const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
     int idxs[4];
 
@@ -2647,6 +2751,7 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     }
 
     ggml_cuda_op_dsv4_hc_weights(*cuda_ctx, x, scale_in, base, dst);
+    ggml_cuda_fuse_hit("hc_weights");
     return idxs[3] - i;
 }
 
@@ -2679,7 +2784,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
-    if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+    if (node->op == GGML_OP_MUL_MAT_ID && !ggml_cuda_fuse_off("shared_expert") &&
+            cuda_ctx->stream_context().concurrent_events.empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };
@@ -2695,24 +2801,26 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion.shared_gate = shared->src[0]->src[0];
             fusion.shared_dst = shared;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
+            ggml_cuda_fuse_hit("shared_expert");
             return 5;
         }
     }
 
-    if (node->op == GGML_OP_MUL) {
+    if (node->op == GGML_OP_MUL && !ggml_cuda_fuse_off("moe_weighted_reduction")) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                ggml_cuda_fuse_hit("moe_weighted_reduction");
                 return match.node_count - 1;
             }
         }
     }
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
-    if (node->op == GGML_OP_GATED_DELTA_NET) {
+    if (node->op == GGML_OP_GATED_DELTA_NET && !ggml_cuda_fuse_off("gdn_cache")) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
@@ -2721,12 +2829,13 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                           __func__, node->name, nodes_to_skip);
 #endif
             ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, node, fused_state_cpy);
+            ggml_cuda_fuse_hit("gdn_cache");
             return nodes_to_skip;
         }
     }
 
     // ssm_scan -> cpy: scatter recurrent-state snapshots into the cache
-    if (node->op == GGML_OP_SSM_SCAN) {
+    if (node->op == GGML_OP_SSM_SCAN && !ggml_cuda_fuse_off("ssm_scan_cache")) {
         ggml_cuda_ssm_scan_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_ssm_scan_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
@@ -2735,13 +2844,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                           __func__, node->name, nodes_to_skip);
 #endif
             ggml_cuda_op_ssm_scan_fused_cache(*cuda_ctx, node, fused_state_cpy);
+            ggml_cuda_fuse_hit("ssm_scan_cache");
             return nodes_to_skip;
         }
     }
 
     //topk-moe
-    if (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
-            cgraph->nodes[i]->op == GGML_OP_ARGSORT) {
+    if (!ggml_cuda_fuse_off("topk_moe") &&
+            (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
+            cgraph->nodes[i]->op == GGML_OP_ARGSORT)) {
         ggml_cuda_topk_moe_args args;
         const bool              can_fuse = ggml_cuda_topk_moe_fusion(cgraph, i, args);
         std::vector<ggml_op>    ops;
@@ -2799,6 +2910,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         ggml_cuda_should_use_topk_moe(node, logits, weights, ids) &&
                         ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                    ggml_cuda_fuse_hit("topk_moe");
                     return ops.size() - 1;
                 }
             } else if (!args.norm && !args.prob_bias) {
@@ -2814,6 +2926,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         ggml_cuda_should_use_topk_moe(softmax, logits, weights, ids) &&
                         ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
+                    ggml_cuda_fuse_hit("topk_moe");
                     return ops.size() - 1;
                 }
             }
