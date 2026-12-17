@@ -185,7 +185,10 @@ static bool ggml_cuda_register_host_enabled() {
 
 static bool ggml_cuda_fusion_disabled() {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
-    return disabled;
+    // S-69 TINV: the graph-level fusions are not bitwise T-invariant and the
+    // verify windows compare against the per-token decode, so TINV implies
+    // unfused graphs (the fused kernels stay available without TINV).
+    return disabled || ggml_cuda_tinv_mmvq();
 }
 
 static bool ggml_cuda_p2p_enabled() {
@@ -2331,8 +2334,13 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
+    // S-69 TINV: with GGML_CUDA_TINV the dense quantized matmul keeps the T=1
+    // MMVQ grouping for any batch <= 32, so the speculative verify windows are
+    // bitwise identical to the per-token decode (this must also preempt the
+    // few-row MMQ, whose fragment reduction differs from the T=1 path).
+    const bool tinv_mm = ggml_cuda_tinv_mmvq() && ggml_is_quantized(src0->type) && ne11 <= 32;
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
-    const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
+    const bool use_mmq_few = !tinv_mm && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
@@ -2367,7 +2375,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
-    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    // S-69 TINV: with GGML_CUDA_TINV the dense quantized matmul keeps the T=1
+    // MMVQ grouping for any batch <= 32, so the speculative verify windows are
+    // bitwise identical to the per-token decode; otherwise the tuned dispatch.
+    if (!use_mmq_few && (tinv_mm || ggml_cuda_should_use_mmvq(src0->type, cc, ne11))) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
@@ -2458,6 +2469,29 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && (dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_BF16)) {
+        // S-69 TINV: chunk the batch so every chunk keeps the T-invariant
+        // <= 8-token MUL_MAT_ID path (the expert-grouped MMVQ kernels); the
+        // > 8-token mmq / mmq_few batch paths are not bitwise T-invariant.
+        if (ggml_cuda_tinv_mmvq() && ggml_is_quantized(src0->type) && ne2 > MMVQ_MAX_BATCH_SIZE) {
+            bool folded = false;
+            for (int64_t off = 0; off < ne2; off += MMVQ_MAX_BATCH_SIZE) {
+                const int64_t n2 = ne2 - off < (int64_t) MMVQ_MAX_BATCH_SIZE ? ne2 - off : (int64_t) MMVQ_MAX_BATCH_SIZE;
+                ggml_tensor s1 = *src1;
+                s1.data  = (char *) s1.data  + off*s1.nb[2];
+                s1.ne[2] = n2;
+                ggml_tensor id = *ids;
+                id.data  = (char *) id.data  + off*id.nb[1];
+                id.ne[1] = n2;
+                ggml_tensor dd = *dst;
+                dd.data  = (char *) dd.data  + off*dd.nb[2];
+                dd.ne[2] = n2;
+                const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(&dd);
+                ggml_cuda_mul_mat_vec_q(ctx, src0, &s1, &id, &dd, fold ? &fusion : nullptr);
+                folded = fold || folded;
+            }
+            return folded;
+        }
+
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
@@ -3818,7 +3852,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
         // TODO: consolidate fusion paths in graph_optimize and graph_compute
-        ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+        static const bool no_alloc_deps = getenv("GGML_CUDA_NO_ALLOC_DEPS") != nullptr;
+        if (!no_alloc_deps) {
+            ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+        }
 
         // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
         if (!enable_graph_optimization) {

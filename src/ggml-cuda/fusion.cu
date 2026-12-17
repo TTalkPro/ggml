@@ -2163,7 +2163,7 @@ static int ggml_cuda_try_fuse_rel_bias(ggml_backend_cuda_context * cuda_ctx, ggm
 // conv history of a recurrent layer (build_conv_state_replay):
 // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
 static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-    if (ggml_cuda_fuse_off("ssm_conv_hist")) {
+    if (ggml_cuda_fuse_off("ssm_conv_hist") || ggml_cuda_tinv_mmvq()) {
         return 0;
     }
 
@@ -2262,6 +2262,8 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
 
     ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
     ggml_cuda_fuse_hit("ssm_conv_hist");
+    GGML_LOG_INFO("[fusehit] ssm_conv_hist seq=%lld nodes=%d\n",
+                  (long long) x->ne[1], cgraph->n_nodes);
     return n - 1;
 }
 
@@ -2806,7 +2808,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (node->op == GGML_OP_MUL && !ggml_cuda_fuse_off("moe_weighted_reduction")) {
+    if (node->op == GGML_OP_MUL && !ggml_cuda_fuse_off("moe_weighted_reduction") && !ggml_cuda_tinv_mmvq()) {
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
@@ -2814,13 +2816,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 ggml_cuda_op_moe_weighted_reduction(
                     *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
                 ggml_cuda_fuse_hit("moe_weighted_reduction");
+                GGML_LOG_INFO("[fusehit] moe_weighted_reduction tokens=%lld nodes=%d\n",
+                              (long long) match.experts->ne[2] * match.experts->ne[3], cgraph->n_nodes);
                 return match.node_count - 1;
+            } else {
+                GGML_LOG_INFO("[fusehit] moe_weighted_reduction SKIP tokens=%lld nodes=%d\n",
+                              (long long) match.experts->ne[2] * match.experts->ne[3], cgraph->n_nodes);
             }
         }
     }
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
-    if (node->op == GGML_OP_GATED_DELTA_NET && !ggml_cuda_fuse_off("gdn_cache")) {
+    if (node->op == GGML_OP_GATED_DELTA_NET && !ggml_cuda_fuse_off("gdn_cache") && !ggml_cuda_tinv_mmvq()) {
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
@@ -2830,6 +2837,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 #endif
             ggml_cuda_op_gated_delta_net_fused_cache(*cuda_ctx, node, fused_state_cpy);
             ggml_cuda_fuse_hit("gdn_cache");
+            GGML_LOG_INFO("[fusehit] gdn_cache seq=%lld nodes=%d\n",
+                          (long long) node->ne[1], cgraph->n_nodes);
             return nodes_to_skip;
         }
     }
@@ -2850,7 +2859,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     //topk-moe
-    if (!ggml_cuda_fuse_off("topk_moe") &&
+    if (!ggml_cuda_fuse_off("topk_moe") && !ggml_cuda_tinv_mmvq() &&
             (cgraph->nodes[i]->op == GGML_OP_UNARY || cgraph->nodes[i]->op == GGML_OP_SOFT_MAX ||
             cgraph->nodes[i]->op == GGML_OP_ARGSORT)) {
         ggml_cuda_topk_moe_args args;
@@ -2911,8 +2920,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         ggml_cuda_check_fusion_memory_ranges(cgraph, i, ops.size(), out_nodes, 2, logits_may_alias)) {
                     ggml_cuda_op_topk_moe(*cuda_ctx, logits, weights, ids, denom, scale, bias, args);
                     ggml_cuda_fuse_hit("topk_moe");
+                    GGML_LOG_INFO("[fusehit] topk_moe rows=%lld nodes=%d\n",
+                                  (long long) ggml_nrows(node), cgraph->n_nodes);
                     return ops.size() - 1;
                 }
+                GGML_LOG_INFO("[fusehit] topk_moe SKIP rows=%lld nodes=%d\n",
+                              (long long) ggml_nrows(node), cgraph->n_nodes);
             } else if (!args.norm && !args.prob_bias) {
                 //special case gpt-oss, no norm, no bias.
                 ops.insert(ops.end(), { GGML_OP_ARGSORT, GGML_OP_VIEW, GGML_OP_GET_ROWS, GGML_OP_RESHAPE,

@@ -5,6 +5,13 @@
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11);
 
+// S-69 (TINV): opt-in batch-invariance mode for the dense quantized matmul.
+// When enabled, a batch of tokens rides the sample grid dimension of the
+// ncols_dst == 1 kernel, so every row is reduced with the exact T=1 grouping
+// and the result is bitwise identical to the per-token path no matter the
+// batch size (the speculative verify windows compare against decode).
+bool ggml_cuda_tinv_mmvq();
+
 // the vector dots per quant block for the mmvq kernels (shared with tt-mmvq-grouped.cu)
 static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
     switch (type) {

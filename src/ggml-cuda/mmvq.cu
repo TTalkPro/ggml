@@ -5,6 +5,9 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
+#include <cstdlib>
+#include <cstring>
+
 #include <cstdint>
 #include <type_traits>
 
@@ -451,6 +454,14 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
         }
     }
     return ne11 <= MMVQ_MAX_BATCH_SIZE;
+}
+
+bool ggml_cuda_tinv_mmvq() {
+    static const bool tinv = [] {
+        const char * env = getenv("GGML_CUDA_TINV");
+        return env != nullptr && strcmp(env, "0") != 0;
+    }();
+    return tinv;
 }
 
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
@@ -1269,7 +1280,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    // TINV handles any batch via the ncols_dst=1 kernel (see below).
+    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE || (ggml_cuda_tinv_mmvq() && !ids));
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -1355,6 +1367,42 @@ static void mul_mat_vec_q_switch_ncols_dst(
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+        return;
+    }
+
+    // S-69 TINV: the batch rides the sample grid dimension of the ncols_dst == 1
+    // kernel, so every token is reduced with the exact T=1 grouping and the
+    // result stays bitwise identical to the per-token path for any batch size.
+    if (ggml_cuda_tinv_mmvq() && !has_ids && ncols_dst > 1) {
+        constexpr int c_ncols_dst = 1;
+
+        const uint3 tinv_sample_ratio_fd = init_fastdiv_values(ncols_dst / nsamples_x);
+
+        const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
+            constexpr bool c_small_k = decltype(small_k_tag)::value;
+            constexpr bool c_promoted =
+                calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
+                calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, false);
+            constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
+
+            const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x,
+                    nchannels_dst + (fusion.shared_up != nullptr), ncols_dst, warp_size, table_id,
+                    c_small_k, c_halve_iters);
+            mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
+                vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x,
+                stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x,
+                stride_channel_y, stride_channel_dst, tinv_sample_ratio_fd,
+                stride_sample_x, stride_col_y, stride_col_dst, dims.first, dims.second,
+                0, ids_stride, stream);
+        };
+
+        if (should_use_small_k(c_ncols_dst)) {
+            launch(std::true_type{},  std::false_type{});
+        } else if (should_halve_iters()) {
+            launch(std::false_type{}, std::true_type{});
+        } else {
+            launch(std::false_type{}, std::false_type{});
+        }
         return;
     }
 
