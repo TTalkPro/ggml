@@ -82,7 +82,10 @@ static __device__ __forceinline__ void a_frag(const block_nvfp4 * blk, int s, in
 
 // stage sa[t][k] = f16(src[k  t*stride]) for the tokens of the window, the
 // rows of the unused tokens stay zero (the array was zeroed once)
-static __device__ __forceinline__ void stage_x(__shared__ half (*sa)[TT_MOE_SA_STRIDE], const float * src, int64_t stride, int t) {
+// (the parameter is just the pointer itself: __shared__ on it makes nvcc's
+// MSVC host pass expand it to __declspec(__shared__), which EDG rejects
+// here; the shared-memory storage lives in the caller's declarations)
+static __device__ __forceinline__ void stage_x(half (*sa)[TT_MOE_SA_STRIDE], const float * src, int64_t stride, int t) {
     const int tid = threadIdx.x;
     for (int i = tid; i < t*QK_NVFP4; i += TT_MOE_THREADS) {
         const int kk = i % QK_NVFP4;

@@ -6,6 +6,26 @@
 #include <chrono>
 #include <stdint.h>
 
+#ifdef _MSC_VER
+#include <intrin.h>
+// MSVC 没有 GCC 风格的 __atomic_* 内建，与 ggml.c 的 ggml_graph_next_uid 同口径走 _Interlocked* 内建。
+// Interlocked* 都是全屏障，强于调用点要求的 acquire / release，语义上只会更严。
+static inline uint64_t moe_atomic_load_u64(const volatile void * p) {
+    return (uint64_t) _InterlockedCompareExchange64((volatile int64_t *) p, 0, 0);
+}
+
+static inline void moe_atomic_store_u64(volatile void * p, uint64_t v) {
+    _InterlockedExchange64((volatile int64_t *) p, (int64_t) v);
+}
+
+static inline bool moe_atomic_cas_u64(volatile void * p, uint64_t expected, uint64_t desired) {
+    return (uint64_t) _InterlockedCompareExchange64((volatile int64_t *) p, (int64_t) desired, (int64_t) expected) == expected;
+}
+
+static inline int32_t moe_atomic_fetch_add_i32(volatile int32_t * p, int32_t v) {
+    return (int32_t) _InterlockedExchangeAdd((volatile long *) p, (long) v);
+}
+#else
 static inline uint64_t moe_atomic_load_u64(const volatile void * p) {
     return __atomic_load_n((const volatile uint64_t *) p, __ATOMIC_ACQUIRE);
 }
@@ -17,6 +37,15 @@ static inline void moe_atomic_store_u64(volatile void * p, uint64_t v) {
 static inline bool moe_atomic_cas_u64(volatile void * p, uint64_t expected, uint64_t desired) {
     return __atomic_compare_exchange_n((volatile uint64_t *) p, &expected, desired,
                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
+#endif
+
+static inline void moe_atomic_inc_i32(volatile int32_t * p) {
+#ifdef _MSC_VER
+    (void) moe_atomic_fetch_add_i32(p, 1);
+#else
+    __atomic_fetch_add(p, 1, __ATOMIC_RELAXED);
+#endif
 }
 
 void ggml_compute_forward_tt_moe_route_publish(
@@ -242,7 +271,7 @@ void ggml_compute_forward_tt_moe_route_count(
                                           (int) (i / sel->ne[0]), 0, 0);
         if (e >= 0 && (uint32_t) e < n_expert) {
             const int64_t idx = (int64_t) layer*n_expert + e;
-            __atomic_fetch_add((volatile int32_t *) cnt->data + idx, 1, __ATOMIC_RELAXED);
+            moe_atomic_inc_i32((volatile int32_t *) cnt->data + idx);
         }
     }
 
