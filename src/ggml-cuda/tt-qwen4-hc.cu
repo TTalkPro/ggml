@@ -805,13 +805,16 @@ tt_hc_read_up(
     if (nc > 0) {
 #pragma unroll
         for (int tt = 0; tt < TPB; ++tt) {
-            if (tt < nt && lane < nc*hc*3) {
-                const int cc  = lane/(hc*3);
-                const int rem = lane%(hc*3);
-                const int s   = rem/3;
-                const int i   = c + cc + s*d;
-                const int t   = t0 + tt;
-                epi[tt][warp][cc][s][rem%3] = rem%3 == 0 ? rp[i + (size_t) t*hcd] : rem%3 == 1 ? rs[s + (size_t) t*hc] : w_norm[i];
+            // nc*hc*3 values with 32 lanes: hc = 8 with two columns is 48, more than one per lane
+            if (tt < nt) {
+                for (int li = lane; li < nc*hc*3; li += warp_size) {
+                    const int cc  = li/(hc*3);
+                    const int rem = li%(hc*3);
+                    const int s   = rem/3;
+                    const int i   = c + cc + s*d;
+                    const int t   = t0 + tt;
+                    epi[tt][warp][cc][s][rem%3] = rem%3 == 0 ? rp[i + (size_t) t*hcd] : rem%3 == 1 ? rs[s + (size_t) t*hc] : w_norm[i];
+                }
             }
         }
     }
