@@ -1,4 +1,6 @@
 #include "tt-mmvq-grouped.cuh"
+#include "quantize-types.cuh"
+#include "common-arch.cuh"
 
 #include "mmvq.cuh"
 #include "unary.cuh"

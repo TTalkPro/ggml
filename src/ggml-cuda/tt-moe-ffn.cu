@@ -1,4 +1,5 @@
 #include "tt-ops.cuh"
+#include "mmq-config.cuh"
 
 #include "ggml-tt.h"
 #include "mma.cuh"

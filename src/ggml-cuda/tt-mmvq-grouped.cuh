@@ -1,4 +1,9 @@
-#include "common.cuh"
+#include "common-context.cuh"
+#include "mm.cuh"
+#include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "common-fastdiv.cuh"
+#include "common-math.cuh"
 
 // Keelson S-64 K10b (private-ops.md §3.1): the expert-grouped MMVQ path for
 // MUL_MAT_ID with 2 <= T <= 8 tokens. It takes the MMVQ branch of

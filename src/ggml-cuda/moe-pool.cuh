@@ -2,7 +2,7 @@
 
 // CUDA implementations for the MoE expert-pool doorbell (Keelson S-68).
 
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml-moe-pool.h"
 
 bool ggml_cuda_tt_moe_route_publish_supported(const ggml_tensor * op);
