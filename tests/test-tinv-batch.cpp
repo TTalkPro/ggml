@@ -478,6 +478,146 @@ static void case_ssm_conv(int64_t d_inner, int64_t k_conv, int64_t T) {
 }
 
 // GATED_DELTA_NET: the recurrence of the GDN layers
+
+// S-72 K8: the replay path of ggml_gated_delta_net_ext (the "pending rows" commit of
+// keelson S-64 K11b). A verify window computes its rows as *pending*: the op is called with
+// keep = true, so the state that comes out is the state **before** those rows, and the rows'
+// own k / v / g / beta are stored in the pending buffers. The next window replays them:
+// op(pending buffers, n_rep) first re-runs the accepted rows through the recurrence and then
+// continues with the new rows.
+//
+// For the speculative path to be sound, the replayed state has to be **bitwise** the state the
+// rows had when they were computed, and the new rows computed on top of it have to be bitwise
+// the same as the per-token decode. This case checks exactly that:
+//   ref  : T1 + T2 tokens, one at a time, carrying the state
+//   rep  : T1 pending rows (stored in the pending buffers) replayed inside the op, then T2 new
+//          rows, with the state of *before* the pending rows as the input
+static void case_gdn_replay(int64_t S_v, int64_t H, int64_t T1, int64_t T2, int64_t n_rep) {
+    ctx_ptr ctx = make_ctx(64);
+    ggml_context * c = ctx.get();
+
+    const int64_t n_pend = T1;
+
+    ggml_tensor * q  = ggml_new_tensor_3d(c, GGML_TYPE_F32, S_v, H, T1 + T2);
+    ggml_tensor * k  = ggml_new_tensor_3d(c, GGML_TYPE_F32, S_v, H, T1 + T2);
+    ggml_tensor * v  = ggml_new_tensor_3d(c, GGML_TYPE_F32, S_v, H, T1 + T2);
+    ggml_tensor * g  = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, H, T1 + T2);
+    ggml_tensor * beta = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, H, T1 + T2);
+    ggml_tensor * state0 = ggml_new_tensor_3d(c, GGML_TYPE_F32, S_v, S_v, H);
+
+    // the pending buffers (what the model fills with the cpy nodes after the op)
+    ggml_tensor * pk  = ggml_new_tensor_3d(c, GGML_TYPE_F32, S_v, H, n_pend);
+    ggml_tensor * pv  = ggml_new_tensor_3d(c, GGML_TYPE_F32, S_v, H, n_pend);
+    ggml_tensor * pgb = ggml_new_tensor_3d(c, GGML_TYPE_F32, 1, H, 2 * n_pend);
+    ggml_tensor * nrep = ggml_new_tensor_1d(c, GGML_TYPE_I32, 1);
+
+    // the replay call: the new tokens only
+    ggml_tensor * q2  = ggml_view_3d(c, q,  S_v, H, T2, q->nb[1], q->nb[2], (size_t) T1 * q->nb[2]);
+    ggml_tensor * k2  = ggml_view_3d(c, k,  S_v, H, T2, k->nb[1], k->nb[2], (size_t) T1 * k->nb[2]);
+    ggml_tensor * v2  = ggml_view_3d(c, v,  S_v, H, T2, v->nb[1], v->nb[2], (size_t) T1 * v->nb[2]);
+    ggml_tensor * g2  = ggml_view_3d(c, g,  1, H, T2, g->nb[1], g->nb[2], (size_t) T1 * g->nb[2]);
+    ggml_tensor * b2  = ggml_view_3d(c, beta, 1, H, T2, beta->nb[1], beta->nb[2], (size_t) T1 * beta->nb[2]);
+   ggml_tensor * out = ggml_gated_delta_net_ext(c, q2, k2, v2, g2, b2, state0, pk, pv, pgb, nrep, true);
+   ggml_set_name(out, "out");
+
+   ggml_backend_alloc_ctx_tensors(c, g_backend);
+
+   const std::vector<float> hq = random_data(S_v * H * (T1 + T2), 71);
+   const std::vector<float> hk = random_data(S_v * H * (T1 + T2), 72);
+   const std::vector<float> hv = random_data(S_v * H * (T1 + T2), 73, -0.3f, 5.0f);
+   const std::vector<float> hg = random_data(H * (T1 + T2), 74, -1e-4f, -1e-4f);
+   const std::vector<float> hb = random_data(H * (T1 + T2), 75, 0.0f, 1.0f);
+   const std::vector<float> hs = random_data(S_v * S_v * H, 76, -0.1f, 0.1f);
+
+   set_f32(q, hq); set_f32(k, hk); set_f32(v, hv); set_f32(g, hg); set_f32(beta, hb); set_f32(state0, hs);
+
+   // the pending rows: the k / v / g / beta of the first T1 tokens (the cpy nodes copy these)
+   {
+       set_f32(pk, std::vector<float>(hk.begin(), hk.begin() + T1 * S_v * H));
+       set_f32(pv, std::vector<float>(hv.begin(), hv.begin() + T1 * S_v * H));
+       std::vector<float> gb((size_t) H * 2 * n_pend);
+       for (int64_t t = 0; t < n_pend; t++) {
+           for (int64_t h = 0; h < H; h++) {
+               gb[(size_t) h + (size_t) H * t]              = hg[(size_t) h + (size_t) H * t];
+               gb[(size_t) h + (size_t) H * (n_pend + t)]    = hb[(size_t) h + (size_t) H * t];
+           }
+       }
+       set_f32(pgb, gb);
+   }
+   const int32_t nr = (int32_t) n_rep;
+   ggml_backend_tensor_set(nrep, &nr, 0, sizeof(int32_t));
+
+   const std::vector<float> A = run_graph(c, out);
+
+   // reference: one token at a time from the same state
+   std::vector<float> ref_attn;   // T2 tokens
+   std::vector<float> ref_state;  // the state after T1 tokens
+   {
+       std::vector<float> state = hs;
+       for (int64_t t = 0; t < T1 + T2; t++) {
+           // the replay only re-runs the first n_rep pending rows; the rows in between
+           // were rejected and are not part of the state
+           if (t >= n_rep && t < T1) {
+               continue;
+           }
+           ctx_ptr c1 = make_ctx(32);
+           ggml_context * cc = c1.get();
+           ggml_tensor * qt = ggml_new_tensor_3d(cc, GGML_TYPE_F32, S_v, H, 1);
+           ggml_tensor * kt = ggml_new_tensor_3d(cc, GGML_TYPE_F32, S_v, H, 1);
+           ggml_tensor * vt = ggml_new_tensor_3d(cc, GGML_TYPE_F32, S_v, H, 1);
+           ggml_tensor * gt = ggml_new_tensor_3d(cc, GGML_TYPE_F32, 1, H, 1);
+           ggml_tensor * bt = ggml_new_tensor_3d(cc, GGML_TYPE_F32, 1, H, 1);
+           ggml_tensor * st = ggml_new_tensor_3d(cc, GGML_TYPE_F32, S_v, S_v, H);
+           ggml_tensor * o = ggml_gated_delta_net_ext(cc, qt, kt, vt, gt, bt, st, NULL, NULL, NULL, NULL, false);
+           ggml_backend_alloc_ctx_tensors(cc, g_backend);
+           set_f32(qt, std::vector<float>(hq.begin() + t * S_v * H, hq.begin() + (t + 1) * S_v * H));
+           set_f32(kt, std::vector<float>(hk.begin() + t * S_v * H, hk.begin() + (t + 1) * S_v * H));
+           set_f32(vt, std::vector<float>(hv.begin() + t * S_v * H, hv.begin() + (t + 1) * S_v * H));
+           set_f32(gt, std::vector<float>(hg.begin() + t * H, hg.begin() + (t + 1) * H));
+           set_f32(bt, std::vector<float>(hb.begin() + t * H, hb.begin() + (t + 1) * H));
+           set_f32(st, state);
+           const std::vector<float> oo = run_graph(cc, o);
+           if (t >= T1) {
+               ref_attn.insert(ref_attn.end(), oo.begin(), oo.begin() + S_v * H);
+           }
+           state.assign(oo.begin() + S_v * H, oo.end());
+           if (t == n_rep - 1) {
+               ref_state = state;
+           }
+       }
+   }
+
+   // the replayed state (the tail of the output) must be the state after the replayed rows
+   const size_t off = (size_t) T2 * S_v * H;
+   {
+       double max_diff = 0.0;
+       int64_t n_diff = 0;
+       for (size_t i = 0; i < ref_state.size(); i++) {
+           const double d = std::fabs((double) A[off + i] - (double) ref_state[i]);
+           if (d != 0.0) n_diff++;
+           max_diff = std::max(max_diff, d);
+       }
+       printf("%-22s T=%2lld nrep=%2lld  max|diff|=%9.3e  ndiff=%6lld/%6lld  %s\n",
+              "GDN_REPLAY/state", (long long) T2, (long long) n_rep, max_diff, (long long) n_diff,
+              (long long) ref_state.size(), max_diff == 0.0 ? "BITWISE-SAME" : "DIFFERS");
+   }
+   // and the new rows computed on top of the replayed state must be the per-token results
+   {
+       double max_diff = 0.0;
+       int64_t n_diff = 0;
+       for (int64_t t = 0; t < T2; t++) {
+           for (int64_t i = 0; i < S_v * H; i++) {
+               const double d = std::fabs((double) A[(size_t) t * S_v * H + i] - (double) ref_attn[(size_t) t * S_v * H + i]);
+               if (d != 0.0) n_diff++;
+               max_diff = std::max(max_diff, d);
+           }
+       }
+       printf("%-22s T=%2lld nrep=%2lld  max|diff|=%9.3e  ndiff=%6lld/%6lld  %s\n",
+              "GDN_REPLAY/attn", (long long) T2, (long long) n_rep, max_diff, (long long) n_diff,
+              (long long) (T2 * S_v * H), max_diff == 0.0 ? "BITWISE-SAME" : "DIFFERS");
+   }
+}
+
 static void case_gated_delta_net(int64_t S_v, int64_t H, int64_t T) {
     ctx_ptr ctx = make_ctx();
     ggml_context * c = ctx.get();
@@ -522,6 +662,7 @@ static void case_gated_delta_net(int64_t S_v, int64_t H, int64_t T) {
 
     // the same tokens one at a time, carrying the state over
     std::vector<float> B;
+    std::vector<float> B_state;
     {
         std::vector<float> state = hs;
         for (int64_t t = 0; t < T; t++) {
@@ -549,11 +690,34 @@ static void case_gated_delta_net(int64_t S_v, int64_t H, int64_t T) {
             // the output is [S_v*H, 1 + S_v]: the first row is the attention output,
             // the rest is the new state
             B.insert(B.end(), o.begin(), o.begin() + S_v * H);
+            B_state.insert(B_state.end(), o.begin() + S_v * H, o.end());
             state.assign(o.begin() + S_v * H, o.end());
         }
     }
 
     report("GATED_DELTA_NET", T, A, 0, B, 0, S_v * H, T);
+    // S-72 K8:the **state** is what the next token reads. The attention output can be
+    // bitwise equal while the recurrent state is not (different chunking for T > 1),
+    // and then every row after the first one drifts (measured on the real model:
+    // the 2nd row of the 2nd verify window differs from the per-token decode by
+    // ~0.2-0.4 in the logits).
+    // Layout: the output is [S_v*H, n_tokens + K*S_v] => the first n_tokens columns are
+    // the attention outputs (one per token), the rest are the state snapshots
+    // (slot 0 = final state, most recent first).
+    {
+        const size_t n_state = (size_t) S_v * S_v * H;
+        const size_t off      = (size_t) T * S_v * H;
+        double max_diff = 0.0;
+        int64_t n_diff = 0;
+        for (size_t i = 0; i < n_state; i++) {
+            const double d = std::fabs((double) A[off + i] - (double) B_state[i]);
+            if (d != 0.0) n_diff++;
+            max_diff = std::max(max_diff, d);
+        }
+        printf("%-22s T=%2lld  max|diff|=%9.3e  ndiff=%6lld/%6lld  max|x|=%8.3e  %s\n",
+               "GATED_DELTA_NET/state", (long long) T, max_diff, (long long) n_diff, (long long) n_state, 0.0,
+               max_diff == 0.0 ? "BITWISE-SAME" : "DIFFERS");
+    }
 }
 
 // FLASH_ATTN_EXT with the KV cache in F16 (the KV cache type of the model):
@@ -714,6 +878,12 @@ int main(int argc, char ** argv) {
         }
         if (want("GATED_DELTA_NET")) {
             case_gated_delta_net(128, 16, T);
+        }
+        if (want("GDN_REPLAY")) {
+            for (int64_t nrep : {1, 2}) {
+                case_gdn_replay(128, 16, 2, 2, nrep);
+                case_gdn_replay(128, 16, 2, 3, nrep);
+            }
         }
     }
 
