@@ -571,7 +571,7 @@ static inline float ggml_ue4m3_to_fp32(uint8_t x) {
 }
 
 static inline uint8_t ggml_fp32_to_ue4m3(float x) {
-    // TODO: use ties-to-even rounding, allow subnormal carry, and preserve finite values with exponent field 15.
+    // TODO: use ties-to-even rounding and allow subnormal carry.
     if (!(x > 0.0f)) {
         return 0;
     }
@@ -594,7 +594,12 @@ static inline uint8_t ggml_fp32_to_ue4m3(float x) {
         }
         return (uint8_t) man;
     }
-    if (ue4m3_exp >= 15) {
+    if (ue4m3_exp == 15) {
+        // exponent 15 is finite: [256, 448], with 0x7F reserved for NaN.
+        int ue4m3_man = (int) ((x / 256.0f - 1.0f) * 8.0f + 0.5f);
+        return ue4m3_man > 6 ? 0x7E : (uint8_t) ((15 << 3) | ue4m3_man);
+    }
+    if (ue4m3_exp > 15) {
         return 0x7E;
     }
     int round_bit = (bits >> 19) & 1;
@@ -602,7 +607,10 @@ static inline uint8_t ggml_fp32_to_ue4m3(float x) {
     if (ue4m3_man > 7) {
         ue4m3_man = 0;
         ue4m3_exp++;
-        if (ue4m3_exp >= 15) {
+        if (ue4m3_exp == 15) {
+            return 0x78;
+        }
+        if (ue4m3_exp > 15) {
             return 0x7E;
         }
     }

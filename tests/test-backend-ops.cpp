@@ -171,6 +171,84 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
     }
 }
 
+static bool test_nvfp4_ue4m3_scales() {
+    struct scale_case { float scale; uint8_t code; };
+    const scale_case cases[] = {
+        { 256.0f, 0x78 }, { 300.0f, 0x79 }, { 320.0f, 0x7A }, { 352.0f, 0x7B },
+        { 384.0f, 0x7C }, { 416.0f, 0x7D }, { 448.0f, 0x7E }, { 512.0f, 0x7E },
+    };
+    for (const scale_case & c : cases) {
+        std::array<float, 64> x;
+        x.fill(c.scale * 6.0f);
+        std::array<uint8_t, 36> q{};
+        ggml_quantize_chunk(GGML_TYPE_NVFP4, x.data(), q.data(), 0, 1, 64, nullptr);
+        for (int s = 0; s < 4; ++s) {
+            if (q[s] != c.code) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The CPU reference backend only supports quantized -> F32 dup, so NVFP4 -> F16 is
+// checked directly on CUDA against the CPU NVFP4 dequantizer.
+static bool test_nvfp4_cpy_backend(ggml_backend_t backend) {
+    if (ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return true;
+    }
+
+    const std::array<int64_t, 4> ne = { 256, 4, 4, 4 };
+    const int64_t n = ne[0] * ne[1] * ne[2] * ne[3];
+    std::vector<float> x_f32(n);
+    std::mt19937 rng(42);
+    std::uniform_real_distribution<float> dist(-2500.0f, 2500.0f);
+    for (float & v : x_f32) {
+        v = dist(rng);
+    }
+
+    std::vector<uint8_t> qbuf(ggml_row_size(GGML_TYPE_NVFP4, n));
+    ggml_quantize_chunk(GGML_TYPE_NVFP4, x_f32.data(), qbuf.data(), 0, 1, n, nullptr);
+
+    std::vector<float> ref_f32(n);
+    ggml_get_type_traits(GGML_TYPE_NVFP4)->to_float(qbuf.data(), ref_f32.data(), n);
+
+    ggml_init_params iparams = { 1024 * 1024, nullptr, true };
+    ggml_context_ptr ctx(ggml_init(iparams));
+    ggml_tensor * src = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_NVFP4, ne[0], ne[1], ne[2], ne[3]);
+    ggml_tensor * dst_f32 = ggml_cast(ctx.get(), src, GGML_TYPE_F32);
+    ggml_tensor * dst_f16 = ggml_cast(ctx.get(), src, GGML_TYPE_F16);
+
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(gf, dst_f32);
+    ggml_build_forward_expand(gf, dst_f16);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    if (!buf) {
+        return false;
+    }
+    ggml_backend_tensor_set(src, qbuf.data(), 0, qbuf.size());
+
+    if (ggml_backend_graph_compute(backend, gf) != GGML_STATUS_SUCCESS) {
+        return false;
+    }
+
+    std::vector<float> out_f32(n);
+    std::vector<ggml_fp16_t> out_f16(n);
+    ggml_backend_tensor_get(dst_f32, out_f32.data(), 0, out_f32.size() * sizeof(float));
+    ggml_backend_tensor_get(dst_f16, out_f16.data(), 0, out_f16.size() * sizeof(ggml_fp16_t));
+
+    for (int64_t i = 0; i < n; ++i) {
+        const float f16_val = ggml_fp16_to_fp32(out_f16[i]);
+        if (fabsf(out_f32[i] - ref_f32[i]) > 1e-5f || fabsf(f16_val - ref_f32[i]) > 1e-3f * std::max(1.0f, fabsf(ref_f32[i]))) {
+            fprintf(stderr, "NVFP4 cpy mismatch at %lld: ref=%f f32=%f f16=%f\n",
+                    (long long) i, ref_f32[i], out_f32[i], f16_val);
+            return false;
+        }
+    }
+    return true;
+}
+
 // generate an F16 mask where certain blocks are randomly masked with -INF value
 static void init_tensor_kq_mask(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
     GGML_ASSERT(tensor->type == GGML_TYPE_F16);
@@ -3658,6 +3736,16 @@ struct test_cpy : public test_case {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             // test extended range of values to check if casting between f32 and i32 is consistent
             init_tensor_uniform(t, -150.f, 150.f);
+        }
+    }
+};
+
+struct test_cpy_nvfp4 : public test_cpy {
+    using test_cpy::test_cpy;
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -2500.f, 2500.f);
         }
     }
 };
@@ -14567,6 +14655,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {0, 2, 1, 3})); // cpy by rows
         }
     }
+    test_cases.emplace_back(new test_cpy_nvfp4(GGML_TYPE_NVFP4, GGML_TYPE_F32, {256, 2, 3, 4}));
     for (ggml_type type_src : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_F32}) {
             test_cases.emplace_back(new test_cpy(type_src, type_dst, {256, 2, 3, 4}, {-1,-1,-1,-1}, {1, 0, 2, 3})); // cpy not-contiguous
@@ -19255,6 +19344,11 @@ int main(int argc, char ** argv) {
         }
     }
 
+    if (!test_nvfp4_ue4m3_scales()) {
+        fprintf(stderr, "error: NVFP4 UE4M3 scale conversion test failed\n");
+        return 1;
+    }
+
     // load and enumerate backends
     ggml_backend_load_all();
 
@@ -19325,6 +19419,17 @@ int main(int argc, char ** argv) {
 
         if (ok) { n_ok++; }
         output_printer->print_backend_status(backend_status_info(ggml_backend_name(backend.get()), ok ? test_status_t::OK : test_status_t::FAIL));
+
+        bool cpy_selected = op_names_filter == nullptr;
+        for (const auto & entry : op_filter_entries(op_names_filter)) {
+            cpy_selected = cpy_selected || op_filter_entry_matches(entry, "CPY");
+        }
+        if (mode == MODE_TEST && cpy_selected) {
+            if (!test_nvfp4_cpy_backend(backend.get())) {
+                fprintf(stderr, "error: NVFP4 -> F32/F16 CPY test failed on %s\n", ggml_backend_name(backend.get()));
+                return 1;
+            }
+        }
     }
 
     ggml_quantize_free();
