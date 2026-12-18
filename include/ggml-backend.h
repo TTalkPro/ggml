@@ -583,6 +583,20 @@ extern "C" {
     GGML_API bool ggml_backend_weight_tier_set_disk_path(
         ggml_backend_buffer_type_t buft, const char * path);
 
+    // B5: host-written disk spill file. The host writes the raw bytes of a tensor (type +
+    // data) into a file of its own and reports (path, offset, size) to the pool; the pool
+    // refills the tensor from that file on ensure_resident (mmap + page-fault streaming, the
+    // same semantics as the GGUF mapping above). The bytes on disk are byte-for-byte the
+    // tensor image, so evict/refill cycles are numerically identical.
+    //
+    // May be called before registration (the blob is then applied when the tensor is
+    // admitted) or after it (the blob of an already tier2 tensor is moved). size must equal
+    // ggml_nbytes(tensor). The file is not opened here: the host may still be appending to it
+    // while the weights load, so the mapping is deferred to the first ensure_resident.
+    GGML_API bool ggml_backend_weight_tier_set_disk_blob(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor,
+        const char * path, size_t offset, size_t size);
+
     // Make tensor usable for compute: tier0 tensors are permanent, tier1/tier2 tensors are
     // copied into the bounded cache pool (evicting LRU entries as needed). On success the
     // tensor data/buffer point into the pool; after eviction they are restored to their home

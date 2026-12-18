@@ -3516,12 +3516,31 @@ struct ggml_weight_tier_context {
     uint64_t evictions = 0;
     uint64_t disk_reads = 0;
 
-    // B3 disk layer: one read-only mapping of the backing file. Copy-in reads
+    // B3 disk layer: read-only mapping of the backing file. Copy-in reads
     // map + disk_offset, so page faults stream tensor bytes from disk.
-    std::string disk_path;
-    int disk_fd = -1;
-    void * disk_map = NULL;
-    size_t disk_map_size = 0;
+    //
+    // B5: 不止一个文件。宿主可以把某张张量的原始字节(type + 数据)写进自己的
+    //   spill 文件,再用 set_disk_blob 报 (path, offset, size);每个文件一份 mmap,
+    //   读的时候缺页流式。旧 API(set_disk_offset + set_disk_path)仍旧是
+    //   「整份 GGUF 文件的一次 mmap + 文件内偏移」,语义不变。
+    struct disk_file {
+        std::string path;
+        int fd = -1;
+        void * map = NULL;
+        size_t size = 0;
+    };
+    std::vector<disk_file> disk_files;
+    std::unordered_map<std::string, size_t> disk_file_ids;
+    size_t primary_disk_file = SIZE_MAX; // set_disk_path 设的那份(旧 API 的落点)
+
+    // B5: 每张张量自己的落盘位置(宿主写的 spill 文件)。
+    struct disk_blob {
+        std::string path;
+        size_t offset = 0;
+        size_t size = 0;
+    };
+    std::unordered_map<const struct ggml_tensor *, struct disk_blob> blobs;
+    std::unordered_map<const struct ggml_tensor *, struct disk_blob> pending_disk_blobs;
 
     // B4 async residency. Uploads go through async_backend's cpy_host_weight_async (a
     // dedicated copy stream), ordered after copy_wait_event, which the caller records via
@@ -3703,6 +3722,70 @@ static bool ggml_backend_weight_tier_ensure_pool(
     return true;
 }
 
+// B5: 磁盘文件的登记与映射。文件按路径去重(同一份 spill 文件只映射一次)。
+// ctx->mutex is held.
+static size_t ggml_backend_weight_tier_disk_file_id(
+        struct ggml_weight_tier_context * ctx, const std::string & path) {
+    auto it = ctx->disk_file_ids.find(path);
+    if (it != ctx->disk_file_ids.end()) {
+        return it->second;
+    }
+    const size_t id = ctx->disk_files.size();
+    ctx->disk_files.push_back(ggml_weight_tier_context::disk_file());
+    ctx->disk_files[id].path = path;
+    ctx->disk_file_ids[path] = id;
+    return id;
+}
+
+// 打开 + mmap(只读)。文件在映射之后又变大了就重映射(宿主边写边追加的情形);
+// need_end > 0 时顺带校验 [0, need_end) 在文件里。
+// ctx->mutex is held.
+static bool ggml_backend_weight_tier_map_disk_file(
+        struct ggml_weight_tier_context * ctx, size_t id, size_t need_end) {
+    if (id >= ctx->disk_files.size()) {
+        return false;
+    }
+    struct ggml_weight_tier_context::disk_file & file = ctx->disk_files[id];
+    if (file.fd < 0) {
+        file.fd = open(file.path.c_str(), O_RDONLY);
+        if (file.fd < 0) {
+            GGML_LOG_ERROR("%s: failed to open '%s'\n", __func__, file.path.c_str());
+            return false;
+        }
+    }
+    struct stat st;
+    if (fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+        GGML_LOG_ERROR("%s: '%s' is not a readable regular file\n", __func__, file.path.c_str());
+        return false;
+    }
+    const size_t size = (size_t)st.st_size;
+    if (file.map == NULL || file.size != size) {
+        if (file.map != NULL) {
+            munmap(file.map, file.size);
+            file.map = NULL;
+            file.size = 0;
+        }
+        void * map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, file.fd, 0);
+        if (map == MAP_FAILED) {
+            GGML_LOG_ERROR("%s: failed to mmap '%s' (%zu bytes)\n", __func__,
+                file.path.c_str(), size);
+            return false;
+        }
+#ifdef MADV_RANDOM
+        // Tensor reads are random relative to the file; readahead would waste page cache.
+        madvise(map, size, MADV_RANDOM);
+#endif
+        file.map = map;
+        file.size = size;
+    }
+    if (need_end > file.size) {
+        GGML_LOG_ERROR("%s: '%s' is too short (%zu bytes, need %zu)\n", __func__,
+            file.path.c_str(), file.size, need_end);
+        return false;
+    }
+    return true;
+}
+
 static enum ggml_status ggml_backend_weight_tier_copy_in(
         struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor,
         const struct ggml_weight_tier_info * info, size_t offset) {
@@ -3710,19 +3793,37 @@ static enum ggml_status ggml_backend_weight_tier_copy_in(
     if (info->tier == GGML_WEIGHT_TIER_1_HOST) {
         src = tensor->data; // home copy in the host pool, still intact here
     } else {
-        if (ctx->disk_map == NULL) {
-            GGML_LOG_ERROR("%s: tensor %s is tier2 but no disk file was set\n",
-                __func__, tensor->name);
-            return GGML_STATUS_FAILED;
+        // tier2:权威份在磁盘上。两种落点:
+        //   a) 宿主写的 spill 文件(B5:set_disk_blob):那个文件 + 那段偏移;
+        //   b) 旧 API(set_disk_offset):整份文件的一次 mmap + 文件内偏移。
+        auto blob_it = ctx->blobs.find(tensor);
+        if (blob_it != ctx->blobs.end()) {
+            const struct ggml_weight_tier_context::disk_blob & blob = blob_it->second;
+            const size_t id = ggml_backend_weight_tier_disk_file_id(ctx, blob.path);
+            const size_t nbytes = ggml_nbytes(tensor);
+            if (!ggml_backend_weight_tier_map_disk_file(ctx, id, blob.offset + nbytes)) {
+                GGML_LOG_ERROR("%s: cannot map tier2 blob file '%s' for tensor %s\n",
+                    __func__, blob.path.c_str(), tensor->name);
+                return GGML_STATUS_FAILED;
+            }
+            src = (const char *)ctx->disk_files[id].map + blob.offset;
+        } else {
+            if (ctx->primary_disk_file == SIZE_MAX) {
+                GGML_LOG_ERROR("%s: tensor %s is tier2 but no disk file was set\n",
+                    __func__, tensor->name);
+                return GGML_STATUS_FAILED;
+            }
+            const struct ggml_weight_tier_context::disk_file & file =
+                ctx->disk_files[ctx->primary_disk_file];
+            if (info->disk_offset > file.size ||
+                ggml_nbytes(tensor) > file.size - info->disk_offset) {
+                GGML_LOG_ERROR("%s: tensor %s disk range [%zu, %zu) exceeds mapped file (%zu bytes)\n",
+                    __func__, tensor->name, info->disk_offset,
+                    info->disk_offset + ggml_nbytes(tensor), file.size);
+                return GGML_STATUS_FAILED;
+            }
+            src = (const char *)file.map + info->disk_offset;
         }
-        if (info->disk_offset > ctx->disk_map_size ||
-            ggml_nbytes(tensor) > ctx->disk_map_size - info->disk_offset) {
-            GGML_LOG_ERROR("%s: tensor %s disk range [%zu, %zu) exceeds mapped file (%zu bytes)\n",
-                __func__, tensor->name, info->disk_offset,
-                info->disk_offset + ggml_nbytes(tensor), ctx->disk_map_size);
-            return GGML_STATUS_FAILED;
-        }
-        src = (const char *)ctx->disk_map + info->disk_offset;
         ctx->disk_reads++;
     }
 
@@ -3844,6 +3945,16 @@ static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
         auto it = ctx->pending_disk_offsets.find(admission.tensor);
         if (it != ctx->pending_disk_offsets.end()) {
             admission.disk_offset = it->second;
+        }
+        // B5: 宿主报过的 spill 文件落点。落在 tier2 就用它;落在 tier0/tier1 就丢掉
+        // (那份字节不权威,权威份在显存 / 主机池里)。
+        auto bit = ctx->pending_disk_blobs.find(admission.tensor);
+        if (bit != ctx->pending_disk_blobs.end()) {
+            if (admission.tier == GGML_WEIGHT_TIER_2_DISK) {
+                admission.disk_offset = bit->second.offset;
+                ctx->blobs[admission.tensor] = bit->second;
+            }
+            ctx->pending_disk_blobs.erase(bit);
         }
     }
 
@@ -4067,6 +4178,17 @@ enum ggml_status ggml_backend_weight_tier_register_tensor(
 
     ggml_backend_weight_tier_fill_info(&info, tensor, tier, SIZE_MAX, disk_offset,
                                        ggml_nbytes(tensor));
+    // B5: 宿主报过的 spill 文件落点(注册前挂起的)。
+    {
+        auto bit = ctx->pending_disk_blobs.find(tensor);
+        if (bit != ctx->pending_disk_blobs.end()) {
+            if (tier == GGML_WEIGHT_TIER_2_DISK) {
+                info.disk_offset = bit->second.offset;
+                ctx->blobs[tensor] = bit->second;
+            }
+            ctx->pending_disk_blobs.erase(bit);
+        }
+    }
     ctx->infos.emplace(tensor, info);
     ggml_backend_weight_tier_notify(ctx, tensor, &info);
     return GGML_STATUS_SUCCESS;
@@ -4100,43 +4222,64 @@ bool ggml_backend_weight_tier_set_disk_path(
     GGML_LOG_ERROR("%s: tier2 mmap is not supported on Windows yet\n", __func__);
     return false;
 #else
-    const int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        GGML_LOG_ERROR("%s: failed to open '%s'\n", __func__, path);
+    const size_t id = ggml_backend_weight_tier_disk_file_id(ctx, path);
+    if (!ggml_backend_weight_tier_map_disk_file(ctx, id, 0)) {
         return false;
     }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
-        GGML_LOG_ERROR("%s: '%s' is not a readable regular file\n", __func__, path);
-        close(fd);
-        return false;
-    }
-    void * map = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (map == MAP_FAILED) {
-        GGML_LOG_ERROR("%s: failed to mmap '%s' (%zu bytes)\n", __func__, path,
-            (size_t)st.st_size);
-        close(fd);
-        return false;
-    }
-#ifdef MADV_RANDOM
-    // Tensor reads are random relative to the file; readahead would waste page cache.
-    madvise(map, st.st_size, MADV_RANDOM);
-#endif
-
-    if (ctx->disk_map != NULL) {
-        munmap(ctx->disk_map, ctx->disk_map_size);
-    }
-    if (ctx->disk_fd >= 0) {
-        close(ctx->disk_fd);
-    }
-    ctx->disk_fd = fd;
-    ctx->disk_map = map;
-    ctx->disk_map_size = (size_t)st.st_size;
-    ctx->disk_path = path;
+    ctx->primary_disk_file = id;
     GGML_LOG_INFO("%s: tier2 disk layer mapped '%s' (%zu bytes)\n",
-        __func__, path, ctx->disk_map_size);
+        __func__, path, ctx->disk_files[id].size);
     return true;
 #endif
+}
+
+// B5: 宿主写入的磁盘 spill 文件。宿主把某张张量的原始字节(type + 数据)写进
+//   自己的文件,再把 (path, offset, size) 报给池;换入时池从那份文件回填
+//   (mmap + 缺页流式,语义与旧的 GGUF mmap 一致)。
+//
+//   可以在注册前调用(挂起,注册时按落点填进 info),也可以在注册后调用
+//   (改一张已经落在 tier2 的张量的落点)。size 必须等于张量的字节数
+//   (ggml_nbytes),这样换入时的拷贝长度与落盘时写出的字节完全一致 ⇒ 逐位不变。
+//
+//   文件本身不在这里打开:宿主可能边写边追加(装载期),映射推迟到第一次换入
+//   (前向之前),那时文件已经是最终大小。
+bool ggml_backend_weight_tier_set_disk_blob(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor,
+        const char * path, size_t offset, size_t size) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+
+    if (tensor == NULL || path == NULL || path[0] == '\0') {
+        GGML_LOG_ERROR("%s: invalid tensor or path\n", __func__);
+        return false;
+    }
+    const size_t nbytes = ggml_nbytes(tensor);
+    if (size != nbytes) {
+        GGML_LOG_ERROR("%s: tensor %s blob size %zu does not match the tensor size %zu\n",
+            __func__, tensor->name, size, nbytes);
+        return false;
+    }
+
+    struct ggml_weight_tier_context::disk_blob blob;
+    blob.path   = path;
+    blob.offset = offset;
+    blob.size   = size;
+
+    auto it = ctx->infos.find(tensor);
+    if (it == ctx->infos.end()) {
+        // 还没注册:先挂着,注册时按落点填进 info。
+        ctx->pending_disk_blobs[tensor] = blob;
+        return true;
+    }
+    if (it->second.tier != GGML_WEIGHT_TIER_2_DISK) {
+        GGML_LOG_ERROR("%s: tensor %s is not a tier2 tensor (tier %d)\n",
+            __func__, tensor->name, (int)it->second.tier);
+        return false;
+    }
+    ctx->blobs[tensor] = blob;
+    it->second.disk_offset = offset;
+    it->second.size = size;
+    return true;
 }
 
 // Shared by ensure_resident (async = false) and the B4 async entry points (async = true,
@@ -4341,12 +4484,20 @@ void ggml_backend_weight_tier_buffer_type_free(
     if (ctx->owns_async_backend && ctx->async_backend != NULL) {
         ggml_backend_free(ctx->async_backend);
     }
-    if (ctx->disk_map != NULL) {
-        munmap(ctx->disk_map, ctx->disk_map_size);
+    // B5: 所有磁盘文件(旧 API 的那一份 + 宿主的 spill 文件)。
+    for (struct ggml_weight_tier_context::disk_file & file : ctx->disk_files) {
+        if (file.map != NULL) {
+            munmap(file.map, file.size);
+            file.map = NULL;
+            file.size = 0;
+        }
+        if (file.fd >= 0) {
+            close(file.fd);
+            file.fd = -1;
+        }
     }
-    if (ctx->disk_fd >= 0) {
-        close(ctx->disk_fd);
-    }
+    ctx->disk_files.clear();
+    ctx->disk_file_ids.clear();
     delete ctx;
     delete buft;
 }

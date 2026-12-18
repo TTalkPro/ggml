@@ -98,6 +98,17 @@ bool write_disk_fixture(const char * path) {
     return fclose(file) == 0 && ok;
 }
 
+// B5: host-written spill file. The host writes the raw bytes of a tensor into a file of its
+// own and reports (path, offset, size); the pool refills the tensor from that file.
+bool write_spill_fixture(const char * path, const std::vector<unsigned char> & data) {
+    FILE * file = fopen(path, "wb");
+    if (file == NULL) {
+        return false;
+    }
+    const bool ok = fwrite(data.data(), 1, data.size(), file) == data.size();
+    return fclose(file) == 0 && ok;
+}
+
 void admission_test() {
     struct ggml_init_params ctx_params = {
         /* .mem_size   = */ 256*1024,
@@ -447,11 +458,194 @@ void async_cuda_test() {
 
 } // namespace
 
+namespace {
+
+// B5: tier2 tensors whose authoritative copy lives in a host-written spill file.
+// CPU fallback: the pool copies the mapped bytes into the cache pool, evict/refill cycles
+// are byte-for-byte identical, and a blob size that does not match the tensor is rejected.
+void spill_blob_cpu_test() {
+    const char * spill_path = "test-weight-tier-spill.bin";
+    std::vector<unsigned char> spill(8192);
+    for (size_t i = 0; i < spill.size(); i++) {
+        spill[i] = (unsigned char) (i * 31 + 7);
+    }
+    GGML_ASSERT(write_spill_fixture(spill_path, spill));
+
+    struct ggml_init_params ctx_params = {
+        /* .mem_size   = */ 256*1024,
+        /* .mem_buffer = */ NULL,
+        /* .no_alloc   = */ true,
+    };
+    struct ggml_context * ctx = ggml_init(ctx_params);
+    GGML_ASSERT(ctx != NULL);
+
+    // vram_limit 4096 with a 3584-byte cache reserve leaves a 512-byte tier0 budget: t0
+    // (256 B) is a permanent tier0 resident, t1 (1024 B) gets a tier1 home and t2/t3
+    // (3072 B / 512 B) fall through to tier2. The leftover 3840-byte cache pool fits the
+    // biggest tier2 tensor.
+    struct ggml_tensor * t0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1);    // 256 B
+    struct ggml_tensor * t1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 1);   // 1024 B
+    struct ggml_tensor * t2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 768, 1);   // 3072 B
+    struct ggml_tensor * t3 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1);   // 512 B
+    ggml_set_name(t0, "spill.tier0");
+    ggml_set_name(t1, "spill.tier1");
+    ggml_set_name(t2, "spill.tier2.a");
+    ggml_set_name(t3, "spill.tier2.b");
+
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+    struct ggml_weight_tier_params params = {
+        /* .vram_buft            = */ cpu_buft,
+        /* .host_buft            = */ cpu_buft,
+        /* .vram_limit           = */ 4096,
+        /* .host_limit           = */ 1024,
+        /* .cache_reserve        = */ 3584,
+        /* .on_tensor_assigned   = */ NULL,
+        /* .user_data            = */ NULL,
+    };
+    ggml_backend_buffer_type_t buft = ggml_backend_weight_tier_buffer_type(&params);
+    GGML_ASSERT(buft != NULL);
+
+    // A blob reported before registration is applied when the tensor is admitted.
+    GGML_ASSERT(ggml_backend_weight_tier_set_disk_blob(buft, t3, spill_path, 1024, 512));
+
+    struct ggml_tensor * tensors[4] = { t0, t1, t2, t3 };
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer_n(buft, tensors, 4);
+    GGML_ASSERT(buffer != NULL);
+
+    struct ggml_weight_tier_info info;
+    GGML_ASSERT(ggml_backend_weight_tier_get_info(buft, t2, &info));
+    GGML_ASSERT(info.tier == GGML_WEIGHT_TIER_2_DISK);
+    GGML_ASSERT(info.size == 3072);
+
+    // A blob reported after registration moves the tier2 tensor to that file/offset.
+    GGML_ASSERT(ggml_backend_weight_tier_set_disk_blob(buft, t2, spill_path, 4096, 3072));
+    GGML_ASSERT(ggml_backend_weight_tier_get_info(buft, t2, &info));
+    GGML_ASSERT(info.disk_offset == 4096);
+    GGML_ASSERT(info.size == 3072);
+
+    // The blob size must match the tensor size, and only tier2 tensors can have one.
+    GGML_ASSERT(!ggml_backend_weight_tier_set_disk_blob(buft, t2, spill_path, 4096, 123));
+    GGML_ASSERT(!ggml_backend_weight_tier_set_disk_blob(buft, t0, spill_path, 0, 256));
+    GGML_ASSERT(!ggml_backend_weight_tier_set_disk_blob(buft, t2, "", 0, 3072));
+
+    // Fill in from the spill file: the bytes must be the file's bytes, bit for bit.
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t2) == GGML_STATUS_SUCCESS);
+    const unsigned char * t2_bytes = (const unsigned char *)t2->data;
+    GGML_ASSERT(t2_bytes != NULL);
+    GGML_ASSERT(std::memcmp(t2_bytes, spill.data() + 4096, 3072) == 0);
+
+    // Evict and refill: the bytes come back unchanged.
+    GGML_ASSERT(ggml_backend_weight_tier_evict(buft, t2));
+    GGML_ASSERT(t2->data == NULL);
+    GGML_ASSERT(t2->buffer == NULL);
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t2) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(std::memcmp(t2_bytes, spill.data() + 4096, 3072) == 0);
+
+    // The blob reported before registration works the same way.
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t3) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(std::memcmp(t3->data, spill.data() + 1024, 512) == 0);
+
+    // The async entry points fall back to the synchronous copy-in for tier2.
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident_async(buft, t2) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(std::memcmp(t2_bytes, spill.data() + 4096, 3072) == 0);
+
+    struct ggml_weight_tier_stats stats;
+    GGML_ASSERT(ggml_backend_weight_tier_get_stats(buft, &stats));
+    GGML_ASSERT(stats.disk_used == 3072 + 512);
+    GGML_ASSERT(stats.disk_reads == 3);
+
+    ggml_backend_buffer_free(buffer);
+    ggml_backend_weight_tier_buffer_type_free(buft);
+    ggml_free(ctx);
+    remove(spill_path);
+}
+
+// B5 with a real GPU: the tier2 tensor is refilled into the GPU cache pool from the
+// host-written spill file and the bytes read back are identical.
+void spill_blob_cuda_test() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (dev == NULL) {
+        printf("test-weight-tier: no GPU device, spill_blob_cuda_test skipped\n");
+        return;
+    }
+    ggml_backend_t backend = ggml_backend_dev_init(dev, NULL);
+    GGML_ASSERT(backend != NULL);
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(backend);
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    if (host_buft == NULL) {
+        host_buft = ggml_backend_cpu_buffer_type();
+    }
+
+    const char * spill_path = "test-weight-tier-spill-cuda.bin";
+    std::vector<unsigned char> spill(4096);
+    for (size_t i = 0; i < spill.size(); i++) {
+        spill[i] = (unsigned char) (i * 17 + 5);
+    }
+    GGML_ASSERT(write_spill_fixture(spill_path, spill));
+
+    struct ggml_init_params ctx_params = {
+        /* .mem_size   = */ 256*1024,
+        /* .mem_buffer = */ NULL,
+        /* .no_alloc   = */ true,
+    };
+    struct ggml_context * ctx = ggml_init(ctx_params);
+    GGML_ASSERT(ctx != NULL);
+
+    struct ggml_tensor * t0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 1);  // 256 B, tier0
+    struct ggml_tensor * t1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 1); // 4096 B, tier2
+    ggml_set_name(t0, "spill.cuda.tier0");
+    ggml_set_name(t1, "spill.cuda.tier2");
+
+    struct ggml_weight_tier_params params = {
+        /* .vram_buft            = */ gpu_buft,
+        /* .host_buft            = */ host_buft,
+        /* .vram_limit           = */ 8192,
+        /* .host_limit           = */ 0,
+        /* .cache_reserve        = */ 4096,
+        /* .on_tensor_assigned   = */ NULL,
+        /* .user_data            = */ NULL,
+        /* .async_backend        = */ backend,
+    };
+    ggml_backend_buffer_type_t buft = ggml_backend_weight_tier_buffer_type(&params);
+    GGML_ASSERT(buft != NULL);
+
+    struct ggml_tensor * tensors[2] = { t0, t1 };
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer_n(buft, tensors, 2);
+    GGML_ASSERT(buffer != NULL);
+
+    struct ggml_weight_tier_info info;
+    GGML_ASSERT(ggml_backend_weight_tier_get_info(buft, t1, &info));
+    GGML_ASSERT(info.tier == GGML_WEIGHT_TIER_2_DISK);
+    GGML_ASSERT(ggml_backend_weight_tier_set_disk_blob(buft, t1, spill_path, 0, 4096));
+
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t1) == GGML_STATUS_SUCCESS);
+    std::vector<unsigned char> got(4096);
+    ggml_backend_tensor_get(t1, got.data(), 0, got.size());
+    GGML_ASSERT(got == spill);
+
+    // Evict and refill through the GPU pool: the bytes must not drift.
+    GGML_ASSERT(ggml_backend_weight_tier_evict(buft, t1));
+    GGML_ASSERT(t1->data == NULL);
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t1) == GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_get(t1, got.data(), 0, got.size());
+    GGML_ASSERT(got == spill);
+
+    ggml_backend_buffer_free(buffer);
+    ggml_backend_weight_tier_buffer_type_free(buft);
+    ggml_backend_free(backend);
+    ggml_free(ctx);
+    remove(spill_path);
+}
+
+} // namespace
+
 int main() {
     ggml_backend_load_all(); // dynamic backends (CUDA) for async_cuda_test
     admission_test();
     runtime_cache_test();
     async_cuda_test();
+    spill_blob_cpu_test();
+    spill_blob_cuda_test();
     printf("test-weight-tier: OK\n");
     return 0;
 }
