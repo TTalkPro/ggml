@@ -1860,6 +1860,47 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         GGML_ASSERT(*cur_backend_id != -1);
     }
 
+    // pass 4b: row-lookup tables live on the host (weights with a host buffer, e.g. a mapped token
+    //   embedding used only via get_rows). Running those get_rows nodes on a compute backend makes
+    //   the scheduler materialize the whole table in the backend's compute buffer (a 151936x4096
+    //   BF16 table => ~1.2 GB, H3-Image-PE's 248320x5120 => 2.4 GB => OOM on a 16 GB card).
+    //   Running them on the backend that owns the source buffer instead only moves the [d, n]
+    //   result. The gathered rows are identical on every backend (pure row copy), so this only
+    //   changes where the copy happens.
+    {
+        int host_backend_id = -1;
+        for (int b = 0; b < sched->n_backends; b++) {
+            if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[b])) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                host_backend_id = b;
+                break;
+            }
+        }
+        if (host_backend_id != -1) {
+            for (int i = 0; i < graph->n_nodes; i++) {
+                struct ggml_tensor * node = graph->nodes[i];
+                if (node->op != GGML_OP_GET_ROWS || node->src[0] == NULL) {
+                    continue;
+                }
+                struct ggml_tensor * src = node->src[0]->view_src ? node->src[0]->view_src : node->src[0];
+                if (src->buffer == NULL || src->op != GGML_OP_NONE) {
+                    continue;  // views of compute tensors / graph-internal tensors keep their own assignment
+                }
+                ggml_backend_buffer_type_t src_buft = ggml_backend_buffer_get_type(src->buffer);
+                bool host_buffer = true;
+                for (int b = 0; b < sched->n_backends; b++) {
+                    if (b != host_backend_id && ggml_backend_get_device(sched->backends[b]) == ggml_backend_buft_get_device(src_buft)) {
+                        host_buffer = false;
+                        break;
+                    }
+                }
+                if (host_buffer) {
+                    tensor_backend_id(node) = host_backend_id;
+                    tensor_backend_id(node->src[0]) = host_backend_id;
+                }
+            }
+        }
+    }
+
     // pass 5: split graph, find tensors that need to be copied
     {
         int i_split = 0;
