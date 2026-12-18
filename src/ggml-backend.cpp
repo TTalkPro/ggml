@@ -4474,6 +4474,54 @@ static enum ggml_status ggml_backend_weight_tier_ensure_resident_impl(
         return status;
     }
 
+    // The quantized-weight padding (the bytes between ggml_nbytes and the end of the
+    // backend's allocation) must be zero, exactly like ggml_backend_cuda_buffer_init_tensor
+    // does for a regular weight buffer: the CUDA MMQ kernels read whole 16 byte chunks and
+    // therefore touch that padding. A cache pool slot is a bare buft_alloc_buffer (it never
+    // goes through init_tensor) and is reused after an eviction, so its padding still holds
+    // the previous occupant's bytes -> the kernel reads wrong values (observed: NVFP4 weights
+    // paged in through the pool give a wrong result, while the same weights in a regular
+    // weight buffer are bitwise correct). Zero [nbytes, slot) on the backend, ordered before
+    // the consumer kernel (same stream as the copy when async).
+    {
+        const size_t nbytes = ggml_nbytes(tensor);
+        // S-71 B6 debug switch: SEXTANT_TIER_NO_PADFIX=1 keeps the old behaviour (no
+        // padding zeroing) so the fix can be A/B tested on the same binary.
+        static const bool no_padfix = [] {
+            const char * e = getenv("SEXTANT_TIER_NO_PADFIX");
+            return e != NULL && e[0] == '1';
+        }();
+        if (slot > nbytes) {
+            const size_t pad = slot - nbytes;
+            const char * dump = getenv("SEXTANT_TIER_DUMP_NVFP4");
+            if (dump && dump[0] == '1') {
+                // what is in the padding of the slot right now? (before we zero it)
+                std::vector<uint8_t> pad_bytes(pad, 0);
+                struct ggml_tensor tmp_read = *tensor;
+                tmp_read.buffer = ctx->cache_buffer;
+                tmp_read.data   = ctx->cache_base + offset + nbytes;
+                tmp_read.view_src = NULL;
+                ggml_backend_tensor_get(&tmp_read, pad_bytes.data(), 0, pad);
+                size_t nonzero = 0;
+                for (size_t i = 0; i < pad; ++i) {
+                    nonzero += pad_bytes[i] != 0 ? 1 : 0;
+                }
+                GGML_LOG_INFO("[tier-pad] %s nbytes=%zu slot=%zu pad=%zu nonzero_before=%zu first=%02x%02x%02x%02x\n",
+                    tensor->name, nbytes, slot, pad, nonzero,
+                    pad > 0 ? pad_bytes[0] : 0, pad > 1 ? pad_bytes[1] : 0,
+                    pad > 2 ? pad_bytes[2] : 0, pad > 3 ? pad_bytes[3] : 0);
+            }
+            if (!no_padfix) {
+                std::vector<uint8_t> zeros(pad, 0);
+                struct ggml_tensor tmp_pad = *tensor;
+                tmp_pad.buffer = ctx->cache_buffer;
+                tmp_pad.data   = ctx->cache_base + offset + nbytes;
+                tmp_pad.view_src = NULL;
+                ggml_backend_tensor_set(&tmp_pad, zeros.data(), 0, pad);
+            }
+        }
+    }
+
     tensor->data = ctx->cache_base + offset;
     tensor->buffer = ctx->cache_buffer;
 
