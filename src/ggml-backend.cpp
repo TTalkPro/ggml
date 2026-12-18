@@ -3516,6 +3516,11 @@ struct ggml_weight_tier_context {
     uint64_t evictions = 0;
     uint64_t disk_reads = 0;
 
+    // S-71 B6:the group the consumer is about to read (pinned). Pinned entries are never
+    // evicted: the prefetch of the next group must not overwrite the slots the current
+    // graph is reading.
+    std::unordered_set<const struct ggml_tensor *> pinned;
+
     // B3 disk layer: read-only mapping of the backing file. Copy-in reads
     // map + disk_offset, so page faults stream tensor bytes from disk.
     //
@@ -3661,6 +3666,18 @@ static bool ggml_backend_weight_tier_cache_alloc(
     return false;
 }
 
+// The LRU entry that may be evicted: the oldest one that is not pinned (the current
+// consumer's group). ctx->mutex is held.
+static std::list<struct ggml_weight_tier_context::cache_entry>::iterator
+ggml_backend_weight_tier_find_evictable(struct ggml_weight_tier_context * ctx) {
+    for (auto it = ctx->lru.rbegin(); it != ctx->lru.rend(); ++it) {
+        if (ctx->pinned.count(it->tensor) == 0) {
+            return std::prev(it.base());
+        }
+    }
+    return ctx->lru.end();
+}
+
 // B4: block until every in-flight upload has landed. The single done event is re-recorded
 // after each copy on the same copy stream, so synchronizing on it covers all of them.
 static void ggml_backend_weight_tier_drain(struct ggml_weight_tier_context * ctx) {
@@ -3675,11 +3692,18 @@ static void ggml_backend_weight_tier_drain(struct ggml_weight_tier_context * ctx
 }
 
 static void ggml_backend_weight_tier_drop_entry(
-        struct ggml_weight_tier_context * ctx, std::list<struct ggml_weight_tier_context::cache_entry>::iterator it) {
+        struct ggml_weight_tier_context * ctx, std::list<struct ggml_weight_tier_context::cache_entry>::iterator it,
+        bool prefetch = false) {
     // No write-back: weights are read-only after load, so the home-tier copy (host pool or
     // disk) stays authoritative. Eviction is just dropping the pool copy.
-    // A slot whose upload is still in flight cannot be handed to another tensor yet.
-    ggml_backend_weight_tier_drain(ctx);
+    // A slot whose upload is still in flight cannot be handed to another tensor yet --
+    // unless the caller is only prefetching on the same in-order copy stream: there the new
+    // upload is already ordered after both the old upload and the previous compute graph
+    // (copy_wait_event), and the consumer waits on copy_done_event. Waiting here would just
+    // serialize the CPU behind the copy stream it is trying to keep busy.
+    if (!prefetch) {
+        ggml_backend_weight_tier_drain(ctx);
+    }
     struct ggml_tensor * tensor = it->tensor;
     tensor->data = it->home_data;
     tensor->buffer = it->home_buffer;
@@ -3929,8 +3953,9 @@ static bool ggml_backend_weight_tier_copy_in_async(
     return true;
 }
 
-static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
-        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n_impl(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors,
+        bool atomic_group) {
     struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
     std::lock_guard<std::mutex> lock(ctx->mutex);
 
@@ -3956,6 +3981,8 @@ static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
     size_t vram_size = 0;
     size_t host_size = 0;
     size_t disk_size = 0;
+    size_t total_vram = 0;
+    size_t total_host = 0;
 
     for (int i = 0; i < n_tensors; i++) {
         struct ggml_tensor * tensor = tensors[i];
@@ -3971,7 +3998,14 @@ static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
 
         const size_t vram_tensor_size = ggml_backend_weight_tier_padded_size(ctx->vram_buft, tensor);
         const size_t host_tensor_size = ggml_backend_weight_tier_padded_size(ctx->host_buft, tensor);
-        if (ctx->vram_used + vram_size + vram_tensor_size <=
+        if (atomic_group) {
+            // whole group in one tier (S-71 B6): a block group must not be split across
+            // tiers, otherwise the part on the host is staged by the scheduler into a
+            // non-WEIGHTS buffer and the CUDA MMQ path takes another branch (the numbers
+            // stop matching the resident path).
+            total_vram += vram_tensor_size;
+            total_host += host_tensor_size;
+        } else if (ctx->vram_used + vram_size + vram_tensor_size <=
                 ggml_backend_weight_tier_vram_budget(ctx)) {
             vram_size += vram_tensor_size;
             admissions.push_back({ tensor, GGML_WEIGHT_TIER_0_VRAM, vram_tensor_size, SIZE_MAX });
@@ -3981,6 +4015,39 @@ static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
         } else {
             disk_size += ggml_nbytes(tensor);
             admissions.push_back({ tensor, GGML_WEIGHT_TIER_2_DISK, ggml_nbytes(tensor), SIZE_MAX });
+        }
+    }
+
+    if (atomic_group) {
+        // the decision is taken once for the whole group
+        enum ggml_weight_tier tier = GGML_WEIGHT_TIER_2_DISK;
+        if (ctx->vram_used + total_vram <= ggml_backend_weight_tier_vram_budget(ctx)) {
+            tier = GGML_WEIGHT_TIER_0_VRAM;
+            vram_size = total_vram;
+        } else if (ctx->host_used + total_host <= ctx->host_limit) {
+            tier = GGML_WEIGHT_TIER_1_HOST;
+            host_size = total_host;
+        } else {
+            disk_size = 0;
+            for (struct ggml_tensor ** t = tensors; t != tensors + n_tensors; t++) {
+                disk_size += ggml_nbytes(*t);
+            }
+        }
+        for (int i = 0; i < n_tensors; i++) {
+            struct ggml_tensor * tensor = tensors[i];
+            const size_t vram_tensor_size = ggml_backend_weight_tier_padded_size(ctx->vram_buft, tensor);
+            const size_t host_tensor_size = ggml_backend_weight_tier_padded_size(ctx->host_buft, tensor);
+            switch (tier) {
+                case GGML_WEIGHT_TIER_0_VRAM:
+                    admissions.push_back({ tensor, GGML_WEIGHT_TIER_0_VRAM, vram_tensor_size, SIZE_MAX });
+                    break;
+                case GGML_WEIGHT_TIER_1_HOST:
+                    admissions.push_back({ tensor, GGML_WEIGHT_TIER_1_HOST, host_tensor_size, SIZE_MAX });
+                    break;
+                default:
+                    admissions.push_back({ tensor, GGML_WEIGHT_TIER_2_DISK, ggml_nbytes(tensor), SIZE_MAX });
+                    break;
+            }
         }
     }
 
@@ -4101,6 +4168,18 @@ static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
         return ggml_backend_multi_buffer_alloc_buffer(buffers, n_buffers);
     }
     return ggml_backend_buffer_init(buft, {}, NULL, 0);
+}
+
+static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    return ggml_backend_weight_tier_alloc_buffer_n_impl(buft, tensors, n_tensors, false);
+}
+
+// S-71 B6:admit a whole block group into one tier (tier0 if the group fits in the vram
+// budget, else tier1, else tier2). Never splits a group across tiers.
+ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n_atomic(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    return ggml_backend_weight_tier_alloc_buffer_n_impl(buft, tensors, n_tensors, true);
 }
 
 static bool ggml_backend_weight_tier_is_host(ggml_backend_buffer_type_t buft) {
@@ -4329,7 +4408,7 @@ bool ggml_backend_weight_tier_set_disk_blob(
 // ctx->mutex held by the caller). Async falls back to the synchronous copy when the copy
 // stream path is unavailable (tier2, CPU vram_buft, backend without cpy_host_weight_async).
 static enum ggml_status ggml_backend_weight_tier_ensure_resident_impl(
-        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor, bool async) {
+        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor, bool async, bool prefetch = false) {
     if (tensor == NULL) {
         return GGML_STATUS_FAILED;
     }
@@ -4360,12 +4439,13 @@ static enum ggml_status ggml_backend_weight_tier_ensure_resident_impl(
 
     size_t offset = 0;
     while (!ggml_backend_weight_tier_cache_alloc(ctx, slot, &offset)) {
-        if (ctx->lru.empty()) {
-            GGML_LOG_ERROR("%s: cache pool (%zu bytes) cannot fit %s (%zu bytes)\n",
+        auto victim = ggml_backend_weight_tier_find_evictable(ctx);
+        if (victim == ctx->lru.end()) {
+            GGML_LOG_ERROR("%s: cache pool (%zu bytes) cannot fit %s (%zu bytes) without evicting a pinned group\n",
                 __func__, ctx->cache_capacity, tensor->name, slot);
             return GGML_STATUS_ALLOC_FAILED;
         }
-        ggml_backend_weight_tier_drop_entry(ctx, std::prev(ctx->lru.end()));
+        ggml_backend_weight_tier_drop_entry(ctx, victim, prefetch);
     }
 
     // Capture the home pointers before they are replaced by the pool copy. Tier2's home
@@ -4439,6 +4519,62 @@ enum ggml_status ggml_backend_weight_tier_ensure_resident_group_async(
         }
     }
     return GGML_STATUS_SUCCESS;
+}
+
+// S-71 B6:pin the group the consumer is about to read. Pinned entries are not evictable, so
+// the prefetch of the next group cannot overwrite the slots the running graph reads.
+void ggml_backend_weight_tier_pin_group(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->pinned.clear();
+    for (int i = 0; i < n_tensors; i++) {
+        if (tensors[i] != NULL) {
+            ctx->pinned.insert(tensors[i]);
+        }
+    }
+}
+
+// S-71 B6:start the upload of the NEXT group without waiting for it. The copies run on the
+// pool's copy stream, so they overlap with the graph the consumer is about to run (the same
+// trick ggml-sched uses for host weights). Tensors that do not fit (every free slot is
+// pinned) are left alone: the consumer's ensure call will pull them in.
+//
+// Unlike ensure_resident_group_async this never fails: a group that cannot be placed is
+// simply not prefetched.
+void ggml_backend_weight_tier_prefetch_group(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    for (int i = 0; i < n_tensors; i++) {
+        struct ggml_tensor * tensor = tensors[i];
+        if (tensor == NULL) {
+            continue;
+        }
+        auto info_it = ctx->infos.find(tensor);
+        if (info_it == ctx->infos.end()) {
+            continue; // not registered (tier0 / unknown): nothing to page in
+        }
+        if (info_it->second.tier == GGML_WEIGHT_TIER_0_VRAM) {
+            continue; // permanent
+        }
+        if (ctx->resident.find(tensor) != ctx->resident.end()) {
+            continue; // already in the pool
+        }
+        const enum ggml_status status = ggml_backend_weight_tier_ensure_resident_impl(ctx, tensor, true, true);
+        if (status != GGML_STATUS_SUCCESS) {
+            GGML_LOG_DEBUG("%s: prefetch of %s skipped (status %d)\n",
+                __func__, tensor->name, (int)status);
+        }
+    }
+}
+
+// S-71 B6: the graph that owned the pinned group has finished (its compute is enqueued and
+// the copy stream is ordered behind it) ⇒ release the pin so the next group can evict.
+void ggml_backend_weight_tier_unpin(ggml_backend_buffer_type_t buft) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ctx->pinned.clear();
 }
 
 ggml_backend_event_t ggml_backend_weight_tier_get_event(ggml_backend_buffer_type_t buft) {

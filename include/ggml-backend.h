@@ -615,6 +615,11 @@ extern "C" {
     GGML_API bool ggml_backend_weight_tier_evict(
         ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
 
+    // S-71 B6: admit a whole block group into one tier (tier0 if the group fits in the vram
+    // budget, else tier1, else tier2). A group is never split across tiers.
+    GGML_API ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n_atomic(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+
     // B4 async residency (tier1 only; tier2 falls back to the synchronous copy-in).
     //
     // The upload runs on the backend's copy stream (cpy_host_weight_async), ordered after the
@@ -632,6 +637,23 @@ extern "C" {
 
     // Request residency of a block group (same semantics, one lock acquisition, in order).
     GGML_API enum ggml_status ggml_backend_weight_tier_ensure_resident_group_async(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+
+    // S-71 B6: pin the group the consumer is about to read. Pinned entries are never evicted,
+    // so the prefetch of the next group cannot overwrite a slot the running graph reads.
+    GGML_API void ggml_backend_weight_tier_pin_group(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+
+    // S-71 B6: release the pin of the graph that just finished. Called after the graph's
+    // compute has been enqueued (notify_graph_done): the copy stream re-fills any evicted
+    // slot only after the wait event recorded here, so the running graph is still safe.
+    GGML_API void ggml_backend_weight_tier_unpin(ggml_backend_buffer_type_t buft);
+
+    // S-71 B6: start the upload of the NEXT group without waiting for it, so that it overlaps
+    // with the graph the consumer runs now (the same trick ggml-sched uses for host weights).
+    // Never fails: a group that does not fit (every free slot is pinned) is simply not
+    // prefetched and is pulled in by the consumer's ensure call.
+    GGML_API void ggml_backend_weight_tier_prefetch_group(
         ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
 
     // Event recorded after the most recent async copy (NULL if none is in flight). Order the
