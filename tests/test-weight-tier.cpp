@@ -283,8 +283,11 @@ void runtime_cache_test() {
 
     // Refill t3 after an explicit evict: the freed tail gap is reused (first fit).
     GGML_ASSERT(ggml_backend_weight_tier_evict(buft, t3));
-    GGML_ASSERT(t3->data == NULL); // evicted tier2 restores to the metadata-only state
-    GGML_ASSERT(t3->buffer == NULL);
+    // An evicted tier2 tensor keeps its mmap-backed CPU home view, so a graph whose
+    // working set exceeds the cache can still treat it as a host weight.
+    GGML_ASSERT(t3->data != NULL);
+    GGML_ASSERT(t3->buffer != NULL);
+    GGML_ASSERT(ggml_backend_buffer_is_host(t3->buffer));
     GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t3) == GGML_STATUS_SUCCESS);
     expect_bytes(t3, 0xBB);
     expect_stats(buft, 1280, 3072, 3072, 2048, 3072, 1, 4, 2, 2);
@@ -304,9 +307,11 @@ void runtime_cache_test() {
     GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t1) == GGML_STATUS_SUCCESS);
     expect_bytes(t1, 0xAA);
     GGML_ASSERT(!ggml_backend_weight_tier_is_resident(buft, t3));
-    GGML_ASSERT(t3->data == NULL);
+    GGML_ASSERT(t3->data != NULL);
+    GGML_ASSERT(ggml_backend_buffer_is_host(t3->buffer));
     GGML_ASSERT(!ggml_backend_weight_tier_is_resident(buft, t4));
-    GGML_ASSERT(t4->data == NULL);
+    GGML_ASSERT(t4->data != NULL);
+    GGML_ASSERT(ggml_backend_buffer_is_host(t4->buffer));
     GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t1) == GGML_STATUS_SUCCESS);
     expect_stats(buft, 1280, 2048, 3072, 2048, 3072, 2, 6, 5, 3);
 
@@ -536,8 +541,11 @@ void spill_blob_cpu_test() {
 
     // Evict and refill: the bytes come back unchanged.
     GGML_ASSERT(ggml_backend_weight_tier_evict(buft, t2));
-    GGML_ASSERT(t2->data == NULL);
-    GGML_ASSERT(t2->buffer == NULL);
+    // The mmap view is a different address from the fixture vector, but its contents are
+    // the same authoritative spill bytes.
+    GGML_ASSERT(t2->data != NULL);
+    GGML_ASSERT(t2->buffer != NULL);
+    GGML_ASSERT(ggml_backend_buffer_is_host(t2->buffer));
     GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t2) == GGML_STATUS_SUCCESS);
     GGML_ASSERT(std::memcmp(t2_bytes, spill.data() + 4096, 3072) == 0);
 
@@ -623,9 +631,11 @@ void spill_blob_cuda_test() {
     ggml_backend_tensor_get(t1, got.data(), 0, got.size());
     GGML_ASSERT(got == spill);
 
-    // Evict and refill through the GPU pool: the bytes must not drift.
+    // Evict and refill through the GPU pool: the bytes must not drift and the host view
+    // remains valid while the tensor is not in the GPU cache.
     GGML_ASSERT(ggml_backend_weight_tier_evict(buft, t1));
-    GGML_ASSERT(t1->data == NULL);
+    GGML_ASSERT(t1->data != NULL);
+    GGML_ASSERT(ggml_backend_buffer_is_host(t1->buffer));
     GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, t1) == GGML_STATUS_SUCCESS);
     ggml_backend_tensor_get(t1, got.data(), 0, got.size());
     GGML_ASSERT(got == spill);
@@ -639,6 +649,77 @@ void spill_blob_cuda_test() {
 
 } // namespace
 
+namespace {
+
+// A graph can reference more tier2 weights than the cache pool can hold. Each tensor is
+// made resident, then evicted by a later tensor in the same logical working set. The
+// scheduler must still see a valid host home view and reads must return the exact spill
+// bytes, not ordinary compute-buffer garbage.
+void spill_blob_overcommit_cpu_test() {
+    const char * spill_path = "test-weight-tier-spill-overcommit.bin";
+    std::vector<unsigned char> spill(4096);
+    for (size_t i = 0; i < spill.size(); i++) {
+        spill[i] = (unsigned char) (i * 53 + 11);
+    }
+    GGML_ASSERT(write_spill_fixture(spill_path, spill));
+
+    struct ggml_init_params ctx_params = {
+        /* .mem_size   = */ 256*1024,
+        /* .mem_buffer = */ NULL,
+        /* .no_alloc   = */ true,
+    };
+    struct ggml_context * ctx = ggml_init(ctx_params);
+    GGML_ASSERT(ctx != NULL);
+
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+    struct ggml_weight_tier_params params = {
+        /* .vram_buft            = */ cpu_buft,
+        /* .host_buft            = */ cpu_buft,
+        /* .vram_limit           = */ 512,
+        /* .host_limit           = */ 0,
+        /* .cache_reserve        = */ 512,
+        /* .on_tensor_assigned   = */ NULL,
+        /* .user_data            = */ NULL,
+    };
+    ggml_backend_buffer_type_t buft = ggml_backend_weight_tier_buffer_type(&params);
+    GGML_ASSERT(buft != NULL);
+
+    // Tier0 is reserved and the cache pool is only large enough for one 512-byte tensor.
+    // Every registered tensor therefore falls to tier2 and evicts the previous one.
+    struct ggml_tensor * tensors[4];
+    for (int i = 0; i < 4; ++i) {
+        tensors[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 1); // 512 B
+        ggml_set_name(tensors[i], "spill.overcommit");
+        GGML_ASSERT(ggml_backend_weight_tier_set_disk_blob(
+            buft, tensors[i], spill_path, i * 512, 512));
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer_n(buft, tensors, 4);
+    GGML_ASSERT(buffer != NULL);
+
+    for (int i = 0; i < 4; ++i) {
+        GGML_ASSERT(ggml_backend_weight_tier_ensure_resident(buft, tensors[i]) ==
+                    GGML_STATUS_SUCCESS);
+    }
+    GGML_ASSERT(ggml_backend_weight_tier_is_resident(buft, tensors[3]));
+    for (int i = 0; i < 3; ++i) {
+        struct ggml_weight_tier_info info;
+        GGML_ASSERT(ggml_backend_weight_tier_get_info(buft, tensors[i], &info));
+        GGML_ASSERT(info.tier == GGML_WEIGHT_TIER_2_DISK);
+        GGML_ASSERT(!ggml_backend_weight_tier_is_resident(buft, tensors[i]));
+        GGML_ASSERT(tensors[i]->buffer != NULL);
+        GGML_ASSERT(ggml_backend_buffer_is_host(tensors[i]->buffer));
+        GGML_ASSERT(std::memcmp(tensors[i]->data, spill.data() + i * 512, 512) == 0);
+    }
+
+    ggml_backend_buffer_free(buffer);
+    ggml_backend_weight_tier_buffer_type_free(buft);
+    ggml_free(ctx);
+    remove(spill_path);
+}
+
+} // namespace
+
 int main() {
     ggml_backend_load_all(); // dynamic backends (CUDA) for async_cuda_test
     admission_test();
@@ -646,6 +727,7 @@ int main() {
     async_cuda_test();
     spill_blob_cpu_test();
     spill_blob_cuda_test();
+    spill_blob_overcommit_cpu_test();
     printf("test-weight-tier: OK\n");
     return 0;
 }

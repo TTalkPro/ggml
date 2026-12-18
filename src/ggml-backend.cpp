@@ -3501,7 +3501,7 @@ struct ggml_weight_tier_context {
         size_t offset;
         size_t size;        // pool bytes occupied (padded alloc size)
         void * home_data;   // tier1: host pool pointer; tier2: NULL
-        ggml_backend_buffer_t home_buffer; // tier1: host backing buffer; tier2: NULL
+        ggml_backend_buffer_t home_buffer; // tier1: host backing buffer; tier2: mmap-backed CPU buffer
     };
     ggml_backend_buffer_t cache_buffer = NULL;
     char * cache_base = NULL;
@@ -3528,6 +3528,7 @@ struct ggml_weight_tier_context {
         int fd = -1;
         void * map = NULL;
         size_t size = 0;
+        ggml_backend_buffer_t home_buffer = NULL;
     };
     std::vector<disk_file> disk_files;
     std::unordered_map<std::string, size_t> disk_file_ids;
@@ -3760,6 +3761,11 @@ static bool ggml_backend_weight_tier_map_disk_file(
     }
     const size_t size = (size_t)st.st_size;
     if (file.map == NULL || file.size != size) {
+        if (file.map != NULL && file.home_buffer != NULL) {
+            GGML_LOG_ERROR("%s: cannot remap in-use tier2 file '%s' (%zu -> %zu bytes)\n",
+                __func__, file.path.c_str(), file.size, size);
+            return false;
+        }
         if (file.map != NULL) {
             munmap(file.map, file.size);
             file.map = NULL;
@@ -3786,43 +3792,80 @@ static bool ggml_backend_weight_tier_map_disk_file(
     return true;
 }
 
+// Resolve the authoritative tier2 bytes and expose the whole mapped file as a host
+// weight buffer. A tier cache can hold only a subset of a graph's working set. Tier1
+// falls back to its home host buffer when it is evicted; without this CPU-backed view
+// an evicted tier2 tensor would have NULL data and the scheduler would allocate garbage.
+// ctx->mutex is held.
+static enum ggml_status ggml_backend_weight_tier_resolve_disk(
+        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor,
+        const struct ggml_weight_tier_info * info, size_t * file_id,
+        void ** data, ggml_backend_buffer_t * home_buffer) {
+    const size_t nbytes = ggml_nbytes(tensor);
+    if (ctx->blobs.find(tensor) != ctx->blobs.end()) {
+        const struct ggml_weight_tier_context::disk_blob & blob = ctx->blobs[tensor];
+        const size_t id = ggml_backend_weight_tier_disk_file_id(ctx, blob.path);
+        if (!ggml_backend_weight_tier_map_disk_file(ctx, id, blob.offset + nbytes)) {
+            GGML_LOG_ERROR("%s: cannot map tier2 blob file '%s' for tensor %s\n",
+                __func__, blob.path.c_str(), tensor->name);
+            return GGML_STATUS_FAILED;
+        }
+        struct ggml_weight_tier_context::disk_file & file = ctx->disk_files[id];
+        if (file.home_buffer == NULL) {
+            file.home_buffer = ggml_backend_cpu_buffer_from_ptr(file.map, file.size);
+            if (file.home_buffer == NULL) {
+                GGML_LOG_ERROR("%s: cannot create host view of '%s'\n", __func__, file.path.c_str());
+                return GGML_STATUS_FAILED;
+            }
+            ggml_backend_buffer_set_usage(file.home_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        }
+        *file_id = id;
+        *data = (char *)file.map + blob.offset;
+        *home_buffer = file.home_buffer;
+        return GGML_STATUS_SUCCESS;
+    }
+
+    if (ctx->primary_disk_file == SIZE_MAX) {
+        GGML_LOG_ERROR("%s: tensor %s is tier2 but no disk file was set\n", __func__, tensor->name);
+        return GGML_STATUS_FAILED;
+    }
+    const size_t id = ctx->primary_disk_file;
+    if (!ggml_backend_weight_tier_map_disk_file(ctx, id, info->disk_offset + nbytes)) {
+        return GGML_STATUS_FAILED;
+    }
+    struct ggml_weight_tier_context::disk_file & file = ctx->disk_files[id];
+    if (info->disk_offset > file.size || nbytes > file.size - info->disk_offset) {
+        GGML_LOG_ERROR("%s: tensor %s disk range [%zu, %zu) exceeds mapped file (%zu bytes)\n",
+            __func__, tensor->name, info->disk_offset, info->disk_offset + nbytes, file.size);
+        return GGML_STATUS_FAILED;
+    }
+    if (file.home_buffer == NULL) {
+        file.home_buffer = ggml_backend_cpu_buffer_from_ptr(file.map, file.size);
+        if (file.home_buffer == NULL) {
+            GGML_LOG_ERROR("%s: cannot create host view of tier2 disk file\n", __func__);
+            return GGML_STATUS_FAILED;
+        }
+        ggml_backend_buffer_set_usage(file.home_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    }
+    *file_id = id;
+    *data = (char *)file.map + info->disk_offset;
+    *home_buffer = file.home_buffer;
+    return GGML_STATUS_SUCCESS;
+}
+
 static enum ggml_status ggml_backend_weight_tier_copy_in(
         struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor,
         const struct ggml_weight_tier_info * info, size_t offset) {
     const void * src = NULL;
+    size_t disk_file_id = SIZE_MAX;
+    ggml_backend_buffer_t unused_home = NULL;
     if (info->tier == GGML_WEIGHT_TIER_1_HOST) {
         src = tensor->data; // home copy in the host pool, still intact here
     } else {
-        // tier2:权威份在磁盘上。两种落点:
-        //   a) 宿主写的 spill 文件(B5:set_disk_blob):那个文件 + 那段偏移;
-        //   b) 旧 API(set_disk_offset):整份文件的一次 mmap + 文件内偏移。
-        auto blob_it = ctx->blobs.find(tensor);
-        if (blob_it != ctx->blobs.end()) {
-            const struct ggml_weight_tier_context::disk_blob & blob = blob_it->second;
-            const size_t id = ggml_backend_weight_tier_disk_file_id(ctx, blob.path);
-            const size_t nbytes = ggml_nbytes(tensor);
-            if (!ggml_backend_weight_tier_map_disk_file(ctx, id, blob.offset + nbytes)) {
-                GGML_LOG_ERROR("%s: cannot map tier2 blob file '%s' for tensor %s\n",
-                    __func__, blob.path.c_str(), tensor->name);
-                return GGML_STATUS_FAILED;
-            }
-            src = (const char *)ctx->disk_files[id].map + blob.offset;
-        } else {
-            if (ctx->primary_disk_file == SIZE_MAX) {
-                GGML_LOG_ERROR("%s: tensor %s is tier2 but no disk file was set\n",
-                    __func__, tensor->name);
-                return GGML_STATUS_FAILED;
-            }
-            const struct ggml_weight_tier_context::disk_file & file =
-                ctx->disk_files[ctx->primary_disk_file];
-            if (info->disk_offset > file.size ||
-                ggml_nbytes(tensor) > file.size - info->disk_offset) {
-                GGML_LOG_ERROR("%s: tensor %s disk range [%zu, %zu) exceeds mapped file (%zu bytes)\n",
-                    __func__, tensor->name, info->disk_offset,
-                    info->disk_offset + ggml_nbytes(tensor), file.size);
-                return GGML_STATUS_FAILED;
-            }
-            src = (const char *)file.map + info->disk_offset;
+        const enum ggml_status status = ggml_backend_weight_tier_resolve_disk(
+            ctx, tensor, info, &disk_file_id, const_cast<void **>(&src), &unused_home);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
         }
         ctx->disk_reads++;
     }
@@ -4307,7 +4350,10 @@ static enum ggml_status ggml_backend_weight_tier_ensure_resident_impl(
         return GGML_STATUS_SUCCESS;
     }
 
-    const size_t slot = info.size; // padded slot for tier1, exact bytes for tier2
+    // Runtime copies always occupy the backing backend's padded allocation size. Tier2's
+    // authoritative bytes are exact, but cache slots must preserve backend alignment: the
+    // next resident tensor starts after this slot, and CUDA kernels assume aligned data.
+    const size_t slot = ggml_backend_weight_tier_padded_size(ctx->vram_buft, tensor);
     if (!ggml_backend_weight_tier_ensure_pool(ctx, slot)) {
         return GGML_STATUS_ALLOC_FAILED;
     }
@@ -4322,10 +4368,21 @@ static enum ggml_status ggml_backend_weight_tier_ensure_resident_impl(
         ggml_backend_weight_tier_drop_entry(ctx, std::prev(ctx->lru.end()));
     }
 
-    // Capture the home pointers before they are replaced by the pool copy.
-    const void * home_data = info.tier == GGML_WEIGHT_TIER_1_HOST ? tensor->data : NULL;
-    ggml_backend_buffer_t home_buffer = info.tier == GGML_WEIGHT_TIER_1_HOST ?
-        tensor->buffer : NULL;
+    // Capture the home pointers before they are replaced by the pool copy. Tier2's home
+    // is its mmap-backed CPU view, so eviction remains a valid host weight just like tier1.
+    void * home_data = NULL;
+    ggml_backend_buffer_t home_buffer = NULL;
+    size_t disk_file_id = SIZE_MAX;
+    if (info.tier == GGML_WEIGHT_TIER_1_HOST) {
+        home_data = tensor->data;
+        home_buffer = tensor->buffer;
+    } else {
+        const enum ggml_status resolve_status = ggml_backend_weight_tier_resolve_disk(
+            ctx, tensor, &info, &disk_file_id, &home_data, &home_buffer);
+        if (resolve_status != GGML_STATUS_SUCCESS) {
+            return resolve_status;
+        }
+    }
 
     enum ggml_status status;
     if (async && ggml_backend_weight_tier_copy_in_async(ctx, tensor, &info, offset)) {
@@ -4344,7 +4401,7 @@ static enum ggml_status ggml_backend_weight_tier_ensure_resident_impl(
         /* .tensor      = */ tensor,
         /* .offset      = */ offset,
         /* .size        = */ slot,
-        /* .home_data   = */ const_cast<void *>(home_data),
+        /* .home_data   = */ home_data,
         /* .home_buffer = */ home_buffer,
     };
     ctx->lru.push_front(entry);
@@ -4486,6 +4543,10 @@ void ggml_backend_weight_tier_buffer_type_free(
     }
     // B5: 所有磁盘文件(旧 API 的那一份 + 宿主的 spill 文件)。
     for (struct ggml_weight_tier_context::disk_file & file : ctx->disk_files) {
+        if (file.home_buffer != NULL) {
+            ggml_backend_buffer_free(file.home_buffer);
+            file.home_buffer = NULL;
+        }
         if (file.map != NULL) {
             munmap(file.map, file.size);
             file.map = NULL;
