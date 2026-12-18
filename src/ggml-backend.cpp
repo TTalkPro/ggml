@@ -3693,6 +3693,11 @@ static bool ggml_backend_weight_tier_ensure_pool(
             __func__, capacity);
         return false;
     }
+    // The pool holds weight copies only. CUDA's MMQ picks its constant-weight path by
+    // buffer usage (mmq_few_is_constant / ggml-cuda.cu), so an unmarked pool would make a
+    // paged-in weight take a different kernel branch than the same weight in a regular
+    // weight buffer (observed as a ~20% numeric deviation on the first consumer).
+    ggml_backend_buffer_set_usage(ctx->cache_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ctx->cache_base = (char *)ggml_backend_buffer_get_base(ctx->cache_buffer);
     ctx->cache_capacity = capacity;
     return true;
