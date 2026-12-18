@@ -302,6 +302,21 @@ void runtime_cache_test() {
     // Home metadata is untouched by residency churn.
     expect_info(t3, buft, GGML_WEIGHT_TIER_2_DISK, SIZE_MAX, 4096, 1024);
 
+    // B4 async entry points on a CPU-backed pool: no copy stream is available, so they fall
+    // back to the synchronous copy and nothing is ever in flight.
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident_group_async(buft, &t3, 1) == GGML_STATUS_SUCCESS);
+    expect_bytes(t3, 0xBB);
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident_async(buft, t4) == GGML_STATUS_SUCCESS);
+    expect_bytes(t4, 0xDD);
+    struct ggml_weight_tier_stats stats;
+    GGML_ASSERT(ggml_backend_weight_tier_get_stats(buft, &stats));
+    GGML_ASSERT(stats.async_copies == 0);
+    GGML_ASSERT(stats.inflight == 0);
+    GGML_ASSERT(ggml_backend_weight_tier_get_event(buft) == NULL);
+    ggml_backend_weight_tier_notify_graph_done(buft, NULL);
+    ggml_backend_weight_tier_wait(buft);
+    ggml_backend_weight_tier_wait_tensor(buft, t3);
+
     GGML_ASSERT(!ggml_backend_weight_tier_get_stats(buft, NULL));
 
     ggml_backend_buffer_free(buffer);
@@ -310,11 +325,133 @@ void runtime_cache_test() {
     remove(disk_path);
 }
 
+// B4 async residency on a real copy-stream backend (CUDA). The tier1 home copy lives in a
+// host buffer, the cache pool on the GPU; ensure_resident_async returns with the upload in
+// flight, the done event orders the consumer, and the landed bytes match the home copy.
+void async_cuda_test() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+    if (dev == NULL) {
+        printf("test-weight-tier: no GPU device, async_cuda_test skipped\n");
+        return;
+    }
+    ggml_backend_t backend = ggml_backend_dev_init(dev, NULL);
+    GGML_ASSERT(backend != NULL);
+    ggml_backend_buffer_type_t gpu_buft = ggml_backend_get_default_buffer_type(backend);
+    ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+    if (host_buft == NULL) {
+        host_buft = ggml_backend_cpu_buffer_type();
+    }
+
+    struct ggml_init_params ctx_params = {
+        /* .mem_size   = */ 256*1024,
+        /* .mem_buffer = */ NULL,
+        /* .no_alloc   = */ true,
+    };
+    struct ggml_context * ctx = ggml_init(ctx_params);
+    GGML_ASSERT(ctx != NULL);
+
+    // tier0 budget 0 (vram_limit == cache_reserve): both tensors get a tier1 home and a
+    // 8 KiB cache pool that fits exactly both.
+    struct ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 1); // 4096 B
+    struct ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 1); // 4096 B
+    struct ggml_tensor * c = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1024, 1); // 4096 B
+    ggml_set_name(a, "async.t1.a");
+    ggml_set_name(b, "async.t1.b");
+    ggml_set_name(c, "async.t1.c");
+
+    struct ggml_weight_tier_params params = {
+        /* .vram_buft            = */ gpu_buft,
+        /* .host_buft            = */ host_buft,
+        /* .vram_limit           = */ 8192,
+        /* .host_limit           = */ 16384,
+        /* .cache_reserve        = */ 8192,
+        /* .on_tensor_assigned   = */ NULL,
+        /* .user_data            = */ NULL,
+        /* .async_backend        = */ backend,
+    };
+    ggml_backend_buffer_type_t buft = ggml_backend_weight_tier_buffer_type(&params);
+    GGML_ASSERT(buft != NULL);
+    struct ggml_tensor * tensors[3] = { a, b, c };
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer_n(buft, tensors, 3);
+    GGML_ASSERT(buffer != NULL);
+
+    struct ggml_weight_tier_info info;
+    GGML_ASSERT(ggml_backend_weight_tier_get_info(buft, a, &info) && info.tier == GGML_WEIGHT_TIER_1_HOST);
+    std::vector<unsigned char> pattern(4096);
+    for (size_t i = 0; i < pattern.size(); i++) {
+        pattern[i] = (unsigned char) (i * 7 + 3);
+    }
+    for (int i = 0; i < 3; i++) {
+        ggml_backend_tensor_set(tensors[i], pattern.data(), 0, pattern.size());
+    }
+
+    // The caller enqueued nothing before the first group: notify is a no-op on a fresh event.
+    ggml_backend_weight_tier_notify_graph_done(buft, backend);
+    struct ggml_tensor * group[2] = { a, b };
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident_group_async(buft, group, 2) == GGML_STATUS_SUCCESS);
+    struct ggml_weight_tier_stats stats;
+    GGML_ASSERT(ggml_backend_weight_tier_get_stats(buft, &stats));
+    if (stats.async_copies == 0) {
+        // The GPU backend has no copy-stream path (cpy_host_weight_async): the call fell back
+        // to the synchronous copy, which is the documented behavior.
+        printf("test-weight-tier: GPU backend without cpy_host_weight_async, async path fell back (inflight %llu)\n",
+               (unsigned long long) stats.inflight);
+        GGML_ASSERT(stats.inflight == 0);
+        std::vector<unsigned char> got(4096);
+        ggml_backend_tensor_get(a, got.data(), 0, got.size());
+        GGML_ASSERT(got == pattern);
+        ggml_backend_tensor_get(b, got.data(), 0, got.size());
+        GGML_ASSERT(got == pattern);
+        ggml_backend_buffer_free(buffer);
+        ggml_backend_weight_tier_buffer_type_free(buft);
+        ggml_backend_free(backend);
+        ggml_free(ctx);
+        return;
+    }
+    GGML_ASSERT(stats.async_copies == 2);
+    GGML_ASSERT(stats.inflight == 2);
+    ggml_backend_event_t done = ggml_backend_weight_tier_get_event(buft);
+    GGML_ASSERT(done != NULL);
+
+    // The consumer orders its stream after the upload instead of blocking the host.
+    ggml_backend_event_wait(backend, done);
+    ggml_backend_synchronize(backend);
+    std::vector<unsigned char> got(4096);
+    ggml_backend_tensor_get(a, got.data(), 0, got.size());
+    GGML_ASSERT(got == pattern);
+
+    // wait_tensor is a no-op for a tensor that is not in flight.
+    ggml_backend_weight_tier_wait_tensor(buft, c);
+    GGML_ASSERT(ggml_backend_weight_tier_get_stats(buft, &stats) && stats.inflight == 2);
+    ggml_backend_weight_tier_wait(buft);
+    GGML_ASSERT(ggml_backend_weight_tier_get_stats(buft, &stats) && stats.inflight == 0);
+    GGML_ASSERT(ggml_backend_weight_tier_get_event(buft) == NULL);
+
+    // c does not fit behind a + b: the LRU entry (a) is evicted and its slot reused.
+    ggml_backend_weight_tier_notify_graph_done(buft, backend);
+    GGML_ASSERT(ggml_backend_weight_tier_ensure_resident_async(buft, c) == GGML_STATUS_SUCCESS);
+    GGML_ASSERT(ggml_backend_weight_tier_get_stats(buft, &stats));
+    GGML_ASSERT(stats.async_copies == 3 && stats.evictions == 1);
+    ggml_backend_weight_tier_wait(buft);
+    ggml_backend_tensor_get(c, got.data(), 0, got.size());
+    GGML_ASSERT(got == pattern);
+    GGML_ASSERT(!ggml_backend_weight_tier_is_resident(buft, a));
+    GGML_ASSERT(ggml_backend_weight_tier_is_resident(buft, b));
+    GGML_ASSERT(ggml_backend_weight_tier_is_resident(buft, c));
+
+    ggml_backend_buffer_free(buffer);
+    ggml_backend_weight_tier_buffer_type_free(buft);
+    ggml_backend_free(backend);
+    ggml_free(ctx);
+}
+
 } // namespace
 
 int main() {
+    ggml_backend_load_all(); // dynamic backends (CUDA) for async_cuda_test
     admission_test();
     runtime_cache_test();
+    async_cuda_test();
     printf("test-weight-tier: OK\n");
     return 0;
 }

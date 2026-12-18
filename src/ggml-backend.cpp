@@ -3522,6 +3522,20 @@ struct ggml_weight_tier_context {
     int disk_fd = -1;
     void * disk_map = NULL;
     size_t disk_map_size = 0;
+
+    // B4 async residency. Uploads go through async_backend's cpy_host_weight_async (a
+    // dedicated copy stream), ordered after copy_wait_event, which the caller records via
+    // notify_graph_done once the graph reading the previous slot contents has been enqueued.
+    // A single "done" event is re-recorded after every copy: cudaEventRecord overwrites, so
+    // it always refers to the latest upload; wait() synchronizes on it.
+    ggml_backend_t async_backend = NULL;
+    bool owns_async_backend = false;
+    ggml_backend_event_t copy_wait_event = NULL;
+    ggml_backend_event_t copy_done_event = NULL;
+    uint64_t async_copies = 0;
+    uint64_t inflight = 0;
+    // Tensors whose upload is in flight (needed by wait_tensor).
+    std::unordered_set<const struct ggml_tensor *> inflight_tensors;
 };
 
 static struct ggml_weight_tier_context * ggml_backend_weight_tier_context(
@@ -3627,10 +3641,25 @@ static bool ggml_backend_weight_tier_cache_alloc(
     return false;
 }
 
+// B4: block until every in-flight upload has landed. The single done event is re-recorded
+// after each copy on the same copy stream, so synchronizing on it covers all of them.
+static void ggml_backend_weight_tier_drain(struct ggml_weight_tier_context * ctx) {
+    if (ctx->inflight == 0) {
+        return;
+    }
+    if (ctx->copy_done_event != NULL) {
+        ggml_backend_event_synchronize(ctx->copy_done_event);
+    }
+    ctx->inflight = 0;
+    ctx->inflight_tensors.clear();
+}
+
 static void ggml_backend_weight_tier_drop_entry(
         struct ggml_weight_tier_context * ctx, std::list<struct ggml_weight_tier_context::cache_entry>::iterator it) {
     // No write-back: weights are read-only after load, so the home-tier copy (host pool or
     // disk) stays authoritative. Eviction is just dropping the pool copy.
+    // A slot whose upload is still in flight cannot be handed to another tensor yet.
+    ggml_backend_weight_tier_drain(ctx);
     struct ggml_tensor * tensor = it->tensor;
     tensor->data = it->home_data;
     tensor->buffer = it->home_buffer;
@@ -3699,6 +3728,56 @@ static enum ggml_status ggml_backend_weight_tier_copy_in(
     tmp.view_src = NULL;
     ggml_backend_tensor_set(&tmp, src, 0, ggml_nbytes(tensor));
     return GGML_STATUS_SUCCESS;
+}
+
+// B4: upload a tier1 tensor into its pool slot on the copy stream without waiting.
+// Returns false when the async path is not available (caller falls back to copy_in).
+// ctx->mutex is held.
+static bool ggml_backend_weight_tier_copy_in_async(
+        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor,
+        const struct ggml_weight_tier_info * info, size_t offset) {
+    if (info->tier != GGML_WEIGHT_TIER_1_HOST) {
+        return false; // tier2 has no host buffer to copy from; synchronous copy-in
+    }
+    if (ctx->async_backend == NULL) {
+        ggml_backend_dev_t dev = ctx->vram_buft != NULL ? ctx->vram_buft->device : NULL;
+        if (dev == NULL) {
+            return false;
+        }
+        ctx->async_backend = ggml_backend_dev_init(dev, NULL);
+        if (ctx->async_backend == NULL) {
+            return false;
+        }
+        ctx->owns_async_backend = true;
+    }
+    ggml_backend_t backend = ctx->async_backend;
+    if (backend->iface.cpy_host_weight_async == NULL || backend->device == NULL ||
+            backend->device->iface.event_new == NULL) {
+        return false;
+    }
+    ggml_backend_buffer_t src_buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    ggml_backend_buffer_t dst_buf = ctx->cache_buffer;
+    if (src_buf == NULL || !ggml_backend_buffer_is_host(src_buf) ||
+            dst_buf == NULL || dst_buf->buft != ctx->vram_buft) {
+        return false;
+    }
+    if (ctx->copy_wait_event == NULL) {
+        ctx->copy_wait_event = ggml_backend_event_new(backend->device);
+        ctx->copy_done_event = ggml_backend_event_new(backend->device);
+        if (ctx->copy_wait_event == NULL || ctx->copy_done_event == NULL) {
+            return false;
+        }
+    }
+
+    struct ggml_tensor tmp = *tensor;
+    tmp.buffer = ctx->cache_buffer;
+    tmp.data = ctx->cache_base + offset;
+    tmp.view_src = NULL;
+    backend->iface.cpy_host_weight_async(backend, tensor, &tmp, ctx->copy_wait_event, ctx->copy_done_event);
+    ctx->async_copies++;
+    ctx->inflight++;
+    ctx->inflight_tensors.insert(tensor);
+    return true;
 }
 
 static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
@@ -3855,7 +3934,9 @@ static ggml_backend_buffer_t ggml_backend_weight_tier_alloc_buffer_n(
     ggml_backend_buffer_t buffers[2] = { vram_buffer, host_buffer };
     int n_buffers = (vram_buffer != NULL) + (host_buffer != NULL);
     if (n_buffers == 1) {
-        return buffers[0];
+        // Only one pool exists: it may be the host pool alone (tier0 budget 0, everything
+        // is tier1/tier2) -- return whichever was allocated.
+        return vram_buffer != NULL ? vram_buffer : host_buffer;
     }
     if (n_buffers == 2) {
         return ggml_backend_multi_buffer_alloc_buffer(buffers, n_buffers);
@@ -3885,6 +3966,7 @@ ggml_backend_buffer_type_t ggml_backend_weight_tier_buffer_type(
     context->cache_reserve = params->cache_reserve;
     context->on_tensor_assigned = params->on_tensor_assigned;
     context->user_data = params->user_data;
+    context->async_backend = params->async_backend;
 
     auto * buft = new ggml_backend_buffer_type();
     *buft = {
@@ -4052,11 +4134,11 @@ bool ggml_backend_weight_tier_set_disk_path(
 #endif
 }
 
-enum ggml_status ggml_backend_weight_tier_ensure_resident(
-        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor) {
-    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
-    std::lock_guard<std::mutex> lock(ctx->mutex);
-
+// Shared by ensure_resident (async = false) and the B4 async entry points (async = true,
+// ctx->mutex held by the caller). Async falls back to the synchronous copy when the copy
+// stream path is unavailable (tier2, CPU vram_buft, backend without cpy_host_weight_async).
+static enum ggml_status ggml_backend_weight_tier_ensure_resident_impl(
+        struct ggml_weight_tier_context * ctx, struct ggml_tensor * tensor, bool async) {
     if (tensor == NULL) {
         return GGML_STATUS_FAILED;
     }
@@ -4097,7 +4179,12 @@ enum ggml_status ggml_backend_weight_tier_ensure_resident(
     ggml_backend_buffer_t home_buffer = info.tier == GGML_WEIGHT_TIER_1_HOST ?
         tensor->buffer : NULL;
 
-    enum ggml_status status = ggml_backend_weight_tier_copy_in(ctx, tensor, &info, offset);
+    enum ggml_status status;
+    if (async && ggml_backend_weight_tier_copy_in_async(ctx, tensor, &info, offset)) {
+        status = GGML_STATUS_SUCCESS;
+    } else {
+        status = ggml_backend_weight_tier_copy_in(ctx, tensor, &info, offset);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         return status;
     }
@@ -4120,6 +4207,63 @@ enum ggml_status ggml_backend_weight_tier_ensure_resident(
     GGML_LOG_DEBUG("%s: cached %s (tier %d, %zu bytes at pool offset %zu)\n",
         __func__, tensor->name, (int)info.tier, slot, offset);
     return GGML_STATUS_SUCCESS;
+}
+
+enum ggml_status ggml_backend_weight_tier_ensure_resident(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ggml_backend_weight_tier_ensure_resident_impl(ctx, tensor, false);
+}
+
+enum ggml_status ggml_backend_weight_tier_ensure_resident_async(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ggml_backend_weight_tier_ensure_resident_impl(ctx, tensor, true);
+}
+
+enum ggml_status ggml_backend_weight_tier_ensure_resident_group_async(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    for (int i = 0; i < n_tensors; i++) {
+        enum ggml_status status = ggml_backend_weight_tier_ensure_resident_impl(ctx, tensors[i], true);
+        if (status != GGML_STATUS_SUCCESS) {
+            return status;
+        }
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
+ggml_backend_event_t ggml_backend_weight_tier_get_event(ggml_backend_buffer_type_t buft) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    return ctx->inflight > 0 ? ctx->copy_done_event : NULL;
+}
+
+void ggml_backend_weight_tier_wait(ggml_backend_buffer_type_t buft) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    ggml_backend_weight_tier_drain(ctx);
+}
+
+void ggml_backend_weight_tier_wait_tensor(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->inflight_tensors.count(tensor) > 0) {
+        ggml_backend_weight_tier_drain(ctx);
+    }
+}
+
+void ggml_backend_weight_tier_notify_graph_done(
+        ggml_backend_buffer_type_t buft, ggml_backend_t compute_backend) {
+    struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    std::lock_guard<std::mutex> lock(ctx->mutex);
+    if (ctx->copy_wait_event != NULL && compute_backend != NULL) {
+        ggml_backend_event_record(ctx->copy_wait_event, compute_backend);
+    }
 }
 
 bool ggml_backend_weight_tier_is_resident(
@@ -4168,6 +4312,8 @@ bool ggml_backend_weight_tier_get_stats(
     stats->cache_misses   = ctx->cache_misses;
     stats->evictions      = ctx->evictions;
     stats->disk_reads     = ctx->disk_reads;
+    stats->async_copies    = ctx->async_copies;
+    stats->inflight        = ctx->inflight;
     return true;
 }
 
@@ -4177,8 +4323,18 @@ void ggml_backend_weight_tier_buffer_type_free(
         return;
     }
     struct ggml_weight_tier_context * ctx = ggml_backend_weight_tier_context(buft);
+    ggml_backend_weight_tier_drain(ctx);
     if (ctx->cache_buffer != NULL) {
         ggml_backend_buffer_free(ctx->cache_buffer);
+    }
+    if (ctx->copy_wait_event != NULL) {
+        ggml_backend_event_free(ctx->copy_wait_event);
+    }
+    if (ctx->copy_done_event != NULL) {
+        ggml_backend_event_free(ctx->copy_done_event);
+    }
+    if (ctx->owns_async_backend && ctx->async_backend != NULL) {
+        ggml_backend_free(ctx->async_backend);
     }
     if (ctx->disk_map != NULL) {
         munmap(ctx->disk_map, ctx->disk_map_size);

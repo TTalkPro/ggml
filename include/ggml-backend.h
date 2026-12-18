@@ -545,6 +545,11 @@ extern "C" {
         void (*on_tensor_assigned)(const struct ggml_tensor * tensor,
                                    const struct ggml_weight_tier_info * info, void * user_data);
         void * user_data;
+        // B4 async residency. Backend used for the copy-stream uploads of tier1 weights; it must
+        // belong to the device of vram_buft. NULL = the pool creates one from vram_buft's device
+        // on first async use (and owns it). Backends without cpy_host_weight_async fall back to
+        // the synchronous copy.
+        ggml_backend_t async_backend;
     };
 
     // The returned type owns an admission context and must remain valid for the lifetime of all
@@ -596,6 +601,42 @@ extern "C" {
     GGML_API bool ggml_backend_weight_tier_evict(
         ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
 
+    // B4 async residency (tier1 only; tier2 falls back to the synchronous copy-in).
+    //
+    // The upload runs on the backend's copy stream (cpy_host_weight_async), ordered after the
+    // event recorded by the last ggml_backend_weight_tier_notify_graph_done. On return the
+    // tensor points at its pool slot but the data may still be in flight: callers must order
+    // the consumer after it with ggml_backend_event_wait(compute_backend,
+    // ggml_backend_weight_tier_get_event(buft)) before the graph that reads it, or block with
+    // ggml_backend_weight_tier_wait. LRU/eviction bookkeeping is synchronous, like
+    // ensure_resident; evicting a slot whose upload is still in flight blocks until it lands
+    // (the slot cannot be reused earlier).
+
+    // Request residency of one tier1 tensor without waiting for the copy.
+    GGML_API enum ggml_status ggml_backend_weight_tier_ensure_resident_async(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor * tensor);
+
+    // Request residency of a block group (same semantics, one lock acquisition, in order).
+    GGML_API enum ggml_status ggml_backend_weight_tier_ensure_resident_group_async(
+        ggml_backend_buffer_type_t buft, struct ggml_tensor ** tensors, int n_tensors);
+
+    // Event recorded after the most recent async copy (NULL if none is in flight). Order the
+    // compute stream after it with ggml_backend_event_wait before reading the tensors.
+    GGML_API ggml_backend_event_t ggml_backend_weight_tier_get_event(ggml_backend_buffer_type_t buft);
+
+    // Host-side wait for all in-flight uploads.
+    GGML_API void ggml_backend_weight_tier_wait(ggml_backend_buffer_type_t buft);
+
+    // Host-side wait for one tensor's upload (no-op if it is not in flight).
+    GGML_API void ggml_backend_weight_tier_wait_tensor(
+        ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor);
+
+    // The caller's graph on `compute_backend` (which reads cache slots) has been enqueued:
+    // records the event that the next async copy is ordered after. Call after enqueueing each
+    // graph that may read pool slots, before requesting the next group.
+    GGML_API void ggml_backend_weight_tier_notify_graph_done(
+        ggml_backend_buffer_type_t buft, ggml_backend_t compute_backend);
+
     struct ggml_weight_tier_stats {
         size_t   vram_used;      // tier0 permanent + cache pool used bytes
         size_t   vram_permanent; // tier0 tensors admitted at load time
@@ -609,6 +650,8 @@ extern "C" {
         uint64_t cache_misses;
         uint64_t evictions;
         uint64_t disk_reads;     // copy-ins served from the tier2 mmap
+        uint64_t async_copies;   // B4 uploads issued on the copy stream
+        uint64_t inflight;       // B4 uploads issued but not yet waited for
     };
 
     GGML_API bool ggml_backend_weight_tier_get_stats(
