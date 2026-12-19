@@ -1472,7 +1472,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // kernel, so every token is reduced with the exact T=1 grouping and the
     // result stays bitwise identical to the per-token path for any batch size.
     if (ggml_cuda_tinv_mmvq() && !has_ids && ncols_dst > 1) {
-        constexpr int c_ncols_dst = 1;
+        // static, else MSVC lambda capture breaks the constexpr uses below
+        static constexpr int c_ncols_dst = 1;
 
         const uint3 tinv_sample_ratio_fd = init_fastdiv_values(ncols_dst / nsamples_x);
 
