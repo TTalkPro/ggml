@@ -16059,6 +16059,29 @@ ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type() {
     return &ggml_backend_vk_buffer_type_host;
 }
 
+extern "C" ggml_backend_buffer_type_t ggml_backend_vk_weight_tier_buffer_type(
+        size_t dev_num, size_t vram_limit, size_t host_limit, size_t cache_reserve) {
+    // Keep the default Vulkan load path untouched. The residency pool is opt-in until
+    // NVIDIA Vulkan has been exercised on a machine without the PMC risk.
+    const char * enabled = getenv("GGML_VK_WEIGHT_TIER");
+    if (enabled == nullptr || strcmp(enabled, "1") != 0) {
+        VK_LOG_DEBUG("ggml_backend_vk_weight_tier_buffer_type() -> disabled (set GGML_VK_WEIGHT_TIER=1)");
+        return nullptr;
+    }
+
+    struct ggml_weight_tier_params params = {
+        /* .vram_buft          = */ ggml_backend_vk_buffer_type(dev_num),
+        /* .host_buft          = */ ggml_backend_vk_host_buffer_type(),
+        /* .vram_limit         = */ vram_limit,
+        /* .host_limit         = */ host_limit,
+        /* .cache_reserve      = */ cache_reserve,
+        /* .on_tensor_assigned = */ NULL,
+        /* .user_data          = */ NULL,
+        /* .async_backend      = */ NULL,
+    };
+    return ggml_backend_weight_tier_buffer_type(&params);
+}
+
 static const char * ggml_backend_vk_name(ggml_backend_t backend) {
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
@@ -19388,6 +19411,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     UNUSED(reg);
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *) ggml_backend_vk_get_features;
+    }
+    if (strcmp(name, "ggml_backend_vk_weight_tier_buffer_type") == 0) {
+        return (void *) ggml_backend_vk_weight_tier_buffer_type;
     }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {

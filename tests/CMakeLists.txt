@@ -168,6 +168,17 @@ target_link_libraries(${TEST_TARGET} PRIVATE ggml)
 add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
 
 #
+# test-vulkan-weight-tier
+
+if (GGML_VULKAN)
+    set(TEST_TARGET test-vulkan-weight-tier)
+    add_executable(${TEST_TARGET} ${TEST_TARGET}.cpp)
+    target_link_libraries(${TEST_TARGET} PRIVATE ggml)
+    add_test(NAME ${TEST_TARGET} COMMAND $<TARGET_FILE:${TEST_TARGET}>)
+    set_property(TEST ${TEST_TARGET} PROPERTY ENVIRONMENT "GGML_VK_WEIGHT_TIER=1;VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json;GGML_VK_VISIBLE_DEVICES=0")
+endif()
+
+#
 # test-backend-ops
 
 set(TEST_TARGET test-backend-ops)
