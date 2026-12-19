@@ -3539,7 +3539,12 @@ struct ggml_weight_tier_context {
     //   「整份 GGUF 文件的一次 mmap + 文件内偏移」,语义不变。
     struct disk_file {
         std::string path;
+#ifndef _WIN32
         int fd = -1;
+#else
+        HANDLE h_file = INVALID_HANDLE_VALUE;
+        HANDLE h_map = NULL;
+#endif
         void * map = NULL;
         size_t size = 0;
         ggml_backend_buffer_t home_buffer = NULL;
@@ -3780,6 +3785,7 @@ static bool ggml_backend_weight_tier_map_disk_file(
         return false;
     }
     struct ggml_weight_tier_context::disk_file & file = ctx->disk_files[id];
+#ifndef _WIN32
     if (file.fd < 0) {
         file.fd = open(file.path.c_str(), O_RDONLY);
         if (file.fd < 0) {
@@ -3793,6 +3799,26 @@ static bool ggml_backend_weight_tier_map_disk_file(
         return false;
     }
     const size_t size = (size_t)st.st_size;
+#else
+    if (file.h_file == INVALID_HANDLE_VALUE) {
+        // 路径是 UTF-8 ⇒ 转 UTF-16 再开；共享读写：宿主可能边写边追加(装载期重映射要看到新长度)
+        const int wn = MultiByteToWideChar(CP_UTF8, 0, file.path.c_str(), -1, NULL, 0);
+        std::wstring w(wn > 1 ? (size_t)wn - 1 : 0, L'\0');
+        if (wn > 1) MultiByteToWideChar(CP_UTF8, 0, file.path.c_str(), -1, &w[0], wn);
+        file.h_file = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, NULL);
+        if (file.h_file == INVALID_HANDLE_VALUE) {
+            GGML_LOG_ERROR("%s: failed to open '%s'\n", __func__, file.path.c_str());
+            return false;
+        }
+    }
+    LARGE_INTEGER li;
+    if (!GetFileSizeEx(file.h_file, &li) || li.QuadPart <= 0) {
+        GGML_LOG_ERROR("%s: '%s' is not a readable regular file\n", __func__, file.path.c_str());
+        return false;
+    }
+    const size_t size = (size_t)li.QuadPart;
+#endif
     if (file.map == NULL || file.size != size) {
         if (file.map != NULL && file.home_buffer != NULL) {
             GGML_LOG_ERROR("%s: cannot remap in-use tier2 file '%s' (%zu -> %zu bytes)\n",
@@ -3800,16 +3826,42 @@ static bool ggml_backend_weight_tier_map_disk_file(
             return false;
         }
         if (file.map != NULL) {
+#ifndef _WIN32
             munmap(file.map, file.size);
+#else
+            UnmapViewOfFile(file.map);
+            if (file.h_map != NULL) {
+                CloseHandle(file.h_map);
+                file.h_map = NULL;
+            }
+#endif
             file.map = NULL;
             file.size = 0;
         }
+#ifndef _WIN32
         void * map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, file.fd, 0);
         if (map == MAP_FAILED) {
             GGML_LOG_ERROR("%s: failed to mmap '%s' (%zu bytes)\n", __func__,
                 file.path.c_str(), size);
             return false;
         }
+#else
+        // 整份文件从偏移 0 映射 ⇒ 无分配粒度对齐问题
+        const uint64_t bytes = size;
+        file.h_map = CreateFileMappingW(file.h_file, NULL, PAGE_READONLY,
+            (DWORD)(bytes >> 32), (DWORD)(bytes & 0xffffffffu), NULL);
+        if (file.h_map == NULL) {
+            GGML_LOG_ERROR("%s: failed to create mapping for '%s' (%zu bytes)\n", __func__,
+                file.path.c_str(), size);
+            return false;
+        }
+        void * map = MapViewOfFile(file.h_map, FILE_MAP_READ, 0, 0, (SIZE_T)size);
+        if (map == NULL) {
+            GGML_LOG_ERROR("%s: failed to map view of '%s' (%zu bytes)\n", __func__,
+                file.path.c_str(), size);
+            return false;
+        }
+#endif
 #ifdef MADV_RANDOM
         // Tensor reads are random relative to the file; readahead would waste page cache.
         madvise(map, size, MADV_RANDOM);
@@ -4348,11 +4400,6 @@ bool ggml_backend_weight_tier_set_disk_path(
         return false;
     }
 
-#ifdef _WIN32
-    GGML_UNUSED(ctx);
-    GGML_LOG_ERROR("%s: tier2 mmap is not supported on Windows yet\n", __func__);
-    return false;
-#else
     const size_t id = ggml_backend_weight_tier_disk_file_id(ctx, path);
     if (!ggml_backend_weight_tier_map_disk_file(ctx, id, 0)) {
         return false;
@@ -4361,7 +4408,6 @@ bool ggml_backend_weight_tier_set_disk_path(
     GGML_LOG_INFO("%s: tier2 disk layer mapped '%s' (%zu bytes)\n",
         __func__, path, ctx->disk_files[id].size);
     return true;
-#endif
 }
 
 // B5: 宿主写入的磁盘 spill 文件。宿主把某张张量的原始字节(type + 数据)写进
@@ -4741,14 +4787,29 @@ void ggml_backend_weight_tier_buffer_type_free(
             file.home_buffer = NULL;
         }
         if (file.map != NULL) {
+#ifndef _WIN32
             munmap(file.map, file.size);
+#else
+            UnmapViewOfFile(file.map);
+            if (file.h_map != NULL) {
+                CloseHandle(file.h_map);
+                file.h_map = NULL;
+            }
+#endif
             file.map = NULL;
             file.size = 0;
         }
+#ifndef _WIN32
         if (file.fd >= 0) {
             close(file.fd);
             file.fd = -1;
         }
+#else
+        if (file.h_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file.h_file);
+            file.h_file = INVALID_HANDLE_VALUE;
+        }
+#endif
     }
     ctx->disk_files.clear();
     ctx->disk_file_ids.clear();
