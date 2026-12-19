@@ -7,6 +7,7 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <atomic>
 
 // Keelson S-64 K10b: the expert-grouped MMVQ kernel for MUL_MAT_ID with
 // 2 <= T <= 8 tokens (private-ops.md §3.1). The semantics are the ones of
@@ -518,12 +519,51 @@ void ggml_cuda_tt_mmid_grouped_launch(
     }
 }
 
+// Keelson S-72 K9: the grouped kernel is opt-in, but the host (sextant) needs to
+// turn it off per graph, not per process: a batched verify window with
+// moe_window_grouped=1 wants the true window-row batch path (one weight pass for
+// the whole window), while everything else keeps the env default. Same pattern as
+// the TINV runtime switches (mmvq.cu): an atomic process flag, -1 = not
+// initialized / env default (GGML_CUDA_MMID_GROUPED).
+namespace {
+
+std::atomic<int> g_mmid_grouped{-1};
+
+int ggml_cuda_mmid_grouped_state() {
+    int s = g_mmid_grouped.load(std::memory_order_acquire);
+    if (s < 0) {
+        int expected = -1;
+        if (g_mmid_grouped.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+            const char * env = getenv("GGML_CUDA_MMID_GROUPED");
+            g_mmid_grouped.store(env != nullptr && env[0] != '0' ? 1 : 0, std::memory_order_release);
+        }
+        s = g_mmid_grouped.load(std::memory_order_acquire);
+    }
+    return s;
+}
+
+} // namespace
+
+void ggml_cuda_set_mmid_grouped(int enabled) {
+    // < 0 restores the env default (same contract as ggml_cuda_set_tinv).
+    if (enabled < 0) {
+        g_mmid_grouped.store(-1, std::memory_order_release);
+        ggml_cuda_mmid_grouped_state();
+        return;
+    }
+    g_mmid_grouped.store(enabled ? 1 : 0, std::memory_order_release);
+}
+
+int ggml_cuda_get_mmid_grouped(void) {
+    return ggml_cuda_mmid_grouped_state();
+}
+
 bool ggml_cuda_tt_mmid_grouped_ok(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
     // the grouped kernel is off by default: on sm_120 it measured 1-2% slower than the
-    // stock path (Keelson S-64 K10b), so it is opt-in (GGML_CUDA_MMID_GROUPED=1)
-    static const char * env = getenv("GGML_CUDA_MMID_GROUPED");
-    if (env == NULL || env[0] == '0') {
+    // stock path (Keelson S-64 K10b), so it is opt-in (GGML_CUDA_MMID_GROUPED=1);
+    // the host can also switch it per graph via ggml_cuda_set_mmid_grouped (S-72 K9)
+    if (ggml_cuda_mmid_grouped_state() != 1) {
         return false;
     }
 

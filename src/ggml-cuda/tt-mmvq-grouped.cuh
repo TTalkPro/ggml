@@ -16,6 +16,13 @@
 bool ggml_cuda_tt_mmid_grouped_ok(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, int cc);
 
+// Keelson S-72 K9: per-graph runtime switch for the dispatch above. `enabled`
+// < 0 restores the GGML_CUDA_MMID_GROUPED env default; 1 forces the grouped
+// kernel on, 0 forces it off (the host uses 0 to send the MoE experts of a
+// batched verify window to the true window-row batch path).
+void ggml_cuda_set_mmid_grouped(int enabled);
+int  ggml_cuda_get_mmid_grouped(void);
+
 // the launch entry for the dispatch in ggml_cuda_mul_mat_vec_q; the strides and the
 // channel counts are the MUL_MAT_ID ones of the mmvq MoE kernel (mmvq.cu):
 // ncols_dst = the tokens, ids_k = the slots per token, ids_stride = the ids row

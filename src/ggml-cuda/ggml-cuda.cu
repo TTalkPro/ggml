@@ -4354,6 +4354,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_cuda_get_tinv_unfused") == 0) {
         return (void *)ggml_cuda_get_tinv_unfused;
     }
+    // Keelson S-72 K9: per-graph switch for the grouped MoE MMVQ kernel
+    // (tt-mmvq-grouped.cu); the host resolves it through the proc address
+    // table for the same reason as the TINV switches above.
+    if (strcmp(name, "ggml_cuda_set_mmid_grouped") == 0) {
+        return (void *)ggml_cuda_set_mmid_grouped;
+    }
+    if (strcmp(name, "ggml_cuda_get_mmid_grouped") == 0) {
+        return (void *)ggml_cuda_get_mmid_grouped;
+    }
     return nullptr;
 }
 
