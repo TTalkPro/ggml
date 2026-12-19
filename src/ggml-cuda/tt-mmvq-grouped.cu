@@ -7,6 +7,7 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <type_traits>
 #include <atomic>
 
 // Keelson S-64 K10b: the expert-grouped MMVQ kernel for MUL_MAT_ID with
@@ -46,7 +47,10 @@
 // the block: one row per warp, the rows share the slot table of the block
 #define TT_MMID_GROUPED_NWARPS    4
 // two rows per warp: the same weight block is dotted for both rows, matching the
-// row reuse of the MoE kernel while the slot table is shared by 8 rows per block
+// row reuse of the MoE kernel while the slot table is shared by 8 rows per block.
+// Keelson S-73: rows per warp and warps per block are template parameters (the
+// K -> warp mapping and the sum order below do not depend on them), the launch
+// picks a wider block for short rows, see tt_mmid_grouped_shape.
 #define TT_MMID_GROUPED_ROWS      2
 // calc_nwarps(type, ncols_dst = 1, MMVQ_PARAMETERS_GENERIC): the single-token
 // kernel the sum order is taken from. The grouped kernel only dispatches on
@@ -134,8 +138,8 @@ static __global__ void tt_mmvq_moe_grouped_table(
     ggml_cuda_pdl_lc();
 }
 
-template <ggml_type type, bool has_fusion, bool has_gate>
-static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_moe_grouped(
+template <ggml_type type, bool has_fusion, bool has_gate, int ROWS, int NWARPS>
+static __global__ __launch_bounds__(32*NWARPS, 1) void tt_mmvq_moe_grouped(
         const uint32_t * table_ptr, const void * vx_ptr, const void * vy_ptr,
         const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -193,7 +197,7 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
     }
 
     // past this point the warps run on their own (no more block-wide barriers)
-    const int row0 = (TT_MMID_GROUPED_NWARPS*TT_MMID_GROUPED_ROWS)*blockIdx.x + TT_MMID_GROUPED_ROWS*threadIdx.y;
+    const int row0 = (NWARPS*ROWS)*blockIdx.x + ROWS*threadIdx.y;
     if (row0 >= (int) nrows_x) {
         return;
     }
@@ -230,9 +234,10 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
         }
     }
 
-    int kbx_offset[TT_MMID_GROUPED_ROWS];
-    bool row_valid[TT_MMID_GROUPED_ROWS];
-    for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+    int kbx_offset[ROWS];
+    bool row_valid[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; r++) {
         row_valid[r] = row0 + r < (int) nrows_x;
         kbx_offset[r] = expert*stride_channel_x + (row0 + r)*stride_row_x;
     }
@@ -258,8 +263,8 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
         }
 
         // the partial sums of the nw warps of the T == 1 kernel, per slot
-        float tmp[nw][nchunk][TT_MMID_GROUPED_ROWS] = {};
-        [[maybe_unused]] float tmp_gate[has_gate ? nw : 1][has_gate ? nchunk : 1][has_gate ? TT_MMID_GROUPED_ROWS : 1] = {};
+        float tmp[nw][nchunk][ROWS] = {};
+        [[maybe_unused]] float tmp_gate[has_gate ? nw : 1][has_gate ? nchunk : 1][has_gate ? ROWS : 1] = {};
 
         // block n belongs to the warp n % nw of the T == 1 kernel: the loop is
         // unrolled by nw so that the accumulator index is a constant
@@ -271,16 +276,19 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
                     const int kbx = kbx_lane + step*n;
                     const int kby = kbx * (qk/QK8_1);
 #pragma unroll
+#pragma unroll
                     for (int c = 0; c < nchunk; c++) {
                         if (c < ns) {
-                            for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+#pragma unroll
+                            for (int r = 0; r < ROWS; r++) {
                                 if (row_valid[r]) {
                                     tmp[w][c][r] += vec_dot(vx, y[c] + kby, kbx_offset[r] + kbx, kqs);
                                 }
                             }
                             if constexpr (has_gate) {
                                 if (use_gate) {
-                                    for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+#pragma unroll
+                                    for (int r = 0; r < ROWS; r++) {
                                         if (row_valid[r]) {
                                             tmp_gate[w][c][r] += vec_dot(vgate, y[c] + kby, kbx_offset[r] + kbx, kqs);
                                         }
@@ -302,10 +310,10 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
         for (int c = 0; c < nchunk; c++) {
             if (c < ns) {
                 // the partial sums warp by warp, as the T == 1 kernel adds them
-                float acc[TT_MMID_GROUPED_ROWS] = {};
-                [[maybe_unused]] float acc_gate[TT_MMID_GROUPED_ROWS] = {};
+                float acc[ROWS] = {};
+                [[maybe_unused]] float acc_gate[ROWS] = {};
 #pragma unroll
-                for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+                for (int r = 0; r < ROWS; r++) {
                     acc[r] = tmp[0][c][r];
                     if constexpr (has_gate) {
                         acc_gate[r] = tmp_gate[0][c][r];
@@ -313,12 +321,12 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
                 }
 #pragma unroll
                 for (int w = 1; w < nw; w++) {
-                    for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+                    for (int r = 0; r < ROWS; r++) {
                         acc[r] += tmp[w][c][r];
                     }
                     if constexpr (has_gate) {
                         if (use_gate) {
-                            for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+                            for (int r = 0; r < ROWS; r++) {
                                 acc_gate[r] += tmp_gate[w][c][r];
                             }
                         }
@@ -326,19 +334,19 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
                 }
 
                 // the lane reduction of the T == 1 kernel, every lane takes part
-                for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+                for (int r = 0; r < ROWS; r++) {
                     acc[r] = warp_reduce_sum<warp_size, true>(acc[r]);
                 }
                 if constexpr (has_gate) {
                     if (use_gate) {
-                        for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+                        for (int r = 0; r < ROWS; r++) {
                             acc_gate[r] = warp_reduce_sum<warp_size, true>(acc_gate[r]);
                         }
                     }
                 }
 
                 if (threadIdx.x == 0) {
-                    for (int r = 0; r < TT_MMID_GROUPED_ROWS; r++) {
+                    for (int r = 0; r < ROWS; r++) {
                         if (!row_valid[r]) {
                             continue;
                         }
@@ -394,7 +402,34 @@ static __global__ __launch_bounds__(32*TT_MMID_GROUPED_NWARPS, 1) void tt_mmvq_m
     }
 }
 
-template <ggml_type type, bool has_fusion, bool has_gate>
+// Keelson S-73: the block shape for a weight of ncols_x columns. The (2, 4) block carries 8 rows = 1 KB at K = 512
+// (NVFP4): the down projection of the routed experts ran at 238 GB/s against 437 GB/s for gate/up (K = 2048) in the
+// same layer on RTX 5060 Ti. Short rows take 4 rows per warp (16 rows = 2 KB per block): the same weight block is
+// dotted for 4 rows, the per-block prologue (table load + barrier) is paid half as often. Measured on 5060 Ti,
+// Qwen4-35B-A3B NVFP4 layer2 (prose / chat / JSON tok/s, a and b rounds agree):
+//   (2,4) 122.7 / 149.6 / 237.1   (4,2) 122.6 / 149.5 / 236.9   (4,4) 123.6 / 151.1 / 241.0  <- taken
+//   (4,5) 122.6 / 149.6 / 237.5   (4,6) 120.4 / 146.4 / 229.8   (4,8) 123.0 / 150.2 / 238.9
+//   (2,8) 119.2 / 144.0 / 227.0   8 rows per warp: 117.3–117.9 / 142.4–143.4 / 222–226 (register bound)
+// TT_MMID_GROUPED_SHAPE = rows*100 + warps overrides the short-row choice.
+struct tt_mmid_grouped_shape_t { int rows; int nwarps; };
+
+static tt_mmid_grouped_shape_t tt_mmid_grouped_shape(const int ncols_x, const ggml_type type) {
+    static const int env = [] {
+        const char * e = getenv("TT_MMID_GROUPED_SHAPE");
+        return e ? atoi(e) : 0;
+    }();
+    const int64_t bytes_per_row = int64_t(ncols_x) * ggml_type_size(type) / ggml_blck_size(type);
+    // 2 rows of a long weight are >= 2 KB (K = 2048 at 4.5 bit): keep the tuned block
+    if (2 * bytes_per_row >= 2048) {
+        return { 2, 4 };
+    }
+    if (env >= 101) {
+        return { env / 100, env % 100 };
+    }
+    return { 4, 4 };
+}
+
+template <ggml_type type, bool has_fusion, bool has_gate, int ROWS, int NWARPS>
 static void tt_mmvq_moe_grouped_launch(
         ggml_cuda_pool & pool, const int warp_size, cudaStream_t stream,
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
@@ -405,8 +440,8 @@ static void tt_mmvq_moe_grouped_launch(
     const int64_t nslots   = (int64_t) ids_k*ncols_dst;
     const int64_t n_groups = std::min<int64_t>(n_expert, nslots) + (fusion.shared_up != nullptr);
 
-    const dim3 block_nums((nrows_x + TT_MMID_GROUPED_NWARPS*TT_MMID_GROUPED_ROWS - 1) / (TT_MMID_GROUPED_NWARPS*TT_MMID_GROUPED_ROWS), (unsigned) n_groups, 1);
-    const dim3 block_dims(warp_size, TT_MMID_GROUPED_NWARPS, 1);
+    const dim3 block_nums((nrows_x + NWARPS*ROWS - 1) / (NWARPS*ROWS), (unsigned) n_groups, 1);
+    const dim3 block_dims(warp_size, NWARPS, 1);
     ggml_cuda_pool_alloc<uint32_t> table(pool, 1 + 3*TT_MMID_GROUPED_MAX_SLOTS);
     const dim3 table_block_dims(warp_size, 2, 1);
     const ggml_cuda_kernel_launch_params table_params =
@@ -414,7 +449,7 @@ static void tt_mmvq_moe_grouped_launch(
     ggml_cuda_kernel_launch(tt_mmvq_moe_grouped_table, table_params, ids, table.get(), ncols_dst, ids_k, ids_stride);
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(tt_mmvq_moe_grouped<type, has_fusion, has_gate>, launch_params,
+    ggml_cuda_kernel_launch(tt_mmvq_moe_grouped<type, has_fusion, has_gate, ROWS, NWARPS>, launch_params,
         table.get(), vx, vy, fusion, dst, ncols_x, init_fastdiv_values(nchannels_y), nrows_x, stride_row_x, stride_col_y,
         stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride);
 }
@@ -456,20 +491,37 @@ static void tt_mmvq_moe_grouped_launch(
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     const bool has_gate = fusion.gate != nullptr;
 
-    if (has_fusion) {
-        if (has_gate) {
-            tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, true>(pool, warp_size, stream,
-                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
-                stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
+    const auto run = [&](auto rows_tag, auto nwarps_tag) {
+        constexpr int R = decltype(rows_tag)::value;
+        constexpr int W = decltype(nwarps_tag)::value;
+        if (has_fusion) {
+            if (has_gate) {
+                tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, true, R, W>(pool, warp_size, stream,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
+                    stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
+            } else {
+                tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, false, R, W>(pool, warp_size, stream,
+                    vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
+                    stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
+            }
         } else {
-            tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, false>(pool, warp_size, stream,
+            tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, false, false, R, W>(pool, warp_size, stream,
                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
                 stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
         }
-    } else {
-        tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, false, false>(pool, warp_size, stream,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
-            stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
+    };
+
+    const tt_mmid_grouped::tt_mmid_grouped_shape_t shape = tt_mmid_grouped::tt_mmid_grouped_shape(ncols_x, type);
+    switch (shape.rows*100 + shape.nwarps) {
+        case 204:  run(std::integral_constant<int, 2>{},  std::integral_constant<int, 4>{});  break;
+        case 404:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 4>{});  break;
+        case 804:  run(std::integral_constant<int, 8>{},  std::integral_constant<int, 4>{});  break;
+        case 1604: run(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});  break;
+        case 408:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 8>{});  break;
+        case 208:  run(std::integral_constant<int, 2>{},  std::integral_constant<int, 8>{});  break;
+        case 405:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 5>{});  break;
+        case 406:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 6>{});  break;
+        default:   run(std::integral_constant<int, 2>{},  std::integral_constant<int, 4>{});  break;
     }
 }
 
