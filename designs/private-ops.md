@@ -38,6 +38,7 @@ CPU 参考 `src/ggml-cpu/tt-ops.cpp / .h`；构造函数（给 sextant 调的薄
 | `tests/test-backend-ops.cpp` | 一行 `#include "test-backend-ops-tt.inc"` + 用例注册调用一行；另有 S-64 K10b 的 `MUL_MAT_ID_GROUPED` / `_TINV` 用例（§3.1） | 低 |
 | `src/ggml-cuda/ggml-cuda.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`ggml_cuda_mul_mat_id_needs_sync` 一条 `ok()` 判断 + `tt-mmvq-grouped.cuh` include（§3.1） | 中（上游常改这个函数）；要吃 `fusion.cu` 的 gate/up/GLU 融合与 tp 切分，所以不能做成内部算子 |
 | `src/ggml-cuda/mmvq.cuh / mmvq.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`get_vdr_mmvq` 移入头文件给分组核共用；`ggml_cuda_mul_mat_vec_q` 尾部一个 `ok()` 分派（普通 MUL_MAT_ID 与 fusion 入口都经它） | 中；上游若出了按专家分组的 mmvq，优先用上游、删我们的 |
+| `src/ggml-cuda/mmvq.cu`（`mul_mat_vec_q` 的 small-K 分支 + `calc_rows_per_block_launch`） | S-73 P2″：small_k 模式改成「lane 组 ↔ 行」映射（§3.4 的「S-73 P2″」一节）；非 small_k 路径逐字未动 | 中；上游若重做 small-K 的 mmvq，优先用上游、删我们的 |
 | 上游核文件（**例外：K2 的 PDL 改动**） | S-69 K2：mmvq / 加权归约 / 非连续 concat 等补 `griddepcontrol` 与 wait 前取权重，逐行登记在 §3.4「K2」一节 | 中；上游有同样改动时以上游为准、删我们的 |
 | 仅限退回真枚举的算子 | `include/ggml.h` 的 `GGML_OP_COUNT` 前私有块、`src/ggml.c` 名字表与计数断言、`ggml-cuda.cu` 分派、`ggml-backend-meta.cpp` 切分规则 | 中；每加一个都要在 §3 写理由（目前**没有**） |
 
@@ -604,6 +605,28 @@ ggml_tt_qsa_attn(ctx, q [hd,n_head,T], k [hd,n_kv_head,n_kv], v [..], picks [n_p
 - 模板核的 `__restrict__` 与 PDL 互斥：核签名改成普通指针 + 函数体里用 `GGML_CUDA_RESTRICT` 局部变量。
 - 验证：`test-backend-ops -o 'CONCAT,TOP_K,LIGHTNING_INDEXER,GATED_DELTA_NET,tt_,MUL_MAT_ID,DSV4'` 在 CUDA0 / CUDA1 全过；
   `compute-sanitizer --tool memcheck` 对 `CONCAT,TOP_K$,LIGHTNING_INDEXER,tt_` 报 0 error。
+
+#### S-73 P2″：mmvq 的 small-K 行映射（2026-12-20，上游核文件里的改动，不是算子）
+
+**问题**：`small_k` 模式（`ncols_dst == 1` 且 K 小）沿用「tid → kbx」的映射，一个 block 里只有
+`blocks_per_row_x · (qi/vdr)` 个线程干活，而且每个干活的线程要把 block 的全部行走一遍再做跨 warp 归约。
+NVFP4 的 `qi/vdr = 8/4 = 2`：K=256 时 128 个线程里只有 **8 个**在算（Q8_0 是 32 个），
+K=256×N=8192 的 dense 矩阵要 18.7 µs（Q8_0 5.0 µs，字节却只有一半）。
+
+**改法**（只在 `small_k` 分支内，其余路径逐字不动）：
+- lane 组 ↔ 行：`group = next_pow2(blocks_per_row_x · qi/vdr)`（下限 `qi/vdr`，上限 warp_size）；
+  一组 lane 管一行、按 `kti`（K 线程序号）跨步走 K；一个 warp 管 `warp_size/group` 行，一个 block 管 `nwarps·warp_size/group` 行。
+  K=256 / NVFP4 ⇒ group=8，每 block 16 行、128 线程全忙，block 数 2048 → 512；K ≥ 1024 自动退化成「每 warp 一行、整 K」。
+- 归约改成组内的分段 shuffle（xor 16/8/4/2/1），不再用 shared memory 与 `__syncthreads`；
+  bias / 尺度由每行的 lane 0 自己取；末行越界（`row0 + lane_row ≥ stride_col_dst`）不再读权重。
+- host 侧 `calc_rows_per_block_launch` 是同一公式的孪生（grid 必须与核的行映射一致）；`calc_launch_params` 多一个 `ncols_x`。
+- 求和次序与旧路径不同（浮点结合律），单 token 与批量窗走同一个核 ⇒ T 不变性（S-69）不受影响。
+
+**读数**（RTX 5060 Ti，`native/sextant/tools/mmqfew_bench.cu`，nsys 核均值，T=1）：
+NVFP4 K=256×8192 **18.7 → 2.9 µs**、512×2048 **5.3 → 2.0**、2048×8192 **20.4 → 13.2**、2048×12288 **29.7 → 19.2**；
+8192×260、2048×248320（head）持平。Q8_0：K=256×8192 5.0 → 4.5 µs，其余持平。
+正确性：`test-backend-ops -o MUL_MAT`（nvfp4 / mxfp4 / q8_0 / q4_0 / q4_1 / q5_0 / q5_1 / q6_k / iq4_nl）736/736；
+微基准用「x 也经 Q8_1 量化」的精确参考（`MB_REF_Q8=1`）对拍，max_rel 5e-7 … 3e-5（含 K=320 / 768 / 1536 这些非 2 的幂）。
 
 #### 合并上游后的回归（补进 §2.4 第 2 步）
 

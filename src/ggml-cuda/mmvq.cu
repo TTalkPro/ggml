@@ -828,10 +828,30 @@ static __global__ void mul_mat_vec_q(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
-    const     int tid = warp_size*threadIdx.y + threadIdx.x;
-    const     int row0 = rows_per_cuda_block*blockIdx.x;
+    constexpr int kth = qi / vdr; // threads that share one quant block of K
     const     int blocks_per_row_x = ncols_x / qk;
     constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    // S-73 (small K, T=1): the baseline maps tid -> kbx, so a block keeps only
+    // blocks_per_row_x*(qi/vdr) threads busy and each of them walks every row of the block
+    // before a cross-warp reduction (NVFP4 at K=256: 8 of 128 threads busy, 2048 tiny blocks).
+    // Here a group of `small_k_group` lanes owns one row and covers K in strides of the group,
+    // a warp holds warp_size/group rows, the block nwarps*warp_size/group rows, and the
+    // reduction is a segmented shuffle inside the group (no shared memory, no __syncthreads).
+    // group >= kth always, so the kti stride never collapses and the loop always terminates.
+    int small_k_group = 1;
+    int rows_per_warp = 1;
+    int rpb           = rows_per_cuda_block;
+    if constexpr (small_k) {
+        small_k_group = kth < warp_size ? kth : warp_size;
+        while (small_k_group < blocks_per_row_x*kth && small_k_group < warp_size) {
+            small_k_group <<= 1;
+        }
+        rows_per_warp = warp_size / small_k_group;
+        rpb           = nwarps * rows_per_warp;
+    }
+    const int tid  = warp_size*threadIdx.y + threadIdx.x;
+    const int row0 = rpb*blockIdx.x;
 
     const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
@@ -851,8 +871,11 @@ static __global__ void mul_mat_vec_q(
         const int32_t id = shared_expert ? 0 : ids[channel_dst];
         if (id < 0) {
             // a negative id skips the expert, its rows of the result are zero
-            if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block && (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
-                const int64_t i_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + threadIdx.x;
+            const int  zrow = rows_per_warp*threadIdx.y + threadIdx.x;
+            const bool zsel = small_k ? (threadIdx.x < rows_per_warp)
+                                      : (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block);
+            if (zsel && (rpb == 1 || uint32_t(row0 + zrow) < stride_col_dst)) {
+                const int64_t i_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0 + zrow;
                 switch (type_dst) {
                     case GGML_TYPE_F32:
                         ((float *) dst)[i_dst] = 0.0f;
@@ -911,33 +934,44 @@ static __global__ void mul_mat_vec_q(
     [[maybe_unused]] float gate_biases[ncols_dst] = { 0.0f };
     [[maybe_unused]] float x_scales = 1.0f;
     [[maybe_unused]] float gate_scales = 1.0f;
+
+    // S-73 small K: this thread's row (rows_per_warp*threadIdx.y + threadIdx.x/group) and whether it
+    // holds the group's lane 0, i.e. survives to the write-back. The K loop needs them too.
+    const int  lane_row = rows_per_warp*threadIdx.y + threadIdx.x / small_k_group;
+    const int  kti0     = threadIdx.x % small_k_group;
+    const bool lane_ok  = small_k ? (kti0 == 0 && uint32_t(row0 + lane_row) < stride_col_dst) : false;
+    [[maybe_unused]] const bool lane_row_valid = uint32_t(row0 + lane_row) < stride_col_dst;
+
     if constexpr (has_fusion) {
         // 1. Hide latency by prefetching bias, gates and scales here
         // 2. load only on threads that won't die after partial sum calculation
         const uint32_t channel_bias = ids ? channel_x : channel_dst;
-        if (threadIdx.x < rows_per_cuda_block && threadIdx.y == 0 &&
-            (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst)) {
+        const bool bias_sel = small_k ? lane_ok
+            : (threadIdx.x < rows_per_cuda_block && threadIdx.y == 0 &&
+               (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < stride_col_dst));
+        const int bias_row = small_k ? lane_row : threadIdx.x;
+        if (bias_sel) {
             if (use_bias) {
                 // an F32 bias, or a BF16 one of a BF16 result
                 if (fusion.x_bias_type == GGML_TYPE_BF16) {
-                    const nv_bfloat16 * x_bias_bf16 = (const nv_bfloat16 *) fusion.x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
+                    const nv_bfloat16 * x_bias_bf16 = (const nv_bfloat16 *) fusion.x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0 + bias_row;
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
-                        x_biases[j] = ggml_cuda_cast<float>(x_bias_bf16[j * stride_col_dst + threadIdx.x]);
+                        x_biases[j] = ggml_cuda_cast<float>(x_bias_bf16[j * stride_col_dst]);
                     }
                 } else {
-                    x_bias = x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
+                    x_bias = x_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0 + bias_row;
 #pragma unroll
                     for (int j = 0; j < ncols_dst; ++j) {
-                        x_biases[j] = x_bias[j * stride_col_dst + threadIdx.x];
+                        x_biases[j] = x_bias[j * stride_col_dst];
                     }
                 }
             }
             if (use_gate_bias) {
-                gate_bias = gate_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0;
+                gate_bias = gate_bias + sample_dst * stride_sample_dst + channel_bias * stride_channel_dst + row0 + bias_row;
 #pragma unroll
                 for (int j = 0; j < ncols_dst; ++j) {
-                    gate_biases[j] = gate_bias[j * stride_col_dst + threadIdx.x];
+                    gate_biases[j] = gate_bias[j * stride_col_dst];
                 }
             }
             if constexpr (type == GGML_TYPE_NVFP4) {
@@ -958,6 +992,26 @@ static __global__ void mul_mat_vec_q(
     const block_q8_1 * y = ((const block_q8_1 *) vy) + sample_y*stride_sample_y + channel_y*stride_channel_y;
     const int kbx_offset = sample_x*stride_sample_x + channel_x*stride_channel_x + row0*stride_row_x;
 
+    if constexpr (small_k) {
+        // kti = kbx*(qi/vdr) + (kqs/vdr): the K-thread index, so the lane group covers K in
+        // strides of the group and lanes past the end of K simply run zero iterations.
+        const int   kti_end = blocks_per_row_x*kth;
+        const int   row_off = kbx_offset + lane_row*stride_row_x;
+        for (int kti = kti0; lane_row_valid && kti < kti_end; kti += small_k_group) {
+            const int kbx = kti / kth;
+            const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
+            const int kqs = vdr * (kti % kth);
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                tmp[j][0] += vec_dot_q_cuda(vx, &y[j*stride_col_y + kby], row_off + kbx, kqs);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[j][0] += vec_dot_q_cuda(vgate, &y[j*stride_col_y + kby], row_off + kbx, kqs);
+                    }
+                }
+            }
+        }
+    } else {
     for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1); // y block index that aligns with kbx
 
@@ -1000,18 +1054,21 @@ static __global__ void mul_mat_vec_q(
             }
         }
     }
+    }
 
     // tt (private-ops.md §3.4 K2): the weight reads are done, let the next grid launch during the reduction.
     ggml_cuda_pdl_lc();
 
-    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
-    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+    constexpr int tmp_rows = small_k ? 1 : rows_per_cuda_block;
+    __shared__ float tmp_shared[!small_k && nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][tmp_rows][warp_size];
+    [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && !small_k && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][tmp_rows][warp_size];
 
+    if constexpr (!small_k) {
     if (threadIdx.y > 0) {
 #pragma unroll
         for (int j = 0; j < ncols_dst; ++j) {
 #pragma unroll
-            for (int i = 0; i < rows_per_cuda_block; ++i) {
+            for (int i = 0; i < tmp_rows; ++i) {
                 tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
                 if constexpr (has_fusion) {
                     if (use_gate) {
@@ -1025,8 +1082,85 @@ static __global__ void mul_mat_vec_q(
     if (threadIdx.y > 0) {
         return;
     }
+    }
 
     const int64_t offset_dst = sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+
+    if constexpr (small_k) {
+        // segmented butterfly: lane kti0 == 0 of every group ends up with the row sum
+        for (int off = small_k_group >> 1; off > 0; off >>= 1) {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                tmp[j][0] += ggml_cuda_shfl_xor(tmp[j][0], off);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[j][0] += ggml_cuda_shfl_xor(tmp_gate[j][0], off);
+                    }
+                }
+            }
+        }
+
+        const auto write_back_small_k = [&](auto * dst_row0) {
+            typedef std::remove_pointer_t<decltype(dst_row0)> dst_t;
+            if (!lane_ok) {
+                return;
+            }
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+                float result = tmp[j][0];
+                if constexpr (has_fusion) {
+                    if constexpr (type == GGML_TYPE_NVFP4) {
+                        result *= x_scales;
+                    }
+                    result += x_biases[j];
+                    if (use_gate) {
+                        float gate_value = tmp_gate[j][0];
+                        if constexpr (type == GGML_TYPE_NVFP4) {
+                            gate_value *= gate_scales;
+                        }
+                        gate_value += gate_biases[j];
+                        switch (active_glu) {
+                            case GGML_GLU_OP_SWIGLU:
+                                result *= ggml_cuda_op_silu_single(gate_value);
+                                break;
+                            case GGML_GLU_OP_GEGLU:
+                                result *= ggml_cuda_op_gelu_single(gate_value);
+                                break;
+                            case GGML_GLU_OP_SWIGLU_OAI:
+                                result = ggml_cuda_op_swiglu_oai_single(gate_value, result);
+                                break;
+                            case GGML_GLU_OP_SWIGLU_CLAMP:
+                                result = ggml_cuda_op_swiglu_clamp_single(gate_value, result, glu_limit);
+                                break;
+                            default:
+                                result = result * gate_value;
+                                break;
+                        }
+                    }
+                }
+                dst_row0[j*stride_col_dst + lane_row] = ggml_cuda_cast<dst_t>(result);
+            }
+        };
+
+        switch (type_dst) {
+            case GGML_TYPE_F32:
+                write_back_small_k((float *) dst + offset_dst);
+                break;
+            case GGML_TYPE_BF16:
+                write_back_small_k((nv_bfloat16 *) dst + offset_dst);
+                break;
+            default:
+                __trap(); // the host code allows F32 and BF16 results only
+        }
+
+        if constexpr (!has_fusion) {
+            GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
+        }
+        if constexpr (type != GGML_TYPE_NVFP4) {
+            GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
+        }
+        return;
+    }
 
     // sum up partial sums and write back result, dst_row0 is of the type of dst
     const auto write_back = [&](auto * dst_row0) {
@@ -1277,12 +1411,34 @@ static __global__ void mul_mat_vec_q_moe(
     }
 }
 
+// S-73: host twin of the small-K row mapping in mul_mat_vec_q (same formula, so the grid
+// matches the rows each block actually covers). ncols_x is K and is only read for small_k.
+template<ggml_type type>
+static __host__ int calc_rows_per_block_launch(
+        const int ncols_dst, const int ncols_x, const int table_id, const bool small_k, const int nwarps, const int warp_size) {
+    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    if (!small_k) {
+        return rpb;
+    }
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int kth = qi / get_vdr_mmvq(type);
+    GGML_ASSERT(ncols_x > 0 && ncols_x % qk == 0);
+    int group = kth < warp_size ? kth : warp_size;
+    const int tpk = (ncols_x / qk) * kth;
+    while (group < tpk && group < warp_size) {
+        group <<= 1;
+    }
+    return nwarps * (warp_size / group);
+}
+
 template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
-        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
+        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false,
+        const int ncols_x = 0) {
     const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-    const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
+    const int rpb = calc_rows_per_block_launch<type>(ncols_dst, ncols_x, table_id, small_k, nwarps, warp_size);
     const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
     const dim3 block_nums(nblocks, nchannels_dst, nsamples_or_ntokens);
     const dim3 block_dims(warp_size, nwarps, 1);
@@ -1485,7 +1641,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
             const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x,
                     nchannels_dst + (fusion.shared_up != nullptr), ncols_dst, warp_size, table_id,
-                    c_small_k, c_halve_iters);
+                    c_small_k, c_halve_iters, ncols_x);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
                 vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x,
                 stride_col_y, stride_col_dst, channel_ratio_fd, stride_channel_x,
@@ -1520,7 +1676,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
-                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters);
+                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters, ncols_x);
                 mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters>(
                     vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
