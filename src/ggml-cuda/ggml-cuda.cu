@@ -909,6 +909,17 @@ ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :
 }
 
 #ifdef USE_CUDA_GRAPH
+// upper bound on the number of cached graphs per context; a graph that is rebuilt at a new address for every
+// call (a graph context re-created per forward) never hits an existing entry, so each call would capture another
+// graph whose device memory is only released by the idle eviction
+static size_t ggml_cuda_max_cached_graphs() {
+    static const int n = [] {
+        const char * env = getenv("GGML_CUDA_MAX_GRAPHS");
+        return env != nullptr ? std::max(atoi(env), 1) : 256;
+    }();
+    return (size_t) n;
+}
+
 ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_ptr, int64_t time_now) {
     // Give all cached graphs 10s to be reused after an idle period, without updating each graph.
     if (!cuda_graphs.empty() && time_now - last_graph_use_time >= 10'000'000) {
@@ -930,6 +941,17 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
 
     auto it = cuda_graphs.find(first_node_ptr);
     if (it == cuda_graphs.end()) {
+        // evict the least recently used graph, so that rebuilt graphs cannot grow the cache (and its device memory)
+        // without bound
+        while (cuda_graphs.size() >= ggml_cuda_max_cached_graphs()) {
+            auto lru = cuda_graphs.begin();
+            for (auto e = std::next(lru); e != cuda_graphs.end(); ++e) {
+                if (e->second->last_used_time < lru->second->last_used_time) {
+                    lru = e;
+                }
+            }
+            cuda_graphs.erase(lru);
+        }
         it = cuda_graphs.emplace(first_node_ptr, std::make_unique<ggml_cuda_graph>()).first;
     }
     it->second->last_used_time = time_now;
