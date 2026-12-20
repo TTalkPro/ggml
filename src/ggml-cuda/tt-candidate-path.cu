@@ -3,6 +3,7 @@
 #include "ggml-tt.h"
 
 #include <cstdint>
+#include <type_traits>
 
 #define CUDA_TT_CANDIDATE_PATH_MAX_BLOCK 1024
 
@@ -14,6 +15,18 @@ static __device__ __forceinline__ float tt_to_float(T x) {
 template <>
 __device__ __forceinline__ float tt_to_float<nv_bfloat16>(nv_bfloat16 x) {
     return __bfloat162float(x);
+}
+
+// Keelson S-73 P3c: the dot product over i is a dependent chain (fmaf i + 1 needs fmaf i), so the
+// latency of the succ load sits in the chain: ~30 cycles per element against 4 for the fmaf. The
+// loads of UNROLL elements are issued first and the fmafs run in the same order on the same values
+// => bitwise identical. TT_CANDIDATE_PATH_UNROLL = 1 restores the interleaved form.
+static int tt_candidate_path_unroll() {
+    static const int env = [] {
+        const char * e = getenv("TT_CANDIDATE_PATH_UNROLL");
+        return e ? atoi(e) : 8;
+    }();
+    return env < 1 ? 1 : (env > 16 ? 16 : env);
 }
 
 // tt_candidate_path: the greedy selector of the draft model
@@ -34,7 +47,7 @@ __device__ __forceinline__ float tt_to_float<nv_bfloat16>(nv_bfloat16 x) {
 // not rows (keelson S-65 D7: with the real tables [256, 24001] the stride `rows` read
 // past the end of the table; the cross-backend test could not see it because both
 // implementations used the same wrong stride).
-template <typename T>
+template <typename T, int UNROLL>
 static __global__ void tt_candidate_path_kernel(
         const float   * lp_ptr,
         const int32_t * cand_ptr,
@@ -82,8 +95,26 @@ static __global__ void tt_candidate_path_kernel(
                 scores[tid] = -INFINITY;
             } else {
                 float v = 0.0f;
-                for (int i = 0; i < R; i++) {
-                    v = fmaf(prod[i], tt_to_float(succ[i + c*R]), v);
+                if constexpr (UNROLL > 1) {
+                    int i = 0;
+                    for (; i + UNROLL <= R; i += UNROLL) {
+                        float s[UNROLL];
+#pragma unroll
+                        for (int u = 0; u < UNROLL; u++) {
+                            s[u] = tt_to_float(succ[(i + u) + c*R]);
+                        }
+#pragma unroll
+                        for (int u = 0; u < UNROLL; u++) {
+                            v = fmaf(prod[i + u], s[u], v);
+                        }
+                    }
+                    for (; i < R; i++) {
+                        v = fmaf(prod[i], tt_to_float(succ[i + c*R]), v);
+                    }
+                } else {
+                    for (int i = 0; i < R; i++) {
+                        v = fmaf(prod[i], tt_to_float(succ[i + c*R]), v);
+                    }
                 }
                 scores[tid] = lp[tid + p*K] + v;
             }
@@ -195,29 +226,33 @@ void ggml_cuda_tt_candidate_path(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     const size_t shmem = (R + K + 1)*sizeof(float);
 
+    const int unroll = tt_candidate_path_unroll();
+    const ggml_cuda_kernel_launch_params params = ggml_cuda_kernel_launch_params(1, block_size, shmem, ctx.stream());
+    const auto launch = [&](auto type_tag, auto unroll_tag) {
+        using U = std::remove_cv_t<std::remove_pointer_t<decltype(type_tag)>>;
+        constexpr int UNROLL = decltype(unroll_tag)::value;
+        ggml_cuda_kernel_launch(
+            tt_candidate_path_kernel<U, UNROLL>,
+            params,
+            (const float *) lp->data,
+            (const int32_t *) cand->data,
+            (const float *) h->data,
+            (const U *) pred->data,
+            (const U *) succ->data,
+            (const int32_t *) anchor->data,
+            (float *) dst->data,
+            K, P, R);
+    };
+    const auto dispatch = [&](auto type_tag) {
+        if (unroll == 1)      launch(type_tag, std::integral_constant<int, 1>{});
+        else if (unroll == 2) launch(type_tag, std::integral_constant<int, 2>{});
+        else if (unroll == 4) launch(type_tag, std::integral_constant<int, 4>{});
+        else if (unroll == 8) launch(type_tag, std::integral_constant<int, 8>{});
+        else                  launch(type_tag, std::integral_constant<int, 16>{});
+    };
     if (pred->type == GGML_TYPE_BF16) {
-        ggml_cuda_kernel_launch(
-            tt_candidate_path_kernel<nv_bfloat16>,
-            ggml_cuda_kernel_launch_params(1, block_size, shmem, ctx.stream()),
-            (const float *) lp->data,
-            (const int32_t *) cand->data,
-            (const float *) h->data,
-            (const nv_bfloat16 *) pred->data,
-            (const nv_bfloat16 *) succ->data,
-            (const int32_t *) anchor->data,
-            (float *) dst->data,
-            K, P, R);
+        dispatch((const nv_bfloat16 *) nullptr);
     } else {
-        ggml_cuda_kernel_launch(
-            tt_candidate_path_kernel<float>,
-            ggml_cuda_kernel_launch_params(1, block_size, shmem, ctx.stream()),
-            (const float *) lp->data,
-            (const int32_t *) cand->data,
-            (const float *) h->data,
-            (const float *) pred->data,
-            (const float *) succ->data,
-            (const int32_t *) anchor->data,
-            (float *) dst->data,
-            K, P, R);
+        dispatch((const float *) nullptr);
     }
 }
