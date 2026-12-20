@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <initializer_list>
 #include <mutex>
 #include <set>
@@ -3339,6 +3340,47 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr);
         return 2;
+    }
+
+    // Keelson S-73 diagnostics:
+    //   GGML_CUDA_FUSE_DEBUG=1         => the RMS_NORM -> MUL pairs that reach the {RMS_NORM, MUL} check, one line per
+    //                                     distinct shape (nm / nma: whether the 2 / 3 op fusions apply)
+    //   GGML_CUDA_FUSE_DEBUG_SEQ=1     => the node context of the first few 2048-wide MULs (who multiplies what)
+    static const bool fuse_debug = getenv("GGML_CUDA_FUSE_DEBUG") != nullptr;
+    if (fuse_debug && !getenv("GGML_CUDA_FUSE_DEBUG_SEQ") && node->op == GGML_OP_RMS_NORM && i + 1 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+        (cgraph->nodes[i + 1]->src[0] == node || cgraph->nodes[i + 1]->src[1] == node)) {
+        static std::set<std::string> seen;
+        const ggml_tensor * mul = cgraph->nodes[i + 1];
+        const ggml_tensor * other = mul->src[0] == node ? mul->src[1] : mul->src[0];
+        char key[256];
+        snprintf(key, sizeof(key), "norm ne=(%lld,%lld,%lld,%lld) uses=%d | mul ne=(%lld,%lld,%lld,%lld) nb01=%lld uses=%d | other %s %s ne=(%lld,%lld,%lld,%lld) nb01=%lld | nm=%d nma=%d",
+                 (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3], ggml_node_get_use_count(cgraph, i),
+                 (long long) mul->ne[0], (long long) mul->ne[1], (long long) mul->ne[2], (long long) mul->ne[3], (long long) mul->nb[1], ggml_node_get_use_count(cgraph, i + 1),
+                 ggml_op_desc(other), ggml_type_name(other->type),
+                 (long long) other->ne[0], (long long) other->ne[1], (long long) other->ne[2], (long long) other->ne[3], (long long) other->nb[1],
+                 ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }), ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }));
+        if (seen.insert(key).second) {
+            fprintf(stderr, "[fuse-debug] %s\n", key);
+        }
+    }
+    if (fuse_debug && getenv("GGML_CUDA_FUSE_DEBUG_SEQ") && node->op == GGML_OP_MUL && node->ne[0] == 2048 && node->ne[1] <= 2) {
+        static int seq_lines = 0;
+        if (seq_lines++ < 4) {
+            auto src = [&](const ggml_tensor * t) -> std::string {
+                if (!t) { return "-"; }
+                int idx = -1;
+                for (int j = 0; j < cgraph->n_nodes; ++j) { if (cgraph->nodes[j] == t) { idx = j; break; } }
+                return std::string(ggml_op_desc(t)) + "[" + ggml_type_name(t->type) + "](" + std::to_string((long long) t->ne[0]) + "," +
+                       std::to_string((long long) t->ne[1]) + ")" + (idx >= 0 ? "#" + std::to_string(idx) : "");
+            };
+            for (int k = std::max(0, i - 3); k < std::min(cgraph->n_nodes, i + 6); ++k) {
+                const ggml_tensor * n = cgraph->nodes[k];
+                fprintf(stderr, "[fuse-debug]   %c %3d %-18s %s ne=(%lld,%lld) nb=(%lld,%lld) <- %s | %s\n", k == i ? '>' : ' ', k,
+                        ggml_op_desc(n), ggml_type_name(n->type), (long long) n->ne[0], (long long) n->ne[1], (long long) n->nb[0], (long long) n->nb[1],
+                        src(n->src[0]).c_str(), src(n->src[1]).c_str());
+            }
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
