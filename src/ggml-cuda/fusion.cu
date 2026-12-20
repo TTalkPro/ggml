@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
 #include <initializer_list>
 #include <mutex>
 #include <set>
@@ -3341,6 +3342,47 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    // Keelson S-73 diagnostics:
+    //   GGML_CUDA_FUSE_DEBUG=1         => the RMS_NORM -> MUL pairs that reach the {RMS_NORM, MUL} check, one line per
+    //                                     distinct shape (nm / nma: whether the 2 / 3 op fusions apply)
+    //   GGML_CUDA_FUSE_DEBUG_SEQ=1     => the node context of the first few 2048-wide MULs (who multiplies what)
+    static const bool fuse_debug = getenv("GGML_CUDA_FUSE_DEBUG") != nullptr;
+    if (fuse_debug && !getenv("GGML_CUDA_FUSE_DEBUG_SEQ") && node->op == GGML_OP_RMS_NORM && i + 1 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+        (cgraph->nodes[i + 1]->src[0] == node || cgraph->nodes[i + 1]->src[1] == node)) {
+        static std::set<std::string> seen;
+        const ggml_tensor * mul = cgraph->nodes[i + 1];
+        const ggml_tensor * other = mul->src[0] == node ? mul->src[1] : mul->src[0];
+        char key[256];
+        snprintf(key, sizeof(key), "norm ne=(%lld,%lld,%lld,%lld) uses=%d | mul ne=(%lld,%lld,%lld,%lld) nb01=%lld uses=%d | other %s %s ne=(%lld,%lld,%lld,%lld) nb01=%lld | nm=%d nma=%d",
+                 (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3], ggml_node_get_use_count(cgraph, i),
+                 (long long) mul->ne[0], (long long) mul->ne[1], (long long) mul->ne[2], (long long) mul->ne[3], (long long) mul->nb[1], ggml_node_get_use_count(cgraph, i + 1),
+                 ggml_op_desc(other), ggml_type_name(other->type),
+                 (long long) other->ne[0], (long long) other->ne[1], (long long) other->ne[2], (long long) other->ne[3], (long long) other->nb[1],
+                 ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }), ggml_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }));
+        if (seen.insert(key).second) {
+            fprintf(stderr, "[fuse-debug] %s\n", key);
+        }
+    }
+    if (fuse_debug && getenv("GGML_CUDA_FUSE_DEBUG_SEQ") && node->op == GGML_OP_MUL && node->ne[0] == 2048 && node->ne[1] <= 2) {
+        static int seq_lines = 0;
+        if (seq_lines++ < 4) {
+            auto src = [&](const ggml_tensor * t) -> std::string {
+                if (!t) { return "-"; }
+                int idx = -1;
+                for (int j = 0; j < cgraph->n_nodes; ++j) { if (cgraph->nodes[j] == t) { idx = j; break; } }
+                return std::string(ggml_op_desc(t)) + "[" + ggml_type_name(t->type) + "](" + std::to_string((long long) t->ne[0]) + "," +
+                       std::to_string((long long) t->ne[1]) + ")" + (idx >= 0 ? "#" + std::to_string(idx) : "");
+            };
+            for (int k = std::max(0, i - 3); k < std::min(cgraph->n_nodes, i + 6); ++k) {
+                const ggml_tensor * n = cgraph->nodes[k];
+                fprintf(stderr, "[fuse-debug]   %c %3d %-18s %s ne=(%lld,%lld) nb=(%lld,%lld) <- %s | %s\n", k == i ? '>' : ' ', k,
+                        ggml_op_desc(n), ggml_type_name(n->type), (long long) n->ne[0], (long long) n->ne[1], (long long) n->nb[0], (long long) n->nb[1],
+                        src(n->src[0]).c_str(), src(n->src[1]).c_str());
+            }
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_norm(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
@@ -3597,6 +3639,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
+    // Keelson S-73: GGML_CUDA_CONVERT_DEBUG=1 ⇒ per graph split, who produces src1 of the quantized matmuls
+    // (op of the producer, ne0, how many of them are RMS_NORM -> MUL). Answers "why is the scratch not hit".
+    static const bool debug = getenv("GGML_CUDA_CONVERT_DEBUG") != nullptr;
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
@@ -3652,5 +3697,57 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
+    }
+
+    if (debug) {
+        std::unordered_map<std::string, int64_t> hist;
+        int n_links = 0;
+        for (auto & [producer, info] : producers) {
+            if (info.last >= 0) {
+                n_links++;
+            }
+        }
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * node = cgraph->nodes[j];
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+            }
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+                continue;
+            }
+            const ggml_tensor * p = ggml_cuda_convert_producer(src1);
+            const bool linked = producers.count(p) && producers.at(p).last >= 0 && p->ne[0] == src1->ne[0];
+            const char * pop = ggml_op_desc(p);
+            // the op before the producer, for chains like RMS_NORM -> MUL -> (something)
+            std::string key = std::string(pop) + " <- " + (p->src[0] && p->src[0]->op != GGML_OP_NONE ? ggml_op_desc(p->src[0]) : "-") +
+                (p->src[1] && p->src[1]->op != GGML_OP_NONE ? std::string("+") + ggml_op_desc(p->src[1]) : std::string()) +
+                (p != src1 ? std::string(" (via ") + ggml_op_desc(src1) + ")" : std::string()) +
+                (linked ? " [linked]" : " [no scratch]") + " ne0=" + std::to_string(src1->ne[0]) +
+                " t=" + ggml_type_name(src1->type) + (ggml_is_contiguous(src1) ? "" : " noncontig");
+            hist[key]++;
+        }
+        fprintf(stderr, "[convert-debug] nodes=%d rms_norm->mul=%d linked=%d\n", cgraph->n_nodes, (int) producers.size(), n_links);
+        for (const auto & [key, n] : hist) {
+            fprintf(stderr, "[convert-debug]   %5lld  %s\n", (long long) n, key.c_str());
+        }
+        // the RMS_NORM -> MUL pairs that did not get a scratch, and why (use counts of the two nodes)
+        std::unordered_map<std::string, int64_t> why;
+        for (auto & [producer, info] : producers) {
+            if (info.last >= 0) {
+                continue;
+            }
+            const ggml_tensor * norm = cgraph->nodes[info.norm];
+            const std::string key = "ne0=" + std::to_string(producer->ne[0]) +
+                " norm_uses=" + std::to_string(ggml_node_get_use_count(cgraph, info.norm)) +
+                " mul_uses=" + std::to_string(ggml_node_get_use_count(cgraph, info.norm + 1)) +
+                (ggml_are_same_shape(norm, producer) ? "" : " shape differs") +
+                " mul srcs: " + ggml_op_desc(producer->src[0]) + "," + ggml_op_desc(producer->src[1]);
+            why[key]++;
+        }
+        for (const auto & [key, n] : why) {
+            fprintf(stderr, "[convert-debug]   unlinked x%3lld  %s\n", (long long) n, key.c_str());
+        }
     }
 }

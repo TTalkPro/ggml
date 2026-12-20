@@ -4,6 +4,8 @@
 #include "tt-ops.cuh"
 
 #include <cstdint>
+#include <cstdlib>
+#include <algorithm>
 
 #define CUDA_MOE_BLOCK_SIZE 256
 
@@ -153,8 +155,31 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_route_publi
     }
 }
 
-// One CTA waits for one token and combines its k rows. If no slot needs the channel,
+// Keelson S-73 P2g: the two knobs of the combine kernel, read once.
+//   TT_MOE_WAIT_SLOTWAIT=0 : decide "is there a miss" from the mapped ring again (host memory read) instead of slot.
+//   TT_MOE_WAIT_SPLIT=0    : one CTA per token again (the original shape).
+static int moe_wait_knob(const char * name, int def) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : def;
+}
+static bool moe_wait_slotwait() {
+    static const bool v = moe_wait_knob("TT_MOE_WAIT_SLOTWAIT", 1) != 0;
+    return v;
+}
+static int moe_wait_split() {
+    static const int v = moe_wait_knob("TT_MOE_WAIT_SPLIT", 1);
+    return v;
+}
+
+// Columns per thread of the weighted combine when the token is split over several CTAs.
+#define CUDA_MOE_WAIT_COLS_PER_THREAD 2
+
+// One CTA row waits for one token and combines its k rows. If no slot needs the channel,
 // the wait is completely bypassed.
+// S-73 P2g: "is there a miss" comes from the slot rows themselves (device memory: the publish kernel
+// stores s < 0 for a miss and writes -1 into ids_cpu from the same s), and a token with few rows
+// (T=1..3 decode windows) is split over several CTAs in d. There the k row pointers are resolved
+// once per thread and the k loads of a column group are issued before the FMAs.
 static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combine(
         const float   * ex,
         const int32_t * slot,
@@ -172,21 +197,40 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combin
         const int      t_max,
         const int      n_rings,
         const size_t   slot_nb0,
-        const size_t   slot_nb1) {
+        const size_t   slot_nb1,
+        const bool     slotwait) {
 
     const bool weighted = (flags & GGML_MOE_WAIT_WEIGHTED) != 0;
     const bool loopback = (flags & GGML_MOE_WAIT_LOOPBACK) != 0;
-    const int  tt = blockIdx.x;
+    const int  tt  = blockIdx.x;
     const int  tid = threadIdx.x;
+    const int  nys = gridDim.y;
+    const int  ys  = nys > 1 && weighted ? blockIdx.y : 0;  // the unweighted copy path is not split
+
+    // column range of this CTA
+    const int cols = nys > 1 ? (d + nys - 1) / nys : d;
+    const int c_lo = ys*cols;
+    const int c_hi = nys > 1 ? (c_lo + cols < d ? c_lo + cols : d) : d;
 
     bool wait = false;
+    // every CTA of the token decides and spins on its own: the spin reads the channel flags only
     if (chan != NULL && !loopback) {
-        const ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
-        for (int j = tid; j < k; j += CUDA_MOE_BLOCK_SIZE) {
-            // ids_cpu holds the expert id for a miss and -1 for a hit
-            if ((int) r->ids_cpu[j + tt*k] >= 0) {
-                wait = true;
-                break;
+        if (slotwait) {
+            for (int j = tid; j < k; j += CUDA_MOE_BLOCK_SIZE) {
+                // the publish kernel stored the slot of this entry, -1 for a miss (same s as ids_cpu)
+                if (moe_i32_2d((const char *) slot, j, tt, slot_nb0, slot_nb1) < 0) {
+                    wait = true;
+                    break;
+                }
+            }
+        } else {
+            const ggml_moe_pool_ring * r = ggml_moe_pool_ring_at(chan, ring);
+            for (int j = tid; j < k; j += CUDA_MOE_BLOCK_SIZE) {
+                // ids_cpu holds the expert id for a miss and -1 for a hit
+                if ((int) r->ids_cpu[j + tt*k] >= 0) {
+                    wait = true;
+                    break;
+                }
             }
         }
     }
@@ -232,18 +276,64 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combin
     }
 
     if (weighted) {
-        for (int c = tid; c < d; c += CUDA_MOE_BLOCK_SIZE) {
+        if (nys > 1 && k <= 16) {
+            const float * rowp[16];
+            float         wsh[16];
+            for (int j = 0; j < k; ++j) {
+                const int s = moe_i32_2d((const char *) slot, j, tt, slot_nb0, slot_nb1);
+                wsh[j] = w[j + tt*k];
+                if (s >= 0) {
+                    rowp[j] = ex + (size_t) j*d + (size_t) tt*k*d;
+                } else if (loopback && rows != NULL) {
+                    rowp[j] = rows + (size_t) j*d + (size_t) tt*k*d;
+                } else if (chan != NULL && !timed_out) {
+                    // y rows are indexed by entry (j + tt*k): one expert may serve several tokens of the ring
+                    rowp[j] = ggml_moe_pool_y_at(chan, n_rings, t_max, d, ring, (uint32_t) (j + tt*k));
+                } else {
+                    rowp[j] = NULL;
+                }
+            }
+            constexpr int cps = CUDA_MOE_WAIT_COLS_PER_THREAD;
+            float acc[cps] = {0.0f};
+            float v[16][cps];
+            const int c0 = c_lo + tid;
+#pragma unroll
+            for (int q = 0; q < cps; ++q) {
+                const int c = c0 + q*CUDA_MOE_BLOCK_SIZE;
+                const bool ok = c < c_hi;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    v[j][q] = (j < k && ok && rowp[j] != NULL) ? rowp[j][c] : 0.0f;
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (j < k) {
+#pragma unroll
+                    for (int q = 0; q < cps; ++q) {
+                        acc[q] = acc[q] + wsh[j]*v[j][q];
+                    }
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < cps; ++q) {
+                const int c = c0 + q*CUDA_MOE_BLOCK_SIZE;
+                if (c < c_hi) {
+                    dst[c + (size_t) tt*d] = acc[q];
+                }
+            }
+            return;
+        }
+        for (int c = c_lo + tid; c < c_hi; c += CUDA_MOE_BLOCK_SIZE) {
             float acc = 0.0f;
             for (int j = 0; j < k; j++) {
-                const int s = moe_i32_2d((const char *) slot, j, tt, slot_nb0, slot_nb1);
                 const float weight = w[j + tt*k];
                 const float * row = NULL;
-                if (s >= 0) {
+                if (moe_i32_2d((const char *) slot, j, tt, slot_nb0, slot_nb1) >= 0) {
                     row = ex + (size_t) j*d + (size_t) tt*k*d;
                 } else if (loopback && rows != NULL) {
                     row = rows + (size_t) j*d + (size_t) tt*k*d;
                 } else if (chan != NULL && !timed_out) {
-                    // y rows are indexed by entry (j + tt*k): one expert may serve several tokens of the ring
                     row = ggml_moe_pool_y_at(chan, n_rings, t_max, d, ring, (uint32_t) (j + tt*k));
                 }
                 acc = acc + weight*(row != NULL ? row[c] : 0.0f);
@@ -409,8 +499,18 @@ void ggml_cuda_tt_moe_wait_combine(ggml_backend_cuda_context & ctx, ggml_tensor 
 
     const int t = (int) slot->ne[1];
 
+    // S-73 P2g: split the columns of a token over several CTAs when there are few tokens
+    // (T=1..3 decode windows), so the combine does not sit on one SM behind its load latency.
+    int nys = 1;
+    if (w != nullptr && moe_wait_split() > 0) {
+        const int d = (int) ex->ne[0];
+        nys = (d + CUDA_MOE_BLOCK_SIZE*CUDA_MOE_WAIT_COLS_PER_THREAD - 1) / (CUDA_MOE_BLOCK_SIZE*CUDA_MOE_WAIT_COLS_PER_THREAD);
+        if (nys > 8) nys = 8;
+        if (t*nys > 64) nys = std::max(1, 64 / t);
+    }
+
     moe_launch(
-        tt_moe_wait_combine, dim3(t), dim3(CUDA_MOE_BLOCK_SIZE), ctx.stream(),
+        tt_moe_wait_combine, dim3(t, nys), dim3(CUDA_MOE_BLOCK_SIZE), ctx.stream(),
         (const float *) ex->data,
         (const int32_t *) slot->data,
         w ? (const float *) w->data : nullptr,
@@ -424,7 +524,8 @@ void ggml_cuda_tt_moe_wait_combine(ggml_backend_cuda_context & ctx, ggml_tensor 
         (unsigned) ggml_tt_get_param_i32(dst, GGML_TT_PARAM_MOE_TIMEOUT),
         ggml_tt_get_param_i32(dst, GGML_TT_PARAM_MOE_T_MAX),
         ggml_tt_get_param_i32(dst, GGML_TT_PARAM_MOE_N_RINGS),
-        slot->nb[0], slot->nb[1]);
+        slot->nb[0], slot->nb[1],
+        moe_wait_slotwait());
 }
 
 bool ggml_cuda_tt_moe_route_count_supported(const ggml_tensor * op) {
