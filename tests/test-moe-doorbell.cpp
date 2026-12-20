@@ -384,11 +384,11 @@ int run_table_test(ggml_backend_t backend, void * chan, fail_count & fails) {
     for (int e = 0; e < E; e++) {
         const int32_t expect = e == 2 ? 20 : e == 7 ? 27 : -1;
         row_ok = row_ok && res_row[e] == expect;
-        // res_all is [(L+1), E]: row l + 1 holds layer l
-        all_ok = all_ok && res_all[e + (LAYER + 1)*E] == expect;
+        // res_all is [(L+1), E]: row l holds layer l (0-based, same layout the host uses)
+        all_ok = all_ok && res_all[e + LAYER*E] == expect;
         for (int l = 0; l <= L; l++) {
-            if (l != LAYER + 1) {
-                all_ok = all_ok && res_all[e + l*E] == (l == 6 && e == 2 ? 99 : -1);
+            if (l != LAYER) {
+                all_ok = all_ok && res_all[e + l*E] == (l == 5 && e == 2 ? 99 : -1);
             }
         }
     }

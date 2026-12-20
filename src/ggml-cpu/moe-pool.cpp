@@ -77,9 +77,9 @@ void ggml_compute_forward_tt_moe_route_publish(
                 table_seq != moe_atomic_load_u64(&ggml_moe_pool_table_ack(chan)->value)) {
                 for (uint32_t i = 0; i < table->n && i < GGML_MOE_POOL_TABLE_SIZE; i++) {
                     const ggml_moe_pool_change & ch = table->entries[i];
-                    if (res_all != NULL && (int64_t) ch.layer + 1 < res_all->ne[1]) {
+                    if (res_all != NULL && (int64_t) ch.layer < res_all->ne[1]) {
                         ggml_set_i32_nd(res_all, (int) ch.expert,
-                                        (int) (ch.layer + 1), 0, 0, ch.slot);
+                                        (int) ch.layer, 0, 0, ch.slot);
                     }
                     if (ch.layer == layer && ch.expert < res_row->ne[0]) {
                         ggml_set_i32_nd(res_row, (int) ch.expert, 0, 0, 0, ch.slot);

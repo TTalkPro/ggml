@@ -85,7 +85,7 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_route_publi
             for (uint32_t i = tid; i < n && i < GGML_MOE_POOL_TABLE_SIZE; i += CUDA_MOE_BLOCK_SIZE) {
                 const ggml_moe_pool_change ch = table->entries[i];
                 if (res_all != NULL && (int) ch.expert < res_all_ne0) {
-                    res_all[(size_t) ch.expert + ((size_t) ch.layer + 1)*res_all_ne0] = ch.slot;
+                    res_all[(size_t) ch.expert + (size_t) ch.layer*res_all_ne0] = ch.slot;
                 }
                 if ((int) ch.layer == layer && (int) ch.expert < res_row_ne0) {
                     res_row[ch.expert] = ch.slot;
