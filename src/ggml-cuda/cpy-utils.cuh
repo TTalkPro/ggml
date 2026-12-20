@@ -153,6 +153,52 @@ static __device__ void quantize_f32_q8_0_block(const float * __restrict__ x, blo
     }
 }
 
+static __device__ void quantize_f32_nvfp4_block(const float * __restrict__ x, block_nvfp4 * __restrict__ y) {
+#pragma unroll
+    for (int s = 0; s < QK_NVFP4/QK_NVFP4_SUB; ++s) {
+        const float * xs = x + s*QK_NVFP4_SUB;
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB; ++j) {
+            amax = fmaxf(amax, fabsf(xs[j]));
+        }
+
+#if defined(BLACKWELL_MMA_AVAILABLE)
+        const uint8_t ue = ggml_cuda_fp32_to_ue4m3(amax / 6.0f);
+#else
+        // software UE4M3 encoding for non-Blackwell devices
+        uint8_t ue = 0;
+        const float sc = amax / 6.0f;
+        if (sc > 0.0f) {
+            if (sc >= 448.0f) {
+                ue = 0x7E;
+            } else if (sc < 0.015625f) {
+                ue = (uint8_t) min((int) (sc * 512.0f + 0.5f), 7);
+            } else {
+                int exp;
+                const float mant = frexpf(sc, &exp); // [0.5, 1)
+                int e = exp - 1 + 7;
+                int m = (int) ((mant * 2.0f - 1.0f) * 8.0f + 0.5f);
+                if (m == 8) { m = 0; ++e; }
+                ue = (uint8_t) ((min(e, 15) << 3) | m);
+            }
+        }
+#endif
+
+        y->d[s] = ue;
+        // ggml_cuda_ue4m3_to_fp32 returns 0.5*scale, matching the doubled kvalues_fp4
+        const float d  = ggml_cuda_ue4m3_to_fp32(ue);
+        const float id = d > 0.0f ? 0.5f / d : 0.0f;
+
+#pragma unroll
+        for (int j = 0; j < QK_NVFP4_SUB/2; ++j) {
+            const uint8_t q0 = ggml_cuda_float_to_fp4_e2m1(xs[j],                  id);
+            const uint8_t q1 = ggml_cuda_float_to_fp4_e2m1(xs[j + QK_NVFP4_SUB/2], id);
+            y->qs[s*(QK_NVFP4_SUB/2) + j] = q0 | (q1 << 4);
+        }
+    }
+}
+
 static __device__ void quantize_f32_iq4_nl_block(const float * __restrict__ x, block_iq4_nl * __restrict__ y) {
     float amax = 0.0f;
     float vmax = 0.0f;
