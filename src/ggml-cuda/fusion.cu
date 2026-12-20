@@ -3597,6 +3597,9 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         const char * env = getenv("GGML_CUDA_CONVERT_SCRATCH");
         return env == nullptr || atoi(env) != 0;
     }();
+    // Keelson S-73: GGML_CUDA_CONVERT_DEBUG=1 ⇒ per graph split, who produces src1 of the quantized matmuls
+    // (op of the producer, ne0, how many of them are RMS_NORM -> MUL). Answers "why is the scratch not hit".
+    static const bool debug = getenv("GGML_CUDA_CONVERT_DEBUG") != nullptr;
 
     // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
     struct producer_info {
@@ -3652,5 +3655,57 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
+    }
+
+    if (debug) {
+        std::unordered_map<std::string, int64_t> hist;
+        int n_links = 0;
+        for (auto & [producer, info] : producers) {
+            if (info.last >= 0) {
+                n_links++;
+            }
+        }
+        for (int j = 0; j < cgraph->n_nodes; ++j) {
+            const ggml_tensor * node = cgraph->nodes[j];
+            if (node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) {
+                continue;
+            }
+            const ggml_tensor * src0 = node->src[0];
+            const ggml_tensor * src1 = node->src[1];
+            if (!ggml_is_quantized(src0->type) || !ggml_is_contiguous(src1)) {
+                continue;
+            }
+            const ggml_tensor * p = ggml_cuda_convert_producer(src1);
+            const bool linked = producers.count(p) && producers.at(p).last >= 0 && p->ne[0] == src1->ne[0];
+            const char * pop = ggml_op_desc(p);
+            // the op before the producer, for chains like RMS_NORM -> MUL -> (something)
+            std::string key = std::string(pop) + " <- " + (p->src[0] && p->src[0]->op != GGML_OP_NONE ? ggml_op_desc(p->src[0]) : "-") +
+                (p->src[1] && p->src[1]->op != GGML_OP_NONE ? std::string("+") + ggml_op_desc(p->src[1]) : std::string()) +
+                (p != src1 ? std::string(" (via ") + ggml_op_desc(src1) + ")" : std::string()) +
+                (linked ? " [linked]" : " [no scratch]") + " ne0=" + std::to_string(src1->ne[0]) +
+                " t=" + ggml_type_name(src1->type) + (ggml_is_contiguous(src1) ? "" : " noncontig");
+            hist[key]++;
+        }
+        fprintf(stderr, "[convert-debug] nodes=%d rms_norm->mul=%d linked=%d\n", cgraph->n_nodes, (int) producers.size(), n_links);
+        for (const auto & [key, n] : hist) {
+            fprintf(stderr, "[convert-debug]   %5lld  %s\n", (long long) n, key.c_str());
+        }
+        // the RMS_NORM -> MUL pairs that did not get a scratch, and why (use counts of the two nodes)
+        std::unordered_map<std::string, int64_t> why;
+        for (auto & [producer, info] : producers) {
+            if (info.last >= 0) {
+                continue;
+            }
+            const ggml_tensor * norm = cgraph->nodes[info.norm];
+            const std::string key = "ne0=" + std::to_string(producer->ne[0]) +
+                " norm_uses=" + std::to_string(ggml_node_get_use_count(cgraph, info.norm)) +
+                " mul_uses=" + std::to_string(ggml_node_get_use_count(cgraph, info.norm + 1)) +
+                (ggml_are_same_shape(norm, producer) ? "" : " shape differs") +
+                " mul srcs: " + ggml_op_desc(producer->src[0]) + "," + ggml_op_desc(producer->src[1]);
+            why[key]++;
+        }
+        for (const auto & [key, n] : why) {
+            fprintf(stderr, "[convert-debug]   unlinked x%3lld  %s\n", (long long) n, key.c_str());
+        }
     }
 }
