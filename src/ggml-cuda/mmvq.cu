@@ -539,6 +539,31 @@ bool ggml_cuda_tinv_unfused(void) {
     return g_tinv_unfused.load(std::memory_order_acquire) != 0;
 }
 
+// S-73 P2i: extend the small-K row mapping (lane group <-> row, see mul_mat_vec_q) to the
+// batched ncols_dst = 2..4 kernels when K is short. Upstream only takes it for ncols_dst = 1,
+// so a T = 2 window on K = 256 (Q8_0) runs 32 of 128 threads per block with 2 rows per block.
+// GGML_CUDA_MMVQ_SMALLK_MAXN = highest ncols_dst that may take the small-K path (default 1).
+static int mmvq_smallk_maxn() {
+    static const int v = [] {
+        const char * env = getenv("GGML_CUDA_MMVQ_SMALLK_MAXN");
+        return env ? std::min(std::max(atoi(env), 1), 4) : 1;
+    }();
+    return v;
+}
+
+// Types that get the extra small-K instantiations for ncols_dst = 2..4 (dense weights of the packs we ship).
+static constexpr bool mmvq_smallk_batch_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_NVFP4:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Device constexpr: returns the max batch size for the current arch+type at compile time.
 template <ggml_type type>
 static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
@@ -1523,6 +1548,33 @@ static void mul_mat_vec_q_moe_launch(
     }
 }
 
+// S-73 P2i: batched (ncols_dst > 1) dense launch with a runtime choice of the small-K mapping.
+template<ggml_type type, int c_ncols_dst>
+static void mul_mat_vec_q_launch_batch(
+        const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
+        const ggml_type type_dst, const int ncols_x, const int nrows_x,
+        const int stride_row_x, const int stride_col_y, const int stride_col_dst,
+        const uint3 nchannels_y_fd, const uint3 channel_ratio_fd, const int stride_channel_x, const int stride_channel_y,
+        const int stride_channel_dst, const uint3 sample_ratio_fd, const int stride_sample_x, const int stride_sample_y,
+        const int stride_sample_dst, const int nsamples_dst, const int warp_size, const mmvq_parameter_table_id table_id,
+        const int nchannels_dst, const int ids_stride, cudaStream_t stream, const bool small_k) {
+
+    const auto launch = [&](auto small_k_tag) {
+        // the host only asks for small-K on mmvq_smallk_batch_type types, keep the instantiation set the same
+        constexpr bool c_small_k = decltype(small_k_tag)::value && mmvq_smallk_batch_type(type);
+        const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, c_small_k, false, ncols_x);
+        mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+            channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+            sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+            dims.first, dims.second, 0, ids_stride, stream);
+    };
+    if (small_k) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+}
+
 template <ggml_type type>
 static void mul_mat_vec_q_switch_ncols_dst(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, void * dst,
@@ -1692,64 +1744,30 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 launch(std::false_type{}, std::false_type{});
             }
         } break;
-        case 2: {
-            constexpr int c_ncols_dst = 2;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+        default: {
+            if (ncols_dst < 2 || ncols_dst > MMVQ_MAX_BATCH_SIZE) {
+                GGML_ABORT("fatal error");
+            }
+            // static, else MSVC lambda capture breaks the constexpr uses below
+            static const int smallk_maxn = mmvq_smallk_maxn();
+            const bool small_k = ncols_dst <= 4 && ncols_dst <= smallk_maxn && mmvq_smallk_batch_type(type) && should_use_small_k(ncols_dst);
+            const auto launch = [&](auto ncols_tag) {
+                mul_mat_vec_q_launch_batch<type, decltype(ncols_tag)::value>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst, nchannels_y_fd, channel_ratio_fd, stride_channel_x, stride_channel_y,
+                    stride_channel_dst, sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                    nsamples_dst, warp_size, table_id, nchannels_dst, ids_stride, stream, small_k);
+            };
+            switch (ncols_dst) {
+                case 2:  launch(std::integral_constant<int, 2>{});  break;
+                case 3:  launch(std::integral_constant<int, 3>{});  break;
+                case 4:  launch(std::integral_constant<int, 4>{});  break;
+                case 5:  launch(std::integral_constant<int, 5>{});  break;
+                case 6:  launch(std::integral_constant<int, 6>{});  break;
+                case 7:  launch(std::integral_constant<int, 7>{});  break;
+                case 8:  launch(std::integral_constant<int, 8>{});  break;
+                default: GGML_ABORT("fatal error");
+            }
         } break;
-        case 3: {
-            constexpr int c_ncols_dst = 3;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 4: {
-            constexpr int c_ncols_dst = 4;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 5: {
-            constexpr int c_ncols_dst = 5;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 6: {
-            constexpr int c_ncols_dst = 6;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 7: {
-            constexpr int c_ncols_dst = 7;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        case 8: {
-            constexpr int c_ncols_dst = 8;
-            std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
-            mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, type_dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
-                 channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
-        } break;
-        default:
-            GGML_ABORT("fatal error");
     }
 }
 static void mul_mat_vec_q_switch_type(

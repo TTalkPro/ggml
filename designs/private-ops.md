@@ -38,7 +38,7 @@ CPU 参考 `src/ggml-cpu/tt-ops.cpp / .h`；构造函数（给 sextant 调的薄
 | `tests/test-backend-ops.cpp` | 一行 `#include "test-backend-ops-tt.inc"` + 用例注册调用一行；另有 S-64 K10b 的 `MUL_MAT_ID_GROUPED` / `_TINV` 用例（§3.1） | 低 |
 | `src/ggml-cuda/ggml-cuda.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`ggml_cuda_mul_mat_id_needs_sync` 一条 `ok()` 判断 + `tt-mmvq-grouped.cuh` include（§3.1） | 中（上游常改这个函数）；要吃 `fusion.cu` 的 gate/up/GLU 融合与 tp 切分，所以不能做成内部算子 |
 | `src/ggml-cuda/mmvq.cuh / mmvq.cu`（**例外：核路径，不是新算子**） | S-64 K10b：`get_vdr_mmvq` 移入头文件给分组核共用；`ggml_cuda_mul_mat_vec_q` 尾部一个 `ok()` 分派（普通 MUL_MAT_ID 与 fusion 入口都经它） | 中；上游若出了按专家分组的 mmvq，优先用上游、删我们的 |
-| `src/ggml-cuda/mmvq.cu`（`mul_mat_vec_q` 的 small-K 分支 + `calc_rows_per_block_launch`） | S-73 P2″：small_k 模式改成「lane 组 ↔ 行」映射（§3.4 的「S-73 P2″」一节）；非 small_k 路径逐字未动 | 中；上游若重做 small-K 的 mmvq，优先用上游、删我们的 |
+| `src/ggml-cuda/mmvq.cu`（`mul_mat_vec_q` 的 small-K 分支 + `calc_rows_per_block_launch` + `mul_mat_vec_q_switch_ncols_dst` 的批量 case） | S-73 P2″：small_k 模式改成「lane 组 ↔ 行」映射（§3.4 的「S-73 P2″」一节）；非 small_k 路径逐字未动。S-73 P2i：small-K 对 `ncols_dst = 2..4` 开放，`GGML_CUDA_MMVQ_SMALLK_MAXN` 控制、**缺省 1（关）**（§3.4「S-73 P2i」） | 中；上游若重做 small-K 的 mmvq，优先用上游、删我们的 |
 | 上游核文件（**例外：K2 的 PDL 改动**） | S-69 K2：mmvq / 加权归约 / 非连续 concat 等补 `griddepcontrol` 与 wait 前取权重，逐行登记在 §3.4「K2」一节 | 中；上游有同样改动时以上游为准、删我们的 |
 | 仅限退回真枚举的算子 | `include/ggml.h` 的 `GGML_OP_COUNT` 前私有块、`src/ggml.c` 名字表与计数断言、`ggml-cuda.cu` 分派、`ggml-backend-meta.cpp` 切分规则 | 中；每加一个都要在 §3 写理由（目前**没有**） |
 
@@ -627,6 +627,21 @@ NVFP4 K=256×8192 **18.7 → 2.9 µs**、512×2048 **5.3 → 2.0**、2048×8192 
 8192×260、2048×248320（head）持平。Q8_0：K=256×8192 5.0 → 4.5 µs，其余持平。
 正确性：`test-backend-ops -o MUL_MAT`（nvfp4 / mxfp4 / q8_0 / q4_0 / q4_1 / q5_0 / q5_1 / q6_k / iq4_nl）736/736；
 微基准用「x 也经 Q8_1 量化」的精确参考（`MB_REF_Q8=1`）对拍，max_rel 5e-7 … 3e-5（含 K=320 / 768 / 1536 这些非 2 的幂）。
+
+#### S-73 P2i：small-K 对批量核（ncols_dst = 2..4）开放（2026-12-20，缺省关）
+
+**问题**：small-K 映射只在 `ncols_dst == 1` 时启用。T ≥ 2 的批量核仍是「tid → kbx」+ 2 行 / 块：Q8_0、K=256 时
+128 个线程里 32 个在算，每块都带前奏与 `__syncthreads`；实测 `hc_up`（K256×8192）T1 4.69 µs、T2 7.70 µs（字节相同）。
+
+**改法**：`switch (ncols_dst)` 的 case 2..8 并成 `mul_mat_vec_q_launch_batch<type, c_ncols_dst>`，运行时选
+`mul_mat_vec_q<type, c_ncols_dst, false, small_k>`；只有 Q8_0 / NVFP4 / Q4_0 / Q4_1 多实例化 3 个 small-K 变体
+（`mmvq_smallk_batch_type`），主机侧的 grid 计算与核的选择用同一个判据。
+环境变量 `GGML_CUDA_MMVQ_SMALLK_MAXN`（1..4，缺省 1 = 上游行为）。
+
+**读数**（`native/sextant/tools/mmqfew_bench.cu`，nsys 核均值）：K256×8192 T2 7.70 → 5.54 µs、T4 11.80 → 8.33；
+K512×2048 T2 2.88 → 2.66；其余 10 个形状持平。实机 T2 验证窗 14.87 → 14.48 ms，但 13 条 prompt 的 e2e 均值
+0.96×（舍入路径分岔，噪声内）⇒ 缺省不开，详见 keelson `tasks/S-73.md` §3.10。
+副作用：开后批量核的第 j 列与 `ncols_dst = 1` 核逐位相同（`tinv_dense.cu`），包括此前 DIFFERS 的 K512×2048。
 
 #### 合并上游后的回归（补进 §2.4 第 2 步）
 
