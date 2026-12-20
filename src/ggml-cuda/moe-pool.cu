@@ -276,7 +276,9 @@ static __global__ void __launch_bounds__(CUDA_MOE_BLOCK_SIZE) tt_moe_wait_combin
     }
 
     if (weighted) {
-        if (nys > 1 && k <= 16) {
+        // the split fast path covers at most BLOCK_SIZE * COLS_PER_THREAD columns per CTA; wider column
+        // ranges (very wide d, where nys is capped at 8) take the strided loop below instead
+        if (nys > 1 && k <= 16 && cols <= CUDA_MOE_BLOCK_SIZE*CUDA_MOE_WAIT_COLS_PER_THREAD) {
             const float * rowp[16];
             float         wsh[16];
             for (int j = 0; j < k; ++j) {
@@ -504,9 +506,13 @@ void ggml_cuda_tt_moe_wait_combine(ggml_backend_cuda_context & ctx, ggml_tensor 
     int nys = 1;
     if (w != nullptr && moe_wait_split() > 0) {
         const int d = (int) ex->ne[0];
-        nys = (d + CUDA_MOE_BLOCK_SIZE*CUDA_MOE_WAIT_COLS_PER_THREAD - 1) / (CUDA_MOE_BLOCK_SIZE*CUDA_MOE_WAIT_COLS_PER_THREAD);
+        // one CTA of the split path covers BLOCK_SIZE * COLS_PER_THREAD columns: nys must stay >= ceil(d / that)
+        // or the columns past c_lo + 512 are never computed (T = 17..32 windows left 171..1536 garbage columns
+        // per token; keelson S-73 P3f found this with 19-row prompts through the doorbell path).
+        const int nys_min = (d + CUDA_MOE_BLOCK_SIZE*CUDA_MOE_WAIT_COLS_PER_THREAD - 1) / (CUDA_MOE_BLOCK_SIZE*CUDA_MOE_WAIT_COLS_PER_THREAD);
+        nys = nys_min;
         if (nys > 8) nys = 8;
-        if (t*nys > 64) nys = std::max(1, 64 / t);
+        if (t*nys > 64) nys = std::max(std::min(nys_min, 8), 64 / t);
     }
 
     moe_launch(
