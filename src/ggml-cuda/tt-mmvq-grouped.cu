@@ -138,8 +138,17 @@ static __global__ void tt_mmvq_moe_grouped_table(
     ggml_cuda_pdl_lc();
 }
 
-template <ggml_type type, bool has_fusion, bool has_gate, int ROWS, int NWARPS>
-static __global__ __launch_bounds__(32*NWARPS, 1) void tt_mmvq_moe_grouped(
+// Keelson S-73 P2h: minimum resident blocks per SM (__launch_bounds__ second argument) = a register cap
+// 65536 / (32*NWARPS*MINB). The kernel compiled to 126 registers (tmp[nw][nchunk][ROWS] + the gate twin) ⇒ 4 blocks
+// per SM, 25 % occupancy; on short rows (down projection, K = 512: 4 K iterations per warp) the per-block prologue
+// (PDL wait + table load + barrier) is then exposed in every wave: 225 GB/s against 420 GB/s for gate/up in the
+// same layer (nsys, Qwen4-35B-A3B NVFP4, T = 2, RTX 5060 Ti). TT_MMID_GROUPED_MINB overrides the default (see the
+// launch), 0/1 = off.
+template <int MINB>
+static constexpr int tt_mmid_grouped_minb_cap() { return MINB < 1 ? 1 : (MINB > 8 ? 8 : MINB); }
+
+template <ggml_type type, bool has_fusion, bool has_gate, int ROWS, int NWARPS, int MINB = 1>
+static __global__ __launch_bounds__(32*NWARPS, tt_mmid_grouped_minb_cap<MINB>()) void tt_mmvq_moe_grouped(
         const uint32_t * table_ptr, const void * vx_ptr, const void * vy_ptr,
         const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -429,7 +438,7 @@ static tt_mmid_grouped_shape_t tt_mmid_grouped_shape(const int ncols_x, const gg
     return { 4, 4 };
 }
 
-template <ggml_type type, bool has_fusion, bool has_gate, int ROWS, int NWARPS>
+template <ggml_type type, bool has_fusion, bool has_gate, int ROWS, int NWARPS, int MINB>
 static void tt_mmvq_moe_grouped_launch(
         ggml_cuda_pool & pool, const int warp_size, cudaStream_t stream,
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device & fusion, float * dst,
@@ -449,7 +458,7 @@ static void tt_mmvq_moe_grouped_launch(
     ggml_cuda_kernel_launch(tt_mmvq_moe_grouped_table, table_params, ids, table.get(), ncols_dst, ids_k, ids_stride);
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(tt_mmvq_moe_grouped<type, has_fusion, has_gate, ROWS, NWARPS>, launch_params,
+    ggml_cuda_kernel_launch(tt_mmvq_moe_grouped<type, has_fusion, has_gate, ROWS, NWARPS, MINB>, launch_params,
         table.get(), vx, vy, fusion, dst, ncols_x, init_fastdiv_values(nchannels_y), nrows_x, stride_row_x, stride_col_y,
         stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride);
 }
@@ -491,37 +500,62 @@ static void tt_mmvq_moe_grouped_launch(
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
     const bool has_gate = fusion.gate != nullptr;
 
-    const auto run = [&](auto rows_tag, auto nwarps_tag) {
+    // TT_MMID_GROUPED_MINB (P2h): 0/1 = off; 2..4 => cap 128 regs (no-op for this kernel); 5..6 => 85; 7+ => 64
+    //   (8 resident blocks per SM). Only the two default block shapes get the extra instantiations.
+    //   Default: 8 for NVFP4 (measured, see P2h in keelson tasks/S-73.md), off for the other types.
+    //   Qwen4-35B-A3B NVFP4, RTX 5060 Ti, T = 2 window: down 37.3 -> 29.5 us/layer (225 -> 285 GB/s), gate/up unchanged;
+    //   T = 3: down 51.9 -> 40.6 us. 512-token prose e2e 89.7 -> 92.8 tok/s (same token path).
+    static const int env_minb = [] {
+        const char * e = getenv("TT_MMID_GROUPED_MINB");
+        return e ? atoi(e) : 0;
+    }();
+    const int minb_env = env_minb ? env_minb : (type == GGML_TYPE_NVFP4 ? 8 : 0);
+    const auto run = [&](auto rows_tag, auto nwarps_tag, auto minb_tag) {
         constexpr int R = decltype(rows_tag)::value;
         constexpr int W = decltype(nwarps_tag)::value;
+        constexpr int M = decltype(minb_tag)::value;
         if (has_fusion) {
             if (has_gate) {
-                tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, true, R, W>(pool, warp_size, stream,
+                tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, true, R, W, M>(pool, warp_size, stream,
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
                     stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
             } else {
-                tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, false, R, W>(pool, warp_size, stream,
+                tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, true, false, R, W, M>(pool, warp_size, stream,
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
                     stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
             }
         } else {
-            tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, false, false, R, W>(pool, warp_size, stream,
+            tt_mmid_grouped::tt_mmvq_moe_grouped_launch<type, false, false, R, W, M>(pool, warp_size, stream,
                 vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x, stride_row_x, stride_col_y,
                 stride_channel_x, stride_channel_y, stride_channel_dst, ncols_dst, ids_k, ids_stride, n_expert);
+        }
+    };
+    // the default block shapes with the P2h register cap selected by TT_MMID_GROUPED_MINB
+    const auto run_tuned = [&](auto rows_tag, auto nwarps_tag) {
+        constexpr int R = decltype(rows_tag)::value;
+        constexpr int W = decltype(nwarps_tag)::value;
+        if (minb_env <= 1) {
+            run(rows_tag, nwarps_tag, std::integral_constant<int, 1>{});
+        } else if (minb_env <= 4) {
+            run(rows_tag, nwarps_tag, std::integral_constant<int, 4>{});
+        } else if (minb_env <= 6) {
+            run(rows_tag, nwarps_tag, std::integral_constant<int, 6>{});
+        } else {
+            run(rows_tag, nwarps_tag, std::integral_constant<int, 8>{});
         }
     };
 
     const tt_mmid_grouped::tt_mmid_grouped_shape_t shape = tt_mmid_grouped::tt_mmid_grouped_shape(ncols_x, type);
     switch (shape.rows*100 + shape.nwarps) {
-        case 204:  run(std::integral_constant<int, 2>{},  std::integral_constant<int, 4>{});  break;
-        case 404:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 4>{});  break;
-        case 804:  run(std::integral_constant<int, 8>{},  std::integral_constant<int, 4>{});  break;
-        case 1604: run(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{});  break;
-        case 408:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 8>{});  break;
-        case 208:  run(std::integral_constant<int, 2>{},  std::integral_constant<int, 8>{});  break;
-        case 405:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 5>{});  break;
-        case 406:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 6>{});  break;
-        default:   run(std::integral_constant<int, 2>{},  std::integral_constant<int, 4>{});  break;
+        case 204:  run_tuned(std::integral_constant<int, 2>{},  std::integral_constant<int, 4>{});  break;
+        case 404:  run_tuned(std::integral_constant<int, 4>{},  std::integral_constant<int, 4>{});  break;
+        case 804:  run(std::integral_constant<int, 8>{},  std::integral_constant<int, 4>{},  std::integral_constant<int, 1>{});  break;
+        case 1604: run(std::integral_constant<int, 16>{}, std::integral_constant<int, 4>{},  std::integral_constant<int, 1>{});  break;
+        case 408:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 1>{});  break;
+        case 208:  run(std::integral_constant<int, 2>{},  std::integral_constant<int, 8>{},  std::integral_constant<int, 1>{});  break;
+        case 405:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 5>{},  std::integral_constant<int, 1>{});  break;
+        case 406:  run(std::integral_constant<int, 4>{},  std::integral_constant<int, 6>{},  std::integral_constant<int, 1>{});  break;
+        default:   run(std::integral_constant<int, 2>{},  std::integral_constant<int, 4>{},  std::integral_constant<int, 1>{});  break;
     }
 }
 
