@@ -7,6 +7,8 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <type_traits>
 #include <atomic>
 
@@ -646,11 +648,23 @@ int ggml_cuda_get_mmid_grouped(void) {
 
 bool ggml_cuda_tt_mmid_grouped_ok(
         const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst, const int cc) {
-    // the grouped kernel is off by default: on sm_120 it measured 1-2% slower than the
-    // stock path (Keelson S-64 K10b), so it is opt-in (GGML_CUDA_MMID_GROUPED=1);
-    // the host can also switch it per graph via ggml_cuda_set_mmid_grouped (S-72 K9)
-    if (ggml_cuda_mmid_grouped_state() != 1) {
+    // Keelson S-73 P8h: GGML_CUDA_MMID_GROUPED_DEBUG=1 prints why a MUL_MAT_ID did not take the grouped kernel
+    // (once per distinct reason; the verifier window is the only caller that can pass the gate).
+    static const int dbg = getenv("GGML_CUDA_MMID_GROUPED_DEBUG") != nullptr;
+    static std::atomic<unsigned> printed{0};
+    const auto no = [&](const char * why) {
+        if (dbg && printed.load(std::memory_order_acquire) < 16 && printed.fetch_add(1) < 16) {
+            fprintf(stderr, "[ggml-cuda] tt_mmid_grouped off: %s (src0 %s ne=%lld/%lld/%lld/%lld src1 %s ne=%lld/%lld/%lld ids %s ne=%lld/%lld/%lld/%lld nb1=%zu dst %s ne=%lld/%lld/%lld/%lld)\n",
+                    why, ggml_type_name(src0->type), (long long) src0->ne[0], (long long) src0->ne[1], (long long) src0->ne[2], (long long) src0->ne[3],
+                    ggml_type_name(src1->type), (long long) src1->ne[0], (long long) src1->ne[1], (long long) src1->ne[2],
+                    ids ? ggml_type_name(ids->type) : "-", ids ? (long long) ids->ne[0] : 0, ids ? (long long) ids->ne[1] : 0,
+                    ids ? (long long) ids->ne[2] : 0, ids ? (long long) ids->ne[3] : 0, ids ? ids->nb[1] : 0,
+                    ggml_type_name(dst->type), (long long) dst->ne[0], (long long) dst->ne[1], (long long) dst->ne[2], (long long) dst->ne[3]);
+        }
         return false;
+    };
+    if (ggml_cuda_mmid_grouped_state() != 1) {
+        return no("off by switch");
     }
 
     // the kernel is written for the GENERIC MMVQ parameter table (the single-token
@@ -659,12 +673,12 @@ bool ggml_cuda_tt_mmid_grouped_ok(
         ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_AMPERE ||
         ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ORIN ||
         ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_GB10) {
-        return false;
+        return no("arch");
     }
 
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
         ids == NULL || ids->type != GGML_TYPE_I32) {
-        return false;
+        return no("types");
     }
 
     switch (src0->type) {
@@ -674,7 +688,7 @@ bool ggml_cuda_tt_mmid_grouped_ok(
         case GGML_TYPE_IQ4_XS:
             break;
         default:
-            return false;
+            return no("src0 type");
     }
 
     const int64_t t = dst->ne[2];       // the tokens of the window
@@ -682,13 +696,19 @@ bool ggml_cuda_tt_mmid_grouped_ok(
 
     GGML_ASSERT(ids->nb[1] >= ggml_type_size(ids->type)*k);
 
-    if (t < 2 || t > MMVQ_MAX_BATCH_SIZE ||
-        t > get_mmvq_mmid_max_batch(src0->type, cc) ||
-        k < 1 || k*t > TT_MMID_GROUPED_MAX_SLOTS ||
-        src0->ne[2] >= (1ll << 26) ||   // the expert id is packed with the slot into 32 bits
+    if (t < 2 || t > MMVQ_MAX_BATCH_SIZE) {
+        return t <= 16 ? no("t out of range") : false;  // prefill rows are not candidates, keep the debug quiet
+    }
+    if (t > get_mmvq_mmid_max_batch(src0->type, cc)) {
+        return no("t > mmvq max batch");
+    }
+    if (k < 1 || k*t > TT_MMID_GROUPED_MAX_SLOTS) {
+        return no("k*t > 64");
+    }
+    if (src0->ne[2] >= (1ll << 26) ||   // the expert id is packed with the slot into 32 bits
         ids->ne[1] != t || ids->ne[2] != 1 || ids->ne[3] != 1 ||
         src0->ne[0] % ggml_blck_size(src0->type) != 0) {
-        return false;
+        return no("shape");
     }
 
     return true;

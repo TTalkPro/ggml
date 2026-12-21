@@ -289,7 +289,7 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
 }
 
 // Host function: returns the max batch size for the current arch+type at runtime.
-int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+static int get_mmvq_mmid_max_batch_base(ggml_type type, int cc) {
     // NVIDIA: P100, Volta, Ada Lovelace, and Blackwell always use MMVQ for MUL_MAT_ID.
     if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
         cc = ggml_cuda_highest_compiled_arch(cc);
@@ -321,6 +321,17 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
         }
     }
     return MMVQ_MAX_BATCH_SIZE;
+}
+
+// Keelson S-73 P8h: GGML_CUDA_MMID_MMVQ_MAXB=<n> caps the token count that MUL_MAT_ID sends to the
+// MMVQ MoE kernel (measurement knob, default unset = the table above); more tokens take the MMQ path.
+int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
+    int n = get_mmvq_mmid_max_batch_base(type, cc);
+    static const int cap = [] {
+        const char * e = getenv("GGML_CUDA_MMID_MMVQ_MAXB");
+        return e ? atoi(e) : 0;
+    }();
+    return cap > 0 ? std::min(n, cap) : n;
 }
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
@@ -1547,7 +1558,11 @@ static void mul_mat_vec_q_moe_launch(
     int rows_per_block = 2; // 2 gives best perf based on tuning
     const bool short_row = blocks_per_row_x < blocks_per_iter && env_rows_short > 2;
     if (short_row) {
-        rows_per_block = std::max(2, std::min(env_rows_short, 16) & ~1);
+        // the switch below only instantiates 2 / 4 / 8 / 16 rows: any other value would launch the
+        // 2-row kernel on a grid cut for more rows (silent wrong results, S-73 P8h found it with 6)
+        int r = std::max(2, std::min(env_rows_short, 16));
+        while (r & (r - 1)) r &= r - 1;
+        rows_per_block = r;
     }
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
