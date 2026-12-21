@@ -1,5 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
+#include "mmvq.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -345,6 +347,49 @@ static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k,
     ggml_cuda_kernel_launch(unary_gated_op_kernel<op, T>, launch_params, x, g, dst, k, n, o0, o1);
 }
 
+// [TAG_CONVERT_SCRATCH] write the same result as unary_gated_op_kernel and the q8_1 rows consumed by MMVQ.
+template <float (*op)(float), typename T>
+static __global__ void unary_gated_op_kernel_q8_1(
+        const T * x, const T * g, T * dst, block_q8_1 * dst_q8_1,
+        const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+
+    ggml_cuda_pdl_sync();
+    const float v = op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]);
+    dst[i] = ggml_cuda_cast<T>(v);
+
+    const int64_t ib  = i / QK8_1;
+    const int     iqs = i % QK8_1;
+    float amax = fabsf(v);
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(v / d);
+    const int    sum = warp_reduce_sum<QK8_1, true>((int) q);
+
+    dst_q8_1[ib].qs[iqs] = q;
+    if (iqs == 0) {
+        dst_q8_1[ib].ds = make_half2(d, d * sum);
+    }
+}
+
+template <float (*op)(float), typename T>
+static void unary_gated_q8_1_cuda(const T * x, const T * g, T * dst, block_q8_1 * dst_q8_1,
+                                  const int64_t k, const int64_t n, const int64_t o0, const int64_t o1,
+                                  cudaStream_t stream) {
+    const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(unary_gated_op_kernel_q8_1<op, T>, launch_params, x, g, dst, dst_q8_1, k, n, o0, o1);
+}
+
 template <float (*op)(float)>
 void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -374,6 +419,52 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     }
 
     const int32_t swapped = ((const int32_t *) dst->op_params)[1];
+
+    // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize.
+    ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
+    if (scratch != nullptr && ctx.curr_stream_no == 0 && ggml_nrows(dst) <= MMVQ_MAX_BATCH_SIZE) {
+        const int64_t ne0_padded = GGML_PAD(nc, MATRIX_ROW_PADDING);
+        const int64_t nrows = ggml_nrows(dst);
+        const int64_t nbytes = nrows * ne0_padded/QK8_1 * (int64_t) sizeof(block_q8_1);
+        if (nc % QK8_1 == 0 && nbytes <= (int64_t) ggml_nbytes(scratch)) {
+            bool written = false;
+            if (src0->type == GGML_TYPE_F16) {
+                half * src0_p = (half *) src0_d;
+                half * src1_p = (half *) src1_d;
+                if (!src1) {
+                    src0_p += swapped ? nc : 0;
+                    src1_p += swapped ? 0 : nc;
+                }
+                unary_gated_q8_1_cuda<op>(src0_p, src1_p, (half *)dst_d, (block_q8_1 *)scratch->data,
+                                          ggml_nelements(dst), nc, src0_o / sizeof(half), src1_o / sizeof(half), stream);
+                written = true;
+            } else if (src0->type == GGML_TYPE_BF16) {
+                nv_bfloat16 * src0_p = (nv_bfloat16 *) src0_d;
+                nv_bfloat16 * src1_p = (nv_bfloat16 *) src1_d;
+                if (!src1) {
+                    src0_p += swapped ? nc : 0;
+                    src1_p += swapped ? 0 : nc;
+                }
+                unary_gated_q8_1_cuda<op>(src0_p, src1_p, (nv_bfloat16 *)dst_d, (block_q8_1 *)scratch->data,
+                                          ggml_nelements(dst), nc, src0_o / sizeof(nv_bfloat16), src1_o / sizeof(nv_bfloat16), stream);
+                written = true;
+            } else if (src0->type == GGML_TYPE_F32) {
+                float * src0_p = (float *) src0_d;
+                float * src1_p = (float *) src1_d;
+                if (!src1) {
+                    src0_p += swapped ? nc : 0;
+                    src1_p += swapped ? 0 : nc;
+                }
+                unary_gated_q8_1_cuda<op>(src0_p, src1_p, (float *)dst_d, (block_q8_1 *)scratch->data,
+                                          ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+                written = true;
+            }
+            if (written) {
+                ctx.convert_scratch_set(scratch, nrows, GGML_TYPE_Q8_1);
+                return;
+            }
+        }
+    }
 
     if (src0->type == GGML_TYPE_F16) {
         half * src0_p = (half *) src0_d;

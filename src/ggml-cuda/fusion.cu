@@ -3643,28 +3643,36 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
     // (op of the producer, ne0, how many of them are RMS_NORM -> MUL). Answers "why is the scratch not hit".
     static const bool debug = getenv("GGML_CUDA_CONVERT_DEBUG") != nullptr;
 
-    // producers: the MUL of a fused RMS_NORM -> MUL, it writes q8_1 rows for MMVQ
+    // producers: the MUL of a fused RMS_NORM -> MUL or a GLU, it writes q8_1 rows for MMVQ
     struct producer_info {
-        int norm; // the RMS_NORM, the MUL is norm + 1
+        int producer; // the index of the MUL or GLU that has the scratch
         int last; // the last node that may read the converted rows, -1 if none
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
     for (int i = 0; i + 1 < cgraph->n_nodes; ++i) {
         ggml_tensor * node = cgraph->nodes[i];
-        ggml_tensor * mul  = cgraph->nodes[i + 1];
-        if (node->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+        int producer_idx = i;
+        if (node->op == GGML_OP_RMS_NORM) {
+            ggml_tensor * mul = cgraph->nodes[i + 1];
+            if (mul->op != GGML_OP_MUL || (mul->src[0] != node && mul->src[1] != node)) {
+                continue;
+            }
+            node = mul;
+            producer_idx = i + 1;
+        } else if (node->op != GGML_OP_GLU) {
             continue;
         }
         // a link left from an earlier split of the same graph
-        mul->extra = nullptr;
+        node->extra = nullptr;
 
         // only checks that do not depend on the batch size, the norm kernel checks the rest
-        const int64_t ne0 = mul->ne[0];
-        if (!enabled || (mul->type != GGML_TYPE_F32 && mul->type != GGML_TYPE_BF16) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
+        const int64_t ne0 = node->ne[0];
+        if (!enabled || (node->type != GGML_TYPE_F32 && node->type != GGML_TYPE_BF16) ||
+                !ggml_is_contiguous(node) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[mul] = { i, -1 };
+        producers[node] = { producer_idx, -1 };
     }
 
     if (producers.empty()) {
@@ -3682,7 +3690,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.norm + 1 && it->first->ne[0] == src1->ne[0]) {
+        if (it != producers.end() && j > it->second.producer && it->first->ne[0] == src1->ne[0]) {
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
         }
     }
@@ -3694,7 +3702,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         // sized for the largest MMVQ batch, so the size does not depend on the batch size
         const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
         const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.norm], cgraph->nodes[info.last]);
+        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.producer], cgraph->nodes[info.last]);
         const_cast<ggml_tensor *>(producer)->extra = scratch;
         scratch->extra = const_cast<ggml_tensor *>(producer);
     }
@@ -3728,21 +3736,18 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
                 " t=" + ggml_type_name(src1->type) + (ggml_is_contiguous(src1) ? "" : " noncontig");
             hist[key]++;
         }
-        fprintf(stderr, "[convert-debug] nodes=%d rms_norm->mul=%d linked=%d\n", cgraph->n_nodes, (int) producers.size(), n_links);
+        fprintf(stderr, "[convert-debug] nodes=%d rms_norm->mul-or-glu=%d linked=%d\n", cgraph->n_nodes, (int) producers.size(), n_links);
         for (const auto & [key, n] : hist) {
             fprintf(stderr, "[convert-debug]   %5lld  %s\n", (long long) n, key.c_str());
         }
-        // the RMS_NORM -> MUL pairs that did not get a scratch, and why (use counts of the two nodes)
+        // the producers that did not get a scratch, and why (use counts)
         std::unordered_map<std::string, int64_t> why;
         for (auto & [producer, info] : producers) {
             if (info.last >= 0) {
                 continue;
             }
-            const ggml_tensor * norm = cgraph->nodes[info.norm];
-            const std::string key = "ne0=" + std::to_string(producer->ne[0]) +
-                " norm_uses=" + std::to_string(ggml_node_get_use_count(cgraph, info.norm)) +
-                " mul_uses=" + std::to_string(ggml_node_get_use_count(cgraph, info.norm + 1)) +
-                (ggml_are_same_shape(norm, producer) ? "" : " shape differs") +
+            const std::string key = std::string(ggml_op_desc(producer)) + " ne0=" + std::to_string(producer->ne[0]) +
+                " uses=" + std::to_string(ggml_node_get_use_count(cgraph, info.producer)) +
                 " mul srcs: " + ggml_op_desc(producer->src[0]) + "," + ggml_op_desc(producer->src[1]);
             why[key]++;
         }
