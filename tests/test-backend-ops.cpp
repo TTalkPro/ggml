@@ -15392,6 +15392,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {1, 16}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 4, 2, false, 32, n, 256, 0, false, false, 0, true));
     }
+    // Keelson S-73 P8i: the down projection of the Qwen4-35B-A3B experts. K = 512 is a short row for the MMVQ kernel
+    // (one row needs kth*blocks_per_row_x = 16 lanes): the kernel then splits the warp into row groups.
+    for (int64_t n : {1, 8, 16}) {
+        for (bool skip : {false, true}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_NVFP4, GGML_TYPE_F32, 8, 8, false, 2048, n, 512, 0, false, skip, 0, true));
+        }
+    }
 
 #if 0
     // > 2^31-element dst (8.9 GB), about 45 GB peak memory. Too large to be enabled by default.

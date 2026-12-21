@@ -1289,7 +1289,16 @@ static __global__ void mul_mat_vec_q(
 // against 91 % for gate/up in the same layer (ncu, mmid_bench, RTX 5060 Ti): the per-warp prologue
 // (ids load, addresses) and epilogue (reduction, store) are not hidden by other warps.
 // GGML_CUDA_MMVQ_MOE_MINB selects the bound (see the launch for the default), 1 = the stock behaviour.
-template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, int MINB = 1>
+// Keelson S-73 P8i: SPLIT = 1 puts several row groups into one warp on short rows. NVFP4 has
+// kth = qi/vdr = 2 lanes per weight block, so a row of the down projection (K = 512) needs
+// G = 2*8 = 16 lanes: in the kernel above the other 16 lanes never enter the K loop (ncu: 18.5
+// active threads per warp, 14.7 cycles per instruction, L2 77 % = the highest limit). With SPLIT
+// the warp holds H = warp_size/G groups of c_rows_per_block rows each (all lanes busy, every
+// lane reads a different row), the reduction is the same xor butterfly cut down to G lanes (the
+// upper lanes only ever add 0.0f, so the result is bit-identical) and the rows covered by a block
+// are H*c_rows_per_block. The host only takes this path when kth*blocks_per_row_x is a power of
+// two and the row count is a multiple of H*c_rows_per_block (GGML_CUDA_MMVQ_MOE_SPLIT).
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, int MINB = 1, int SPLIT = 0>
 __launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), MINB)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
@@ -1343,9 +1352,14 @@ static __global__ void mul_mat_vec_q_moe(
     }
 
     const uint32_t token_idx   = threadIdx.y;
-    const int      row0        = c_rows_per_block*blockIdx.x;
+    constexpr int  kth              = qi / vdr;                       // lanes per weight block
     const int      blocks_per_row_x = ncols_x / qk;
     constexpr int  blocks_per_iter  = vdr * warp_size / qi;
+    const int      G                = SPLIT ? kth*blocks_per_row_x : warp_size; // lanes per row group
+    const int      H                = SPLIT ? warp_size/G : 1;            // row groups per warp
+    // rows covered by a block: H*c_rows_per_block; the grid is cut for exactly that many
+    const int      row0            = SPLIT ? H*c_rows_per_block*blockIdx.x : c_rows_per_block*blockIdx.x;
+    const int      row_g           = row0 + (threadIdx.x / G)*c_rows_per_block; // first row of my group
 
     const uint32_t channel_dst = shared_expert ? 0 : blockIdx.y;
 
@@ -1357,7 +1371,7 @@ static __global__ void mul_mat_vec_q_moe(
     const int32_t id = shared_expert ? 0 : ids[channel_dst + token_idx * ids_stride];
     if (id < 0) {
         // a negative id skips the expert, its rows of the result are zero
-        if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+        if (threadIdx.x < H*c_rows_per_block && uint32_t(row0 + threadIdx.x) < nrows_x) {
             dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(0.0f);
         }
         return;
@@ -1366,22 +1380,23 @@ static __global__ void mul_mat_vec_q_moe(
     const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
 
     const block_q8_1 * y = ((const block_q8_1 *) vy) + channel_y*stride_channel_y + token_idx*stride_col_y;
-    const int kbx_offset  = channel_x*stride_channel_x + row0*stride_row_x;
+    const int kbx_offset  = channel_x*stride_channel_x + row_g*stride_row_x;
+    const int kl          = threadIdx.x % G;     // lane inside the row group
+    const int kqs         = vdr * (kl % kth);
 
     // partial sum for each thread
     float tmp[c_rows_per_block] = {0.0f};
     float tmp_gate[c_rows_per_block] = {0.0f};
 
-    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    for (int kbx = kl / kth; kbx < blocks_per_row_x; kbx += G / kth) {
         const int kby = kbx * (qk/QK8_1);
-        const int kqs = vdr * (threadIdx.x % (qi/vdr));
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
             // Keelson S-73 P8a: with more than 2 rows per block (short rows, see the launch) a
             // block may reach past the last row of the weight: those rows are not read. The
             // lane -> block mapping and the sum order of a row do not depend on the row count.
-            if (c_rows_per_block > 2 && uint32_t(row0 + i) >= nrows_x) {
+            if (c_rows_per_block > 2 && uint32_t(row_g + i) >= nrows_x) {
                 break;
             }
             tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
@@ -1395,22 +1410,34 @@ static __global__ void mul_mat_vec_q_moe(
 
     ggml_cuda_pdl_lc();
 
-    // Warp-level reduction only - no shared memory needed
+    // Warp-level reduction only - no shared memory needed. SPLIT: butterfly inside the G lanes
+    // of the row group (lane 0 of the group holds the sum, the other groups are untouched).
 #pragma unroll
     for (int i = 0; i < c_rows_per_block; ++i) {
-        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
-        if constexpr (has_fusion) {
-            if (use_gate) {
-                tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
+        if constexpr (SPLIT) {
+            for (int off = G/2; off > 0; off >>= 1) {   // G is a runtime value: 4 steps at G = 16
+                tmp[i] += ggml_cuda_shfl_xor(tmp[i], off, G);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[i] += ggml_cuda_shfl_xor(tmp_gate[i], off, G);
+                    }
+                }
+            }
+        } else {
+            tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
+            if constexpr (has_fusion) {
+                if (use_gate) {
+                    tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
+                }
             }
         }
     }
 
     // Write results
-    if (threadIdx.x < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
-        float result = tmp[threadIdx.x];
+    if (kl < c_rows_per_block && (c_rows_per_block == 1 || uint32_t(row_g + kl) < nrows_x)) {
+        float result = tmp[kl];
         if constexpr (has_fusion) {
-            const uint32_t bias_idx = channel_x*stride_channel_dst + row0 + threadIdx.x;
+            const uint32_t bias_idx = channel_x*stride_channel_dst + row_g + kl;
 
             if constexpr (type == GGML_TYPE_NVFP4) {
                 if (x_scale) {
@@ -1449,7 +1476,7 @@ static __global__ void mul_mat_vec_q_moe(
                 }
             }
         }
-        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = ggml_cuda_cast<dst_t>(result);
+        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row_g + kl] = ggml_cuda_cast<dst_t>(result);
     }
 
     if constexpr (!has_fusion) {
@@ -1564,6 +1591,28 @@ static void mul_mat_vec_q_moe_launch(
         while (r & (r - 1)) r &= r - 1;
         rows_per_block = r;
     }
+    // Keelson S-73 P8i: short rows, all lanes busy (see the kernel). GGML_CUDA_MMVQ_MOE_SPLIT=0
+    // disables it. Taken only when one row group is G = kth*blocks_per_row_x lanes with G a power
+    // of two >= 2 (divides the warp) and the rows fill H*c_rows_per_block exactly; the rows per
+    // group stay GGML_CUDA_MMVQ_MOE_ROWS_SHORT, a block then covers H times as many rows.
+    static const int env_split = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_MOE_SPLIT");
+        return e ? atoi(e) : 1;
+    }();
+    int  rows_per_group = rows_per_block;
+    bool split          = false;
+    if (env_split != 0 && blocks_per_row_x < blocks_per_iter) {
+        const int kth = qi / vdr;
+        const int g   = kth * blocks_per_row_x;
+        if (g >= 2 && (g & (g - 1)) == 0 && warp_size % g == 0) {
+            const int h = warp_size / g;
+            if (nrows_x % (uint64_t(rows_per_block) * h) == 0) {
+                split          = true;
+                rows_per_group = rows_per_block;
+                rows_per_block = rows_per_block * h;
+            }
+        }
+    }
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1584,24 +1633,32 @@ static void mul_mat_vec_q_moe_launch(
         return e ? atoi(e) : -1;
     }();
     // default: 6 on the short-row path (measured, see the kernel), 1 elsewhere; 0 / negative = 1
-    const int minb = env_minb >= 0 ? std::max(1, env_minb) : (short_row ? 6 : 1);
+    const int minb = env_minb >= 0 ? std::max(1, env_minb) : ((short_row || split) ? 6 : 1);
     const auto launch_rows = [&](auto has_fusion_tag, auto type_dst_tag, auto * dst_d) {
         constexpr bool hf = decltype(has_fusion_tag)::value;
         constexpr ggml_type td = decltype(type_dst_tag)::value;
-        const auto go = [&](auto rows_tag, auto minb_tag) {
+        const auto go = [&](auto rows_tag, auto minb_tag, auto split_tag) {
             constexpr int R = decltype(rows_tag)::value;
             constexpr int M = decltype(minb_tag)::value;
-            launch(mul_mat_vec_q_moe<type, R, hf, td, M>, dst_d);
+            constexpr int S = decltype(split_tag)::value;
+            launch(mul_mat_vec_q_moe<type, R, hf, td, M, S>, dst_d);
         };
         const auto go_minb = [&](auto rows_tag) {
+            const auto go_split = [&](auto minb_tag) {
+                if (split) {
+                    go(rows_tag, minb_tag, std::integral_constant<int, 1>{});
+                } else {
+                    go(rows_tag, minb_tag, std::integral_constant<int, 0>{});
+                }
+            };
             switch (minb) {
-                case 4:  go(rows_tag, std::integral_constant<int, 4>{});  break;
+                case 4:  go_split(std::integral_constant<int, 4>{});  break;
                 case 5:
-                case 6:  go(rows_tag, std::integral_constant<int, 6>{});  break;
-                default: go(rows_tag, std::integral_constant<int, 1>{});  break;
+                case 6:  go_split(std::integral_constant<int, 6>{});  break;
+                default: go_split(std::integral_constant<int, 1>{});  break;
             }
         };
-        switch (rows_per_block) {
+        switch (rows_per_group) {
             case 16: go_minb(std::integral_constant<int, 16>{}); break;
             case 8:  go_minb(std::integral_constant<int, 8>{});  break;
             case 4:  go_minb(std::integral_constant<int, 4>{});  break;
