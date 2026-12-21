@@ -1220,6 +1220,26 @@ void quantize_mmq_few_q8_1_cuda(
     });
 }
 
+bool quantize_mmq_few_scratch_cuda(const ggml_tensor * producer, ggml_tensor * scratch, cudaStream_t stream) {
+    if (producer->ne[2] != 1 || producer->ne[3] != 1 || !ggml_is_contiguous_1(producer)) {
+        return false;
+    }
+
+    const int ne1 = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE1);
+    if (ne1 <= 0 || ne1 > producer->ne[1]) {
+        return false;
+    }
+
+    const int layout = ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT);
+    const mmq_q8_1_ds_layout ds_layout = layout == 1 ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
+    const bool nvfp4_order = layout == 2;
+    const size_t ts = ggml_type_size(producer->type);
+
+    quantize_mmq_few_q8_1_cuda(producer->data, producer->type, scratch->data, ds_layout, nvfp4_order,
+        producer->ne[0], producer->nb[1]/ts, producer->nb[2]/ts, producer->nb[3]/ts, ne1, 1, 1, stream);
+    return true;
+}
+
 void quantize_mmq_few_wmma_q8_1_cuda(
         const void * x, const ggml_type type_src1, void * vy, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
         const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {

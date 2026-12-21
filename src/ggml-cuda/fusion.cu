@@ -9,6 +9,7 @@
 #include "inkling2.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
+#include "quantize.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
@@ -20,6 +21,8 @@
 #include "ssm-scan.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
+
+#include "ggml-tt.h"
 
 #include <algorithm>
 #include <cstring>
@@ -3608,6 +3611,28 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
     return scratch->data;
 }
 
+const void * ggml_cuda_convert_lookup_mmq_few(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, const int layout) {
+    if (ctx.curr_stream_no != 0 || !ggml_is_contiguous(src1)) {
+        return nullptr;
+    }
+
+    const ggml_tensor * producer = ggml_cuda_convert_producer(src1);
+    const ggml_tensor * scratch  = ggml_cuda_convert_scratch(producer);
+    if (scratch == nullptr || producer->type != src1->type || producer->data != src1->data ||
+            ggml_nelements(producer) != ggml_nelements(src1) || producer->ne[0] != src1->ne[0]) {
+        return nullptr;
+    }
+
+    if (ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NROWS) != ggml_nrows(src1) ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_TYPE) != GGML_TYPE_I8 ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT) != layout ||
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE1) != src1->ne[1]) {
+        return nullptr;
+    }
+
+    return scratch->data;
+}
+
 // A fused kernel at node j can write the dst of later nodes (bias, GLU, shared expert) while it reads src1.
 // Keep the scratch alive over the nodes that depend on j, so those dsts do not overlap it.
 static int ggml_cuda_convert_chain_end(const ggml_cgraph * cgraph, int j) {
@@ -3643,10 +3668,16 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
     // (op of the producer, ne0, how many of them are RMS_NORM -> MUL). Answers "why is the scratch not hit".
     static const bool debug = getenv("GGML_CUDA_CONVERT_DEBUG") != nullptr;
 
-    // producers: the MUL of a fused RMS_NORM -> MUL or a GLU, it writes q8_1 rows for MMVQ
+    // producers: the MUL of a fused RMS_NORM -> MUL or a GLU/TT internal op, it writes converted rows for MMVQ or MMQ few
     struct producer_info {
         int producer; // the index of the MUL or GLU that has the scratch
         int last; // the last node that may read the converted rows, -1 if none
+        bool few;      // the consumers use the MMQ few-row layout
+        bool few_valid; // all linked few-row consumers have the same ne1 / layout
+        int  few_ne1;
+        int  few_layout;
+        bool few_supported;
+        bool q8;
     };
     std::unordered_map<const ggml_tensor *, producer_info> producers;
 
@@ -3660,9 +3691,11 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             }
             node = mul;
             producer_idx = i + 1;
-        } else if (node->op != GGML_OP_GLU) {
+        } else if (node->op != GGML_OP_GLU && node->op != GGML_OP_CUSTOM) {
             continue;
         }
+        const bool few_supported = node->op == GGML_OP_GLU || (node->op == GGML_OP_CUSTOM &&
+            ggml_internal_op_id(node) != nullptr && strcmp(ggml_internal_op_id(node), GGML_TT_OP_DYN_CONV2) == 0);
         // a link left from an earlier split of the same graph
         node->extra = nullptr;
 
@@ -3672,7 +3705,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
                 !ggml_is_contiguous(node) || ne0 % QK8_1 != 0 || ne0 > 4*4096) {
             continue;
         }
-        producers[node] = { producer_idx, -1 };
+        producers[node] = { producer_idx, -1, false, true, 0, 0, few_supported, false };
     }
 
     if (producers.empty()) {
@@ -3690,8 +3723,26 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
             continue;
         }
         auto it = producers.find(ggml_cuda_convert_producer(src1));
-        if (it != producers.end() && j > it->second.producer && it->first->ne[0] == src1->ne[0]) {
+        if (it == producers.end() || j <= it->second.producer || it->first->ne[0] != src1->ne[0]) {
+            continue;
+        }
+        const bool use_few = it->second.few_supported && node->op == GGML_OP_MUL_MAT &&
+            ggml_cuda_should_use_mmq_few(src0, src1, node->src[2], node, ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
+        if (use_few) {
+            const int layout = it->first->type == GGML_TYPE_NVFP4 ? 2 :
+                (mmq_few_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_DS4 ? 1 : 0);
+            if (!it->second.few) {
+                it->second.few = true;
+                it->second.few_ne1 = (int) src1->ne[1];
+                it->second.few_layout = layout;
+            } else if (it->second.few_ne1 != (int) src1->ne[1] || it->second.few_layout != layout) {
+                it->second.few_valid = false;
+            }
             it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+        } else if (!it->second.few_supported) {
+            it->second.last = std::max(it->second.last, ggml_cuda_convert_chain_end(cgraph, j));
+        } else {
+            it->second.q8 = true;
         }
     }
 
@@ -3699,12 +3750,22 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
         if (info.last < 0) {
             continue;
         }
-        // sized for the largest MMVQ batch, so the size does not depend on the batch size
-        const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
-        const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
-        ggml_tensor * scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.producer], cgraph->nodes[info.last]);
-        const_cast<ggml_tensor *>(producer)->extra = scratch;
-        scratch->extra = const_cast<ggml_tensor *>(producer);
+        ggml_tensor * scratch = nullptr;
+        if (info.few_supported && info.few && info.few_valid && !info.q8) {
+            const size_t nbytes = (size_t) (producer->ne[0]/QK_K) * info.few_ne1 * MMQ_FEW_Q8_1_INT4 * 16;
+            scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.producer], cgraph->nodes[info.last]);
+            ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE1, info.few_ne1);
+            ggml_set_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_LAYOUT, info.few_layout);
+        } else if (!info.few) {
+            // sized for the largest MMVQ batch, so the size does not depend on the batch size
+            const int64_t ne0_padded = GGML_PAD(producer->ne[0], MATRIX_ROW_PADDING);
+            const size_t  nbytes     = (size_t) MMVQ_MAX_BATCH_SIZE * ne0_padded/QK8_1 * sizeof(block_q8_1);
+            scratch = params->add_scratch(params->user_data, nbytes, cgraph->nodes[info.producer], cgraph->nodes[info.last]);
+        }
+        if (scratch != nullptr) {
+            const_cast<ggml_tensor *>(producer)->extra = scratch;
+            scratch->extra = const_cast<ggml_tensor *>(producer);
+        }
     }
 
     if (debug) {

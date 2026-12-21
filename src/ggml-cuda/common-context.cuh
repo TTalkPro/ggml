@@ -167,11 +167,14 @@ struct ggml_cuda_internal_async;
 enum ggml_cuda_convert_param {
     GGML_CUDA_CONVERT_PARAM_NROWS = 0, // rows written in the current graph_compute call, 0: none
     GGML_CUDA_CONVERT_PARAM_TYPE  = 1, // ggml_type of the rows
+    GGML_CUDA_CONVERT_PARAM_LAYOUT = 2, // MMQ few-row layout: 0 = D4, 1 = DS4, 2 = D4 + NVFP4 value order
+    GGML_CUDA_CONVERT_PARAM_NE1 = 3, // MMQ few-row: the number of src1 rows that were quantized
 };
 
-// the convert scratch of a producer, or nullptr; a fused RMS_NORM -> MUL or a GLU producer has one
+// the convert scratch of a producer, or nullptr; a fused RMS_NORM -> MUL, a GLU or a TT internal op producer has one
 static inline ggml_tensor * ggml_cuda_convert_scratch(const ggml_tensor * producer) {
-    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_GLU) || producer->extra == nullptr) {
+    if ((producer->op != GGML_OP_MUL && producer->op != GGML_OP_GLU && producer->op != GGML_OP_CUSTOM) ||
+            producer->extra == nullptr) {
         return nullptr;
     }
     ggml_tensor * scratch = (ggml_tensor *) producer->extra;

@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "mmvq.cuh"
+#include "quantize.cuh"
 #include "unary.cuh"
 #include "convert.cuh"
 
@@ -422,6 +423,13 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     // [TAG_CONVERT_SCRATCH] also write the q8_1 rows for the matmuls linked by graph_optimize.
     ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
+    if (scratch != nullptr && ctx.curr_stream_no == 0 &&
+            ggml_get_op_params_i32(scratch, GGML_CUDA_CONVERT_PARAM_NE1) != 0) {
+        if (quantize_mmq_few_scratch_cuda(dst, scratch, stream)) {
+            ctx.convert_scratch_set(scratch, ggml_nrows(dst), GGML_TYPE_I8);
+            return;
+        }
+    }
     if (scratch != nullptr && ctx.curr_stream_no == 0 && ggml_nrows(dst) <= MMVQ_MAX_BATCH_SIZE) {
         const int64_t ne0_padded = GGML_PAD(nc, MATRIX_ROW_PADDING);
         const int64_t nrows = ggml_nrows(dst);

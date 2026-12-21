@@ -1,6 +1,8 @@
 #include "tt-ops.cuh"
 
 #include "ggml-tt.h"
+#include "common-context.cuh"
+#include "quantize.cuh"
 
 #include <cstdint>
 
@@ -152,4 +154,10 @@ void ggml_cuda_tt_dyn_conv2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
         acc ? (const float *) acc->data : nullptr,
         (float *) dst->data,
         H, B, G, group, half, mode, seg_len);
+
+    // [TAG_CONVERT_SCRATCH] also quantize the rows for the MMQ few-row consumers linked by graph_optimize.
+    ggml_tensor * scratch = ggml_cuda_convert_scratch(dst);
+    if (scratch != nullptr && ctx.curr_stream_no == 0 && quantize_mmq_few_scratch_cuda(dst, scratch, ctx.stream())) {
+        ctx.convert_scratch_set(scratch, ggml_nrows(dst), GGML_TYPE_I8);
+    }
 }

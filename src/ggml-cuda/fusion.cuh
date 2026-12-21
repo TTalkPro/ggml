@@ -41,3 +41,7 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// [TAG_CONVERT_SCRATCH] the rows of src1 in the MMQ few-row layout, written by its producer in this evaluation, or nullptr.
+// layout is 0 = D4, 1 = DS4, 2 = D4 + NVFP4 value order.
+const void * ggml_cuda_convert_lookup_mmq_few(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout);
