@@ -1332,6 +1332,20 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
     CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
 
+    // Keelson S-73 P8b: GGML_CUDA_MMQ_FEW_CARVEOUT=1 asks for the largest shared memory carveout.
+    // The driver picked a 100 KB carveout for this kernel (69.6 KB per block => 1 block of 4 warps
+    // per SM, 8.33 % occupancy, ncu) although 210 registers would allow 2 blocks; on grids smaller
+    // than a few waves (N <= 2048) DRAM stayed at 40-72 % against 88 % for the 768-block qkv weight.
+    static const int env_carveout = [] { const char * e = getenv("GGML_CUDA_MMQ_FEW_CARVEOUT"); return e ? atoi(e) : 0; }();
+    if (env_carveout) {
+        static bool carveout_set = false; // per instantiation
+        if (!carveout_set) {
+            CUDA_CHECK(cudaFuncSetAttribute((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>),
+                cudaFuncAttributePreferredSharedMemoryCarveout, env_carveout));
+            carveout_set = true;
+        }
+    }
+
     const bool x_is_constant = mmq_few_is_constant(src0);
 
     const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
@@ -1699,8 +1713,20 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
         return false;
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
-    const int  min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
+    int        min_ncols = ggml_cuda_mmq_few_min_ncols(src0->type, cc, src0->ne[0], ids != nullptr, fp4);
+
+    // Keelson S-73 P8b: runtime overrides for the dense (MUL_MAT) few-row decision, -1 = the rules above.
+    //   GGML_CUDA_MMQ_FEW_MIN_NCOLS: minimum src1 columns for MUL_MAT (0 = never).
+    //   GGML_CUDA_MMQ_FEW_MIN_ROWS:  minimum src0 rows for MUL_MAT (0 = no row rule).
+    static const int env_min_ncols = [] { const char * e = getenv("GGML_CUDA_MMQ_FEW_MIN_NCOLS"); return e ? atoi(e) : -1; }();
+    static const int env_min_rows  = [] { const char * e = getenv("GGML_CUDA_MMQ_FEW_MIN_ROWS");  return e ? atoi(e) : -1; }();
+    if (!ids && env_min_ncols >= 0) {
+        min_ncols = env_min_ncols;
+    }
     if (min_ncols == 0 || ncols < min_ncols || ncols > MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS) {
+        return false;
+    }
+    if (!ids && env_min_rows > 0 && src0->ne[1] < env_min_rows) {
         return false;
     }
     // MUL_MAT: the src1 quantizer launches ne12*ne13 CUDA blocks in z, the limit is 65535
