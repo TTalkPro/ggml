@@ -1272,8 +1272,14 @@ static __global__ void mul_mat_vec_q(
 // Block: (warp_size, ncols_dst) - each warp handles one token independently.
 // No shared memory reduction needed since each warp works alone.
 // This kernel has few compiled configurations, so the type of dst is a template parameter.
-template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst>
-__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), 1)
+// Keelson S-73 P8a: minimum resident blocks per SM. The kernel compiled to 80 registers with the
+// stock bound (..., 1) => 3 blocks of 7 warps per SM, 43.75 % theoretical occupancy. On the short
+// rows of the MoE down projection (NVFP4 K = 512: one K iteration per warp) that left DRAM at 53 %
+// against 91 % for gate/up in the same layer (ncu, mmid_bench, RTX 5060 Ti): the per-warp prologue
+// (ids load, addresses) and epilogue (reduction, store) are not hidden by other warps.
+// GGML_CUDA_MMVQ_MOE_MINB selects the bound (see the launch for the default), 1 = the stock behaviour.
+template <ggml_type type, int c_rows_per_block, bool has_fusion, ggml_type type_dst, int MINB = 1>
+__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type>()*ggml_cuda_get_physical_warp_size(), MINB)
 static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         ggml_cuda_float_type_t<type_dst> * dst_ptr,
@@ -1361,6 +1367,12 @@ static __global__ void mul_mat_vec_q_moe(
 
 #pragma unroll
         for (int i = 0; i < c_rows_per_block; ++i) {
+            // Keelson S-73 P8a: with more than 2 rows per block (short rows, see the launch) a
+            // block may reach past the last row of the weight: those rows are not read. The
+            // lane -> block mapping and the sum order of a row do not depend on the row count.
+            if (c_rows_per_block > 2 && uint32_t(row0 + i) >= nrows_x) {
+                break;
+            }
             tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
             if constexpr (has_fusion) {
                 if (use_gate) {
@@ -1511,7 +1523,32 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t ncols_dst, const uint32_t ids_stride,
         const int warp_size, const int nchannels_dst, cudaStream_t stream) {
 
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
+    // Keelson S-73 P8a: the MoE kernel on short rows. 2 rows per block for long rows (the tuned value).
+    // A short row (fewer weight blocks than one warp iteration covers: NVFP4 K < 1024) walks one
+    // K iteration per warp with half of the lanes idle: the down projection of Qwen4-35B-A3B
+    // (K = 512, N = 2048, T = 7, 8192 blocks of 7 warps x 2 rows x 288 bytes) ran at 350 GB/s
+    // against 561 GB/s for gate/up in the same layer (mmid_bench, RTX 5060 Ti; ncu: 53 % DRAM
+    // against 91 %). The cause is occupancy, not the block count: 80 registers left 3 blocks per
+    // SM, and more rows alone (4 / 8 / 16) changed nothing or got worse. With the register cap
+    // (GGML_CUDA_MMVQ_MOE_MINB, see the kernel) and GGML_CUDA_MMVQ_MOE_ROWS_SHORT rows per block
+    // (defaults 6 / 4 on short rows; 2 rows or MINB 1 = the stock behaviour):
+    //   NVFP4 K=512 N=2048 T=7 k=8, zipf ids: 94.4 -> 73.9 us (447 GB/s), uniq ids: 99.8 -> 80.9 us
+    //   (408 GB/s = 91 % of the DRAM peak, gate/up: 94 %); MINB 5 / 6 agree, 7 / 8 fall back to 416.
+    // The lane -> block mapping and the sum order of a row do not depend on either knob.
+    static const int env_rows_short = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_MOE_ROWS_SHORT");
+        return e ? atoi(e) : 4;
+    }();
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    const int blocks_per_row_x = ncols_x / qk;
+    const int blocks_per_iter  = vdr * warp_size / qi;
+    int rows_per_block = 2; // 2 gives best perf based on tuning
+    const bool short_row = blocks_per_row_x < blocks_per_iter && env_rows_short > 2;
+    if (short_row) {
+        rows_per_block = std::max(2, std::min(env_rows_short, 16) & ~1);
+    }
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
     const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
     const dim3 block_dims(warp_size, ncols_dst);
@@ -1527,20 +1564,49 @@ static void mul_mat_vec_q_moe_launch(
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride);
     };
+    static const int env_minb = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_MOE_MINB");
+        return e ? atoi(e) : -1;
+    }();
+    // default: 6 on the short-row path (measured, see the kernel), 1 elsewhere; 0 / negative = 1
+    const int minb = env_minb >= 0 ? std::max(1, env_minb) : (short_row ? 6 : 1);
+    const auto launch_rows = [&](auto has_fusion_tag, auto type_dst_tag, auto * dst_d) {
+        constexpr bool hf = decltype(has_fusion_tag)::value;
+        constexpr ggml_type td = decltype(type_dst_tag)::value;
+        const auto go = [&](auto rows_tag, auto minb_tag) {
+            constexpr int R = decltype(rows_tag)::value;
+            constexpr int M = decltype(minb_tag)::value;
+            launch(mul_mat_vec_q_moe<type, R, hf, td, M>, dst_d);
+        };
+        const auto go_minb = [&](auto rows_tag) {
+            switch (minb) {
+                case 4:  go(rows_tag, std::integral_constant<int, 4>{});  break;
+                case 5:
+                case 6:  go(rows_tag, std::integral_constant<int, 6>{});  break;
+                default: go(rows_tag, std::integral_constant<int, 1>{});  break;
+            }
+        };
+        switch (rows_per_block) {
+            case 16: go_minb(std::integral_constant<int, 16>{}); break;
+            case 8:  go_minb(std::integral_constant<int, 8>{});  break;
+            case 4:  go_minb(std::integral_constant<int, 4>{});  break;
+            default: go_minb(std::integral_constant<int, 2>{});  break;
+        }
+    };
 
     switch (type_dst) {
         case GGML_TYPE_F32:
             if (has_fusion) {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_F32>, (float *) dst);
+                launch_rows(std::true_type{}, std::integral_constant<ggml_type, GGML_TYPE_F32>{}, (float *) dst);
             } else {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_F32>, (float *) dst);
+                launch_rows(std::false_type{}, std::integral_constant<ggml_type, GGML_TYPE_F32>{}, (float *) dst);
             }
             break;
         case GGML_TYPE_BF16:
             if (has_fusion) {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, true,  GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+                launch_rows(std::true_type{}, std::integral_constant<ggml_type, GGML_TYPE_BF16>{}, (nv_bfloat16 *) dst);
             } else {
-                launch(mul_mat_vec_q_moe<type, rows_per_block, false, GGML_TYPE_BF16>, (nv_bfloat16 *) dst);
+                launch_rows(std::false_type{}, std::integral_constant<ggml_type, GGML_TYPE_BF16>{}, (nv_bfloat16 *) dst);
             }
             break;
         default:
