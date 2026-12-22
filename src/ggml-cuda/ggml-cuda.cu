@@ -2971,6 +2971,44 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 }
 #endif // USE_CUDA_GRAPH
 
+    // keelson S-73 P8d:把分叉发现从「名字含 attn_norm 且扇出恰为 3」泛化到任意计算节点(opt-in)。
+    //   证据(S-73 §3.70a 的窗图 dump):dsv4_hc_pre 每层扇出 6,6 个消费者互相独立
+    //   (router→softmax、2 个 MoE GEMM、up/gate 对→glu、池 publish)——正是「同层小 GEMM 并发」的形状。
+    //   约束(保守,与旧 attn_norm 路径同语义):
+    //   1. 只认真计算节点(有 src 的),CONST/输入叶子与 noop 不做根(否则 node_indices 里没有它们的下标);
+    //   2. 根的全部非 noop 消费者都 nrows ≤ 1(decode/验证窗的单行核;多行消费者不进分支,旧代码的
+    //      GGML_ASSERT(分支数 == 扇出数) 会炸,而 §3.43 的 TODO 说明多行分支在执行侧也没验过);
+    //   3. 扇出在 [FORK_MIN, FORK_MAX](缺省 2–6)内;每个图最多 FORK_MAX_EVENTS 个事件(防病态图)。
+    static const bool fork_any = [] {
+        const char * env = getenv("GGML_CUDA_FORK_ANY");
+        return env != nullptr && atoi(env) == 1;
+    }();
+    static const int fork_min = [] {
+        const char * env = getenv("GGML_CUDA_FORK_MIN");
+        return env && atoi(env) >= 2 ? atoi(env) : 2;
+    }();
+    static const int fork_max = [] {
+        const char * env = getenv("GGML_CUDA_FORK_MAX");
+        return env && atoi(env) >= fork_min ? atoi(env) : 6;
+    }();
+    static const int fork_max_events = [] {
+        const char * env = getenv("GGML_CUDA_FORK_MAX_EVENTS");
+        return env && atoi(env) > 0 ? atoi(env) : 64;
+    }();
+    static const bool fork_log = [] {
+        const char * env = getenv("GGML_CUDA_FORK_LOG");
+        return env != nullptr && atoi(env) == 1;
+    }();
+    // 上游在扇出计数里写了 ggml_nrows(node) <= 1(TODO: check why nrows > 1 fails)——窗口图(n ≥ 2 个
+    // token)的所有节点都是多行 ⇒ 并发事件在验证窗上永远不触发,P8d 就卡在这。FORK_ROWS=1 放开多行
+    // 分支(opt-in 实验门):正确性由 bench 的「与 off 逐 token 一致」+ TINV 验证窗把关;坏了就退。
+    static const bool fork_rows = [] {
+        const char * env = getenv("GGML_CUDA_FORK_ROWS");
+        return env != nullptr && atoi(env) == 1;
+    }();
+
+static void ggml_cuda_fork_discover(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const void * graph_key);
+
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
@@ -3021,6 +3059,14 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+    // S-73 P8d:直连 graph_compute(不经 sched)也要做分叉发现——graph_optimize 只有 sched 的 alloc 会调。
+    //   首次(热身第一调用)就发现 ⇒ 捕获 CUDA graph 时用的就是交错后的节点序。
+#ifdef USE_CUDA_GRAPH
+    if (fork_any && graph->is_enabled() && cuda_ctx->stream_context().fork_key != graph_key) {
+        ggml_cuda_fork_discover(cuda_ctx, cgraph, graph_key);
+    }
+#endif
+
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3064,46 +3110,21 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
-static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
-    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
-    }();
-
-    if (!ggml_cuda_fusion_disabled()) {
-        // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
-        // TODO: consolidate fusion paths in graph_optimize and graph_compute
-        static const bool no_alloc_deps = getenv("GGML_CUDA_NO_ALLOC_DEPS") != nullptr;
-        if (!no_alloc_deps) {
-            ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
-        }
-
-        // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
-        if (!enable_graph_optimization) {
-            ggml_cuda_convert_add_scratch(cgraph, params);
+// keelson S-73 P8d:分叉发现从 graph_optimize 抽成独立函数。graph_optimize 只有 sched 的 alloc 路径会调;
+//   sextant 的验证窗主图走直连 graph_compute ⇒ 那条路也要调(见 ggml_backend_cuda_graph_compute)。
+static void ggml_cuda_fork_discover(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const void * graph_key) {
+    ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+    // 这张图的节点里只要有一个已经挂了事件,就当它是已发现图的子集/重复调用 ⇒ 整体跳过
+    //   (sched 的 split view 与全图共享同一批张量对象,不做这个检查会对同一根 emplace 两次 ⇒ ASSERT)。
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (stream_ctx.concurrent_events.count(cgraph->nodes[i]) > 0) {
+            return;
         }
     }
-
-#ifdef USE_CUDA_GRAPH
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
-#else
-    const bool use_cuda_graph = false;
-    GGML_UNUSED(cuda_ctx);
-    GGML_UNUSED(cgraph);
-#endif
-
-    if (!enable_graph_optimization) {
-        return;
-    }
-
-    ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
-    stream_context.reset();
-
-    if (!use_cuda_graph) {
-        return;
+    if (fork_any && fork_log) {
+        static std::atomic<int> n_opt_seen{0};
+        if (n_opt_seen.fetch_add(1) < 100000)
+            fprintf(stderr, "[fork-any] optimize: nodes=%d splits-key=%p\n", cgraph->n_nodes, graph_key);
     }
 
     ggml_cuda_set_device(cuda_ctx->device);
@@ -3142,8 +3163,20 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         }
         for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
             const ggml_tensor * src = cgraph->nodes[node_idx]->src[src_idx];
+            if (src == nullptr) {
+                continue;  // 未用的 src 槽是 NULL——当根会进 node_indices[nullptr] ⇒ SEGV(上游靠 count==3 侥幸滤掉)
+            }
+            // 同一消费者在两个 src 槽里用同一根(如 x*x)只计一次,否则 fan 计数 > 分支数 ⇒ ASSERT 崩
+            //   (S-73 P8d 实测:窗图里就这么崩的)。
+            bool dup_src = false;
+            for (int j = 0; j < src_idx && !dup_src; ++j) {
+                dup_src = (cgraph->nodes[node_idx]->src[j] == src);
+            }
+            if (dup_src) {
+                continue;
+            }
             //TODO: check why nrows > 1 fails
-            if (node && !is_noop(node) && ggml_nrows(node) <= 1) {
+            if (node && !is_noop(node) && (fork_rows || ggml_nrows(node) <= 1)) {
                 fan_out[src] += 1;
             }
         }
@@ -3158,8 +3191,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     // 5. save the original cgraph and restore it in graph_compute, to enable fusion within streams
     // See discussion: https://github.com/ggml-org/llama.cpp/pull/16991#issuecomment-3522620030
 
-    const int min_fan_out = 3;
-    const int max_fan_out = 3;
+    int min_fan_out = 3;
+    int max_fan_out = 3;
+    if (fork_any) {
+        // 泛化模式:扇出窗口放宽(FORK_MIN..FORK_MAX);根过滤见上面与下面的消费者检查。
+        min_fan_out = fork_min;
+        max_fan_out = fork_max;
+    }
+
+    int fork_events_created = 0;  // 泛化模式的每图事件上限计数
 
     // store {fork_idx, join_idx}
     std::vector<std::pair<int, int>> concurrent_node_ranges;
@@ -3168,10 +3208,29 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
         if (count >= min_fan_out && count <= max_fan_out) {
             const int root_node_idx = node_indices[root_node];
 
-            // only optimize for attn_norm
-            // TODO: make this more generic
-            if (!strstr(root_node->name, "attn_norm")) {
-                continue;
+            if (fork_any) {
+                // 泛化模式:根必须是真计算节点(有 src;CONST/输入叶子不在 node_indices 里,索引会错),
+                // 且全部非 noop 消费者都是单行核(多行消费者不进分支 ⇒ ASSERT 会炸,见上)。
+                if (root_node->src[0] == nullptr || is_noop(root_node)) {
+                    continue;
+                }
+                if (!fork_rows) {
+                    bool multi_row_consumer = false;
+                    for (int i = root_node_idx + 1; i < cgraph->n_nodes && !multi_row_consumer; ++i) {
+                        const ggml_tensor * node = cgraph->nodes[i];
+                        if (!is_noop(node) && depends_on(node, root_node) && ggml_nrows(node) > 1) {
+                            multi_row_consumer = true;
+                        }
+                    }
+                    if (multi_row_consumer) {
+                        continue;
+                    }
+                }
+            } else {
+                // 旧路径:只认名字含 attn_norm 的根(不变)。
+                if (!strstr(root_node->name, "attn_norm")) {
+                    continue;
+                }
             }
 
             bool is_part_of_event = false;
@@ -3193,7 +3252,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
             }
 
-            GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
+            if (fork_any) {
+                // 泛化模式:对不上就跳过(不崩);旧 attn_norm 路径保持 ASSERT。
+                if (nodes_per_branch.size() != (size_t) count) {
+                    if (fork_log) {
+                        fprintf(stderr, "[fork-any] skip %s: branches %zu != fan %d\n", root_node->name,
+                                nodes_per_branch.size(), count);
+                    }
+                    continue;
+                }
+            } else {
+                GGML_ASSERT(nodes_per_branch.size() == (size_t) count);
+            }
 
             //find the join point
             const ggml_tensor * join_node = nullptr;
@@ -3267,10 +3337,15 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 // there are other nodes in the middle which are unaccounted for
                 // usually (cpy) nodes, then ignore this fork
                 if (join_node_idx - fork_node_idx - 1 != total_branch_nodes) {
-                    GGML_LOG_DEBUG(
-                        "Skipping %s because the number of nodes in the middle is not equal to the total number of "
-                        "branch nodes %d != %d\n",
-                        root_node->name, join_node_idx - fork_node_idx - 1, total_branch_nodes);
+                    if (fork_any && fork_log) {
+                        fprintf(stderr, "[fork-any] skip %s: middle %d != branch %d (fan=%d)\n",
+                                root_node->name, join_node_idx - fork_node_idx - 1, total_branch_nodes, count);
+                    } else {
+                        GGML_LOG_DEBUG(
+                            "Skipping %s because the number of nodes in the middle is not equal to the total number of "
+                            "branch nodes %d != %d\n",
+                            root_node->name, join_node_idx - fork_node_idx - 1, total_branch_nodes);
+                    }
                     continue;
                 }
 
@@ -3282,7 +3357,19 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                 }
 
                 std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> & concurrent_events = cuda_ctx->stream_context().concurrent_events;
-                GGML_ASSERT(concurrent_events.find(root_node) == concurrent_events.end());
+                // 同一根已发现(别的图/别的 view 先建了)⇒ 跳过,不崩。
+                if (concurrent_events.find(root_node) != concurrent_events.end()) {
+                    continue;
+                }
+                if (fork_any) {
+                    if (fork_events_created >= fork_max_events) {
+                        continue;
+                    }
+                    ++fork_events_created;
+                    if (fork_log) {
+                        fprintf(stderr, "[fork-any] event %d at %s: %d branches\n", fork_events_created, root_node->name, (int) nodes_per_branch.size());
+                    }
+                }
                 concurrent_events.emplace(root_node, std::move(concurrent_event));
                 GGML_LOG_DEBUG("Adding stream at node %s %p\n", root_node->name, root_node);
                 concurrent_node_ranges.emplace_back(fork_node_idx, join_node_idx);
@@ -3322,6 +3409,64 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
             }
         }
     }
+
+    if (fork_any && fork_log) {
+        static std::atomic<int> n_opt_done{0};
+        if (n_opt_done.fetch_add(1) < 100000)
+            fprintf(stderr, "[fork-any] optimize done: events=%d\n", fork_events_created);
+    }
+
+    cuda_ctx->stream_context().fork_key = graph_key;  // 每个图 key 只发现一次
+}
+
+static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+
+    static bool enable_graph_optimization = [] {
+        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
+        return env != nullptr && atoi(env) == 1;
+    }();
+    if (!ggml_cuda_fusion_disabled()) {
+        // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
+        // TODO: consolidate fusion paths in graph_optimize and graph_compute
+        static const bool no_alloc_deps = getenv("GGML_CUDA_NO_ALLOC_DEPS") != nullptr;
+        if (!no_alloc_deps) {
+            ggml_cuda_fusion_add_alloc_deps(cuda_ctx, cgraph, params);
+        }
+
+        // the concurrent-stream reordering can move the matmuls past the end of the scratch lifetime
+        if (!enable_graph_optimization) {
+            ggml_cuda_convert_add_scratch(cgraph, params);
+        }
+    }
+
+#ifdef USE_CUDA_GRAPH
+    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
+    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+#else
+    const bool use_cuda_graph = false;
+    GGML_UNUSED(cuda_ctx);
+    GGML_UNUSED(cgraph);
+#endif
+
+    if (!enable_graph_optimization) {
+        return;
+    }
+
+    if (fork_any) {
+        // fork_any 的发现只在直连 graph_compute 的钩子里做(见 ggml_backend_cuda_graph_compute):
+        //   sched 按 split view 反复调 optimize,会 reset 掉别的图的事件、并对同一张量对象重复发现。
+        return;
+    }
+
+    ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
+    stream_context.reset();
+
+    if (!use_cuda_graph) {
+        return;
+    }
+
+    ggml_cuda_fork_discover(cuda_ctx, cgraph, graph_key);
 }
 
 static const ggml_backend_i ggml_backend_cuda_interface = {

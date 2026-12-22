@@ -1628,6 +1628,17 @@ static void ggml_backend_sched_graph_copy_add_input(struct ggml_backend_sched * 
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
+    // keelson S-73 P8d:诊断——主解码图到底走没走 sched(split/alloc 只在这里发生)。
+    static const bool sched_log = [] {
+        const char * env = getenv("GGML_SCHED_LOG");
+        return env != nullptr && atoi(env) == 1;
+    }();
+    if (sched_log) {
+        static int n = 0;
+        if (n++ < 40) {
+            fprintf(stderr, "[sched-log] split: n_nodes=%d n_backends=%d\n", graph->n_nodes, sched->n_backends);
+        }
+    }
     // reset splits
     sched->n_splits = 0;
     sched->n_graph_inputs = 0;
@@ -2143,6 +2154,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         struct ggml_backend_sched_split * split = &sched->splits[i];
         split->graph = ggml_graph_view(graph, split->i_start, split->i_end);
 
+        if (sched_log) {
+            static int m = 0;
+            if (m++ < 40) {
+                fprintf(stderr, "[sched-log] split %d: range=[%d,%d) view_nodes=%d backend=%s\n",
+                        i, split->i_start, split->i_end, split->graph.n_nodes, ggml_backend_name(sched->backends[split->backend_id]));
+            }
+        }
         ggml_backend_graph_optimize(sched->backends[split->backend_id], &split->graph, &opt_params);
     }
 

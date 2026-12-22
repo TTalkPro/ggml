@@ -215,8 +215,11 @@ struct ggml_cuda_concurrent_event {
 
 struct ggml_cuda_stream_context {
     std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+    // S-73 P8d:分叉发现按图 key 只做一次(直连 graph_compute 路径没有 optimize 的 alloc 节奏可借)。
+    const void * fork_key = nullptr;
 
     void reset() {
         concurrent_events.clear();
+        fork_key = nullptr;
     }
 };
