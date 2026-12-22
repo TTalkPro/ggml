@@ -11,6 +11,7 @@
 #include "fusion.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmvq-narrow.cuh"
 
 #include <algorithm>
 #include <cstdlib>
@@ -1803,6 +1804,13 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
         return idle * 8 <= iters_wide * 2;
     };
+
+    // Keelson S-73 P8l: narrow-K dense Q8_0 rows on the one-row-per-thread kernel (mmvq-narrow.cuh).
+    if (mul_mat_vec_q_narrow_dispatch(type, vx, vy, dst, type_dst, ncols_dst, nrows_x, blocks_per_row_x,
+            stride_row_x, stride_col_y, stride_col_dst, nchannels_y, nchannels_dst, nsamples_x, nsamples_dst,
+            has_ids, fusion, stream)) {
+        return;
+    }
 
     if (has_ids && ncols_dst > 1) {
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
