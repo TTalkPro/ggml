@@ -482,6 +482,16 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = !tinv_mm && ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
 
+    // [KEELSON S-73 DEBUG] opt-in trace of the quantized matmul dispatch (NVFP4 multi-column only).
+    static const bool dbg_dispatch = getenv("GGML_CUDA_DEBUG_DISPATCH") != nullptr;
+    if (dbg_dispatch && src0->type == GGML_TYPE_NVFP4 && ne11 > 1) {
+        fprintf(stderr, "[dbg-dispatch] NVFP4 mm ne00=%lld ne01=%lld ne11=%lld tinv=%d few=%d mmvq=%d mmq=%d prec_src1=%d\n",
+                (long long) ne00, (long long) ne01, (long long) ne11, (int) tinv_mm, (int) use_mmq_few,
+                (int) ggml_cuda_should_use_mmvq(src0->type, cc, ne11),
+                (int) ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/0),
+                (int) ggml_prec_get_src(dst, 1));
+    }
+
     if (!use_mmq_few && ggml_cuda_should_use_mmvf(src0, src1->type, dst->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, ne12*ne13)) {
         // The custom vector kernel can be used over batched cuBLAS GEMM.
         // But this is only faster for GPUs without tensor cores or with a thin src0 matrix (particularly KQV in attention)
