@@ -276,3 +276,17 @@ static __device__ void no_device_code(
 #else
 #define NO_DEVICE_CODE //GGML_ABORT("NO_DEVICE_CODE not valid in host code.")
 #endif // __CUDA_ARCH__
+
+// [KEELSON S-73 DEBUG] opt-in trace of standalone src1 quantization, i.e. producers that miss the
+// [TAG_CONVERT_SCRATCH] fused path (GGML_CUDA_DEBUG_Q81=1). Default off, no behavior change.
+static inline void ggml_cuda_debug_q81_trace(const ggml_tensor * src1, const char * where) {
+    static const bool dbg_q81 = getenv("GGML_CUDA_DEBUG_Q81") != nullptr;
+    if (!dbg_q81) {
+        return;
+    }
+    const ggml_tensor * p = (src1->op == GGML_OP_VIEW || src1->op == GGML_OP_RESHAPE) && src1->view_src ?
+        src1->view_src : src1;
+    fprintf(stderr, "[dbg-q81] %s src1_op=%d prod_op=%d prod_scratch=%d ne10=%lld ne11=%lld nrows=%lld type=%d\n",
+        where, (int) src1->op, (int) p->op, (int) (p->extra != nullptr),
+        (long long) src1->ne[0], (long long) src1->ne[1], (long long) ggml_nrows(src1), (int) src1->type);
+}

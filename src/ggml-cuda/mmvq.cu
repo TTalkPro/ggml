@@ -2172,6 +2172,7 @@ void ggml_cuda_mul_mat_vec_q(
     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
     if (src1_q8_1_d == nullptr) {
+        ggml_cuda_debug_q81_trace(src1, "mmvq");
         src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
         const int64_t s11 = src1->nb[1] / ts_src1;
         const int64_t s12 = src1->nb[2] / ts_src1;

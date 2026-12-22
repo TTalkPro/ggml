@@ -1592,6 +1592,7 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
             (src0->type == GGML_TYPE_NVFP4 ? 2 : 0);
         src1_q8_1_d = ggml_cuda_convert_lookup_mmq_few(ctx, src1, convert_layout);
         if (src1_q8_1_d == nullptr) {
+            ggml_cuda_debug_q81_trace(src1, "mmq-few");
             src1_q.alloc(int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_Q8_1_INT4);
             quantize_mmq_few_q8_1_cuda(src1->data, src1->type, src1_q.get(), mmq_few_ds_layout(src0->type), src0->type == GGML_TYPE_NVFP4,
                 ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
