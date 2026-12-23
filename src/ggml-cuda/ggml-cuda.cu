@@ -3445,6 +3445,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 #else
     const bool use_cuda_graph = false;
+    const void * graph_key = nullptr;
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
 #endif
