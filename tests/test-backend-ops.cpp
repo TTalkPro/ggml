@@ -16048,6 +16048,18 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // For issue 27873
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XXS, GGML_TYPE_F32, 1, 1, false, 1, 8192, 4096));
 
+    // Keelson S-77 T8: the DeepSeek-V4.1-Flash UD-IQ1_M expert types (IQ1_S / IQ2_S / IQ2_XS / IQ2_XXS) on MUL_MAT_ID
+    // at the real gate/up (m = 2304, k = 5120) and down (m = 5120, k = 2304) shapes, with and without skipped slots.
+    for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS}) {
+        for (std::pair<int64_t, int64_t> mk : {std::make_pair<int64_t, int64_t>(2304, 5120), std::make_pair<int64_t, int64_t>(5120, 2304)}) {
+            for (int64_t n : {1, 8, 32}) {
+                for (bool skip : {false, true}) {
+                    test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, n == 1 ? 1 : 4, false, mk.first, n, mk.second, 0, false, skip));
+                }
+            }
+        }
+    }
+
     for (int k : {1, 63, 65}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, k));
     }
@@ -18327,6 +18339,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 128, 8, false, 768, 64, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 64, 2048));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F8_E4M3, GGML_TYPE_F32, 128, 8, false, 768, 512, 2048));
+    // Keelson S-77 T8: DeepSeek-V4.1-Flash UD-IQ1_M decode step, one token over top-6 experts (32 experts resident; the cost depends on the 6 hit, not on the table size),
+    // gate/up (m = 2304, k = 5120) and down (m = 5120, k = 2304), for the four expert types in the pack.
+    for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS}) {
+        for (std::pair<int64_t, int64_t> mk : {std::make_pair<int64_t, int64_t>(2304, 5120), std::make_pair<int64_t, int64_t>(5120, 2304)}) {
+            for (int64_t n : {6, 32}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 32, 6, false, mk.first, n, mk.second));
+            }
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
 
