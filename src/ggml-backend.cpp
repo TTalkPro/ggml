@@ -1919,6 +1919,22 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
         }
+        // a view of a row-lookup result (reshape / permute / transpose / cont-free slice of the get_rows output) was
+        //   already assigned in pass 4 to the backend the get_rows node had *before* this pass moved it to the host.
+        //   A view is a pointer into its view_src's buffer, so it has to follow: left on the compute backend the
+        //   scheduler sees "same backend as the consumer, no copy needed" and the consumer reads host memory from the
+        //   GPU (keelson S-77 T7b: DSpark on CUDA, GGML_OP_REPEAT of the reshaped embedding => illegal address).
+        //   view_src of a view of a view is the base tensor, so one pass over the graph is enough.
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * node = graph->nodes[i];
+            if (!ggml_is_view_op(node->op) || node->view_src == NULL) {
+                continue;
+            }
+            if (tensor_backend_id(node->view_src) == host_backend_id && tensor_backend_id(node) != host_backend_id) {
+                tensor_backend_id(node) = host_backend_id;
+                SET_CAUSE(node, "4b.view");
+            }
+        }
     }
 
     // pass 5: split graph, find tensors that need to be copied
