@@ -1860,12 +1860,16 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
-    // S-77 T8 (keelson): 专家矩阵留在主机上(映射的权重,靠缺页从盘上读)时按专家分线程 —— 一个线程把一个专家的全部行
-    //   顺序读完(专家内 blck_0/blck_1 的 16 行块本来就是顺序的),每线程一条顺序流;缺省的按行切块会让 nth 路线程在
-    //   同一个专家上交错随机寻道(HDD 上 14 路同时缺页,每路几十 KB 就跳走)。合算的 tiled 路是全队协作(共享 chunk 计数 +
-    //   barrier),不能在按专家分线程的循环里调,这条分支直接不用它。
+    // S-77 T8 (keelson): 专家矩阵留在主机上(映射的权重)时全队协作、按专家顺序过 —— 第 cur_a 个专家的行按线程切成
+    //   连续段(每线程一条顺序流,专家内 blck_0/blck_1 的 16 行块本来就是顺序的),算完 barrier 再过下一个专家。
+    //   decode 每层只命中 ~6 个专家,按专家分线程会让 nth 路线程只有 ~6 个在算;行切段喂满全队。
+    //   合算的 tiled 路自带自己的协作(共享 chunk + barrier),和这里的 barrier 混不来,这条分支不启用它。
     if (ggml_backend_buffer_is_host(src0->buffer)) {
-        for (int cur_a = ith; cur_a < n_as; cur_a += nth) {
+        const int64_t rows_per_thread = (ne01 + nth - 1) / nth;
+        const int64_t ir0_begin = ith * rows_per_thread;
+        const int64_t ir0_finish = MIN(ir0_begin + rows_per_thread, ne01);
+        const bool has_rows = ir0_begin < ir0_finish;
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
             if (cne1 == 0) {
                 continue;
@@ -1873,10 +1877,13 @@ static void ggml_compute_forward_mul_mat_id(
             const char * src0_cur = (const char *) src0->data + cur_a * nb02;
             const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
             const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-            ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
-                0, ne01, 0, cne1,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata);
+            if (has_rows) {
+                ggml_compute_forward_mul_mat_id_one_chunk(
+                    dst, src0, src1, ids, cur_a,
+                    ir0_begin, ir0_finish, 0, cne1,
+                    src0_cur, matrix_rows, row_size, src1_cont, wdata);
+            }
+            ggml_barrier(params->threadpool);
         }
         ggml_compute_forward_mul_mat_id_scale(params, dst);
         return;
