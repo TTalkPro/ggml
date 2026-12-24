@@ -147,6 +147,15 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
 
+    // S-77 T8 第十一刀(keelson):主机专家的基址回调(进程级,仅对 src0 在主机缓冲上的 mul_mat_id 生效)。
+    //   prepare:每次算子由线程 0 在 barrier 之前调一次,row_counts[0..n_experts) 是每个专家命中的行数
+    //            (> 0 = 这次要用)。上层借此给未命中的专家发起读;必须很快返回。
+    //   base:    返回专家 `expert` 这一份权重的基址,NULL ⇒ 缺省(src0->data + expert*nb[2])。
+    //            返回的地址必须在本次算子结束前一直有效。prepare 可为 NULL。
+    typedef const void * (*ggml_cpu_expert_base_fn)(const struct ggml_tensor * src0, int64_t expert, void * userdata);
+    typedef void (*ggml_cpu_expert_prepare_fn)(const struct ggml_tensor * src0, const int64_t * row_counts, int64_t n_experts, void * userdata);
+    GGML_BACKEND_API void ggml_cpu_set_expert_hooks(ggml_cpu_expert_prepare_fn prepare, ggml_cpu_expert_base_fn base, void * userdata);
+
 #ifdef __cplusplus
 }
 #endif

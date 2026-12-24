@@ -1730,6 +1730,49 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+// S-77 T8 第十一刀(keelson):主机专家的基址回调。专家权重留在主机的映射上时(mul_mat_id 走 CPU),
+//   每个专家的基址原来是定死的 src0->data + expert*nb02 —— 即一定从页缓存映射里读。
+//   模型比 RAM 大时(DS41 UD-IQ1_M:123 GiB 专家 + 103 GiB Engram,91 GiB 机器)页缓存颠簸,
+//   decode 114 ms ↔ 700 ms/步漂移。这里留一个进程级的口子,让上层把热专家放进匿名内存常驻、
+//   未命中的绕开页缓存直读:回调给出基址(NULL ⇒ 照旧走映射)。
+//   prepare:每次 mul_mat_id 由线程 0 在 barrier 之前调一次,给出这次命中了哪些专家(row_counts)
+//   —— 上层借此给未命中的专家并发发起读,计算线程走到那个专家时读多半已经到了。
+//   两个回调都必须很快返回(prepare 里不许等读完成);base 必须返回在本次算子结束前一直有效的地址。
+typedef const void * (*ggml_cpu_expert_base_fn)(const struct ggml_tensor * src0, int64_t expert, void * userdata);
+typedef void (*ggml_cpu_expert_prepare_fn)(const struct ggml_tensor * src0, const int64_t * row_counts, int64_t n_experts, void * userdata);
+
+static _Atomic(ggml_cpu_expert_base_fn)    g_expert_base_fn;
+static _Atomic(void *)                     g_expert_userdata;
+static _Atomic(ggml_cpu_expert_prepare_fn) g_expert_prepare_fn;
+
+void ggml_cpu_set_expert_hooks(ggml_cpu_expert_prepare_fn prepare, ggml_cpu_expert_base_fn base, void * userdata) {
+    // clear prepare first so a concurrent mul_mat_id never sees the new prepare with the old userdata
+    atomic_store(&g_expert_prepare_fn, NULL);
+    atomic_store(&g_expert_userdata, userdata);
+    atomic_store(&g_expert_base_fn, base);
+    atomic_store(&g_expert_prepare_fn, prepare);
+}
+
+static inline bool ggml_cpu_expert_hooks_set(void) {
+    return atomic_load_explicit(&g_expert_base_fn, memory_order_relaxed) != NULL;
+}
+
+static inline void ggml_cpu_expert_prepare(const struct ggml_tensor * src0, const int64_t * row_counts, int64_t n_as) {
+    const ggml_cpu_expert_prepare_fn fn = atomic_load_explicit(&g_expert_prepare_fn, memory_order_relaxed);
+    if (fn) {
+        fn(src0, row_counts, n_as, atomic_load_explicit(&g_expert_userdata, memory_order_relaxed));
+    }
+}
+
+static inline const char * ggml_cpu_expert_base(const struct ggml_tensor * src0, int64_t expert) {
+    const ggml_cpu_expert_base_fn fn = atomic_load_explicit(&g_expert_base_fn, memory_order_relaxed);
+    if (fn) {
+        const void * p = fn(src0, expert, atomic_load_explicit(&g_expert_userdata, memory_order_relaxed));
+        if (p) return (const char *) p;
+    }
+    return (const char *) src0->data + expert*src0->nb[2];
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1850,6 +1893,10 @@ static void ggml_compute_forward_mul_mat_id(
                 matrix_row_counts[i02] += 1;
             }
         }
+
+        if (ggml_cpu_expert_hooks_set() && ggml_backend_buffer_is_host(src0->buffer)) {
+            ggml_cpu_expert_prepare(src0, matrix_row_counts, n_as);
+        }
     }
 
     // reset current_chunk
@@ -1882,12 +1929,12 @@ static void ggml_compute_forward_mul_mat_id(
             if (cne1 == 0) {
                 continue;
             }
-            const char * src0_cur = (const char *) src0->data + cur_a * nb02;
             const int64_t e_lo = walked;
             walked += ne01;
             const int64_t r0 = flat_begin > e_lo ? flat_begin - e_lo : 0;
             const int64_t r1 = flat_end < walked ? flat_end - e_lo : ne01;
             if (r1 > r0) {
+                const char * src0_cur = ggml_cpu_expert_base(src0, cur_a);
                 ggml_compute_forward_mul_mat_id_one_chunk(
                     dst, src0, src1, ids, cur_a,
                     r0, r1, 0, cne1,
@@ -1910,7 +1957,7 @@ static void ggml_compute_forward_mul_mat_id(
             continue;
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+        const char * src0_cur = ggml_cpu_expert_base(src0, cur_a);
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
