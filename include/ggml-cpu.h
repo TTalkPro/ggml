@@ -152,9 +152,13 @@ extern "C" {
     //            (> 0 = 这次要用)。上层借此给未命中的专家发起读;必须很快返回。
     //   base:    返回专家 `expert` 这一份权重的基址,NULL ⇒ 缺省(src0->data + expert*nb[2])。
     //            返回的地址必须在本次算子结束前一直有效。prepare 可为 NULL。
+    //   skip:    返回 true ⇒ 这个专家不在这里算(上层在别处算它,例如卡上的常驻池):它的行清零、计数归零,
+    //            主机线程一个字节都不读。prepare 仍按「路由到了」报到它。prepare 之前判,可为 NULL。
     typedef const void * (*ggml_cpu_expert_base_fn)(const struct ggml_tensor * src0, int64_t expert, void * userdata);
     typedef void (*ggml_cpu_expert_prepare_fn)(const struct ggml_tensor * src0, const int64_t * row_counts, int64_t n_experts, void * userdata);
-    GGML_BACKEND_API void ggml_cpu_set_expert_hooks(ggml_cpu_expert_prepare_fn prepare, ggml_cpu_expert_base_fn base, void * userdata);
+    typedef bool (*ggml_cpu_expert_skip_fn)(const struct ggml_tensor * src0, int64_t expert, void * userdata);
+    GGML_BACKEND_API void ggml_cpu_set_expert_hooks(ggml_cpu_expert_prepare_fn prepare, ggml_cpu_expert_base_fn base,
+                                                    ggml_cpu_expert_skip_fn skip, void * userdata);
 
 #ifdef __cplusplus
 }

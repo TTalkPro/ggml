@@ -1740,15 +1740,19 @@ static void ggml_compute_forward_mul_mat_id_scale(
 //   两个回调都必须很快返回(prepare 里不许等读完成);base 必须返回在本次算子结束前一直有效的地址。
 typedef const void * (*ggml_cpu_expert_base_fn)(const struct ggml_tensor * src0, int64_t expert, void * userdata);
 typedef void (*ggml_cpu_expert_prepare_fn)(const struct ggml_tensor * src0, const int64_t * row_counts, int64_t n_experts, void * userdata);
+typedef bool (*ggml_cpu_expert_skip_fn)(const struct ggml_tensor * src0, int64_t expert, void * userdata);
 
 static _Atomic(ggml_cpu_expert_base_fn)    g_expert_base_fn;
 static _Atomic(void *)                     g_expert_userdata;
 static _Atomic(ggml_cpu_expert_prepare_fn) g_expert_prepare_fn;
+static _Atomic(ggml_cpu_expert_skip_fn)    g_expert_skip_fn;
 
-void ggml_cpu_set_expert_hooks(ggml_cpu_expert_prepare_fn prepare, ggml_cpu_expert_base_fn base, void * userdata) {
+void ggml_cpu_set_expert_hooks(ggml_cpu_expert_prepare_fn prepare, ggml_cpu_expert_base_fn base,
+                               ggml_cpu_expert_skip_fn skip, void * userdata) {
     // clear prepare first so a concurrent mul_mat_id never sees the new prepare with the old userdata
     atomic_store(&g_expert_prepare_fn, NULL);
     atomic_store(&g_expert_userdata, userdata);
+    atomic_store(&g_expert_skip_fn, skip);
     atomic_store(&g_expert_base_fn, base);
     atomic_store(&g_expert_prepare_fn, prepare);
 }
@@ -1771,6 +1775,11 @@ static inline const char * ggml_cpu_expert_base(const struct ggml_tensor * src0,
         if (p) return (const char *) p;
     }
     return (const char *) src0->data + expert*src0->nb[2];
+}
+
+static inline bool ggml_cpu_expert_skip(const struct ggml_tensor * src0, int64_t expert) {
+    const ggml_cpu_expert_skip_fn fn = atomic_load_explicit(&g_expert_skip_fn, memory_order_relaxed);
+    return fn && fn(src0, expert, atomic_load_explicit(&g_expert_userdata, memory_order_relaxed));
 }
 
 static void ggml_compute_forward_mul_mat_id(
@@ -1895,7 +1904,18 @@ static void ggml_compute_forward_mul_mat_id(
         }
 
         if (ggml_cpu_expert_hooks_set() && ggml_backend_buffer_is_host(src0->buffer)) {
+            // 先报到全部路由到的(prepare 记热度),再把「在别处算」的专家剔掉:它的行清零、计数归零,
+            //   后面的摊平分支 / 通用分支见到的就是「这个专家这次没被用到」。
             ggml_cpu_expert_prepare(src0, matrix_row_counts, n_as);
+            for (int64_t i02 = 0; i02 < n_as; ++i02) {
+                if (matrix_row_counts[i02] > 0 && ggml_cpu_expert_skip(src0, i02)) {
+                    for (int64_t j = 0; j < matrix_row_counts[i02]; ++j) {
+                        const struct mmid_row_mapping row = MMID_MATRIX_ROW(i02, j);
+                        memset((char *) dst->data + row.i1*nb1 + row.i2*nb2, 0, ne0*nb0);
+                    }
+                    matrix_row_counts[i02] = 0;
+                }
+            }
         }
     }
 
