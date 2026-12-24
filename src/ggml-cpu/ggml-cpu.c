@@ -1944,15 +1944,43 @@ static void ggml_compute_forward_mul_mat_id(
         const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
         int64_t walked = 0;
+        // keelson S-77 T8 第十二刀:各线程从不同的专家起步。所有线程按同一顺序遍历时,它们在同一时刻挤在同一个专家上;
+        //   这个专家的权重不在内存、要现读(专家留在主机 / 盘上的那种部署)⇒ 一个线程读、其余 15 个原地等,一步里十几次读排成
+        //   一条串行线(2026-12-24 实测:每步 15 次 × 3–6 ms,占步时一半以上)。轮转起始位置后线程散在各个专家上,读自然并行。
+        //   行的归属不变(每个线程还是摊平区间里那几行),每个专家的目标行只由固定的一组线程写 ⇒ 顺序无关。
+        int used_a[128];
+        int64_t used_lo[128];
+        int n_used = 0;
+        bool rot = true;
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            if (matrix_row_counts[cur_a] <= 0) {
+                continue;
+            }
+            if (n_used == 128) {  // 用到的专家太多(预填充整层):表装不下 ⇒ 不轮转,照原样顺序走
+                rot = false;
+                break;
+            }
+            used_a[n_used] = cur_a;
+            used_lo[n_used] = walked;
+            n_used++;
+            walked += ne01;
+        }
+        const int n_iter = rot ? n_used : n_as;
+        const int rot0 = rot ? (int) (((int64_t) ith * n_used) / nth) : 0;
+        walked = 0;
+        for (int it = 0; it < n_iter; ++it) {
+            const int k = it + rot0;
+            const int cur_a = rot ? used_a[k >= n_used ? k - n_used : k] : it;
             const int64_t cne1 = matrix_row_counts[cur_a];
             if (cne1 == 0) {
                 continue;
             }
-            const int64_t e_lo = walked;
-            walked += ne01;
+            const int64_t e_lo = rot ? used_lo[k >= n_used ? k - n_used : k] : walked;
+            if (!rot) {
+                walked += ne01;
+            }
             const int64_t r0 = flat_begin > e_lo ? flat_begin - e_lo : 0;
-            const int64_t r1 = flat_end < walked ? flat_end - e_lo : ne01;
+            const int64_t r1 = flat_end < e_lo + ne01 ? flat_end - e_lo : ne01;
             if (r1 > r0) {
                 const char * src0_cur = ggml_cpu_expert_base(src0, cur_a);
                 ggml_compute_forward_mul_mat_id_one_chunk(
