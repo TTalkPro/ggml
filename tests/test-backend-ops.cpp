@@ -7454,10 +7454,11 @@ struct test_mul_mat_prec_src1_bf16 : public test_mul_mat {
 
 // GGML_PREC_F32 on F16 x F16 -> F16: F32 accumulation without an F32 GEMM on the operand values (which are F16 anyway)
 struct test_mul_mat_f16_acc_f32 : public test_mul_mat {
-    test_mul_mat_f16_acc_f32(int64_t m = 64, int64_t n = 32, int64_t k = 256,
+    test_mul_mat_f16_acc_f32(ggml_type type = GGML_TYPE_F16, int64_t m = 64, int64_t n = 32, int64_t k = 256,
             std::array<int64_t, 2> bs = {1, 1},
             std::array<int64_t, 2> nr = {1, 1})
-        : test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F16, m, n, k, bs, nr) {}
+        : test_mul_mat(type, type, m, n, k, bs, nr), type(type) {}
+    ggml_type type;
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
         ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
@@ -7469,7 +7470,7 @@ struct test_mul_mat_f16_acc_f32 : public test_mul_mat {
     }
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
-        return "MUL_MAT_F16_ACC_F32";
+        return std::string("MUL_MAT_") + ggml_type_name(type) + "_ACC_F32";
     }
 };
 
@@ -15333,13 +15334,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_prec_src1_f32(type_a,  64,  32, 256, {2, 3}, {2, 1}));
     }
 
-    // GGML_PREC_F32 on F16 x F16 -> F16: the CUDA GEMM keeps the F16 operands and accumulates in F32 on the tensor cores
-    // (keelson S-78: the F32 detour ran cublasSgemm on the CUDA cores, 23 vs ~50 TFLOPS on a 5060 Ti)
-    for (std::array<int64_t, 2> bs : {std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{2, 3}}) {
-        test_cases.emplace_back(new test_mul_mat_f16_acc_f32( 64,   1, 256, bs));
-        test_cases.emplace_back(new test_mul_mat_f16_acc_f32( 64,  32, 256, bs));
-        test_cases.emplace_back(new test_mul_mat_f16_acc_f32(128, 512, 512, bs));
-        test_cases.emplace_back(new test_mul_mat_f16_acc_f32(6157, 5376, 14336, bs));
+    // GGML_PREC_F32 on F16 x F16 -> F16 (and BF16 x BF16 -> BF16): the CUDA GEMM keeps the operands and accumulates in
+    // F32 on the tensor cores (keelson S-78: the F32 detour ran cublasSgemm on the CUDA cores, 23 vs ~50 TFLOPS on a 5060 Ti)
+    for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (std::array<int64_t, 2> bs : {std::array<int64_t, 2>{1, 1}, std::array<int64_t, 2>{2, 3}}) {
+            test_cases.emplace_back(new test_mul_mat_f16_acc_f32(type,  64,   1, 256, bs));
+            test_cases.emplace_back(new test_mul_mat_f16_acc_f32(type,  64,  32, 256, bs));
+            test_cases.emplace_back(new test_mul_mat_f16_acc_f32(type, 128, 512, 512, bs));
+            test_cases.emplace_back(new test_mul_mat_f16_acc_f32(type, 6157, 5376, 14336, bs));
+        }
     }
 
     // src0 range: an F32 src0 must not be downcast to F16 when src1 requests BF16

@@ -96,8 +96,8 @@ static ggml_type ggml_cuda_cublas_preferred_type(const ggml_type compute_type, c
 }
 
 // returns true if the GEMM applied the weight scale of dst
-// acc_f32: F16 GEMM (F16 operands, F16 or F32 out) that accumulates in F32 on the tensor cores, i.e. the cuBLAS
-// default of an FP16 torch.nn.Linear. The caller uses it to honour GGML_PREC_F32 for F16 x F16 without the F32 detour:
+// acc_f32: GEMM in F16 or BF16 operands (same-type or F32 out) that accumulates in F32 on the tensor cores, i.e. the
+// cuBLAS default of an FP16 / BF16 torch.nn.Linear. The caller uses it to honour GGML_PREC_F32 for these operands without the F32 detour:
 // converting both operands to F32 and running cublasSgemm lands on the CUDA cores (23 TFLOPS on a 5060 Ti vs ~50 for
 // F16 in / F32 accumulate, measured with cublasGemmEx on the H3 video DiT shapes, keelson S-78).
 template<ggml_type compute_type>
@@ -202,15 +202,19 @@ static bool ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const void * alpha = traits::get_alpha();
     const void * beta = traits::get_beta();
 
-    // F16 operands with F32 accumulation: the scalars of a CUBLAS_COMPUTE_32F GEMM are floats (not the F16 traits' half).
+    // F16 operands with F32 accumulation: the scalars of a CUBLAS_COMPUTE_32F GEMM are floats (not the F16 traits' half;
+    // the BF16 traits already carry floats).
     static const float alpha_f32 = 1.0f;
     static const float beta_f32  = 0.0f;
     if (acc_f32) {
-        GGML_ASSERT(compute_type == GGML_TYPE_F16 && (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32));
+        GGML_ASSERT((compute_type == GGML_TYPE_F16 || compute_type == GGML_TYPE_BF16) &&
+                    (dst->type == compute_type || dst->type == GGML_TYPE_F32));
         cu_compute_type = CUBLAS_COMPUTE_32F;
-        cu_data_type    = dst->type == GGML_TYPE_F32 ? CUDA_R_32F : CUDA_R_16F;
-        alpha = &alpha_f32;
-        beta  = &beta_f32;
+        cu_data_type    = dst->type == GGML_TYPE_F32 ? CUDA_R_32F : traits::data_type;
+        if (compute_type == GGML_TYPE_F16) {
+            alpha = &alpha_f32;
+            beta  = &beta_f32;
+        }
     }
 
     if (dst->type == GGML_TYPE_F32) {
@@ -383,9 +387,12 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         // (see ggml_cuda_mul_mat_cublas_impl). GGML_CUDA_NO_F16_ACC_F32 restores the F32 detour.
         static const bool no_f16_acc_f32 = getenv("GGML_CUDA_NO_F16_ACC_F32") != nullptr;
         // the GEMM writes the dst type directly (F16 or F32 C, same tensor core rate)
-        acc_f32 = !no_f16_acc_f32 && compute_type == GGML_TYPE_F16 && src0->type == GGML_TYPE_F16 &&
-            src1->type == GGML_TYPE_F16 && (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32) &&
-            fast_fp16_hardware_available(cc);
+        // BF16 as well: its tensor core GEMM always accumulates in F32, the F32 detour only costs the conversions
+        const bool half_types = (compute_type == GGML_TYPE_F16 && src0->type == GGML_TYPE_F16 &&
+                                     src1->type == GGML_TYPE_F16 && fast_fp16_hardware_available(cc)) ||
+                                (compute_type == GGML_TYPE_BF16 && src0->type == GGML_TYPE_BF16 &&
+                                     src1->type == GGML_TYPE_BF16 && fast_bf16_hardware_available(cc));
+        acc_f32 = !no_f16_acc_f32 && half_types && (dst->type == compute_type || dst->type == GGML_TYPE_F32);
         if (!acc_f32) {
             compute_type = GGML_TYPE_F32;
         }
@@ -460,7 +467,7 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         case GGML_TYPE_F32:
             return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F32>(ctx, src0, src1, dst);
         case GGML_TYPE_BF16:
-            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
+            return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst, acc_f32);
         case GGML_TYPE_F16:
             return ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst, acc_f32);
         default:
