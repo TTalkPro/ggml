@@ -18348,6 +18348,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
     }
+    // Keelson S-77 T8-6: DS41 prefill ceiling, same pack — a 512-token ubatch routes through ~all 384 experts,
+    // so the per-ubatch cost is ~2 x this table's full tensors (gate+up / down) per layer.
+    for (ggml_type type_a : {GGML_TYPE_IQ1_S, GGML_TYPE_IQ2_S, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_XXS}) {
+        for (std::pair<int64_t, int64_t> mk : {std::make_pair<int64_t, int64_t>(2304, 5120), std::make_pair<int64_t, int64_t>(5120, 2304)}) {
+            for (int64_t n : {512, 2048}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 384, 6, false, mk.first, n, mk.second));
+            }
+        }
+    }
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 64, 2048, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 768, 512, 2048, {1, 1}, {1, 1}));
 
