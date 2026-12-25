@@ -7,6 +7,7 @@
 #endif
 
 #include <cstring>
+#include <atomic>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -16,6 +17,12 @@
 #include <vector>
 
 namespace {
+
+// spirv-opt (shaderc's performance optimization level) is the bulk of the shader compile time.
+// llama.cpp f157f86 turns it off on the NVIDIA proprietary driver (barely faster there, and half
+// the shaderc time); on this fork's shaders it is the other way round (see the caller), so the
+// default stays on and GGML_VK_SPIRV_OPT=0/1 is only an experiment switch.
+std::atomic<bool> g_spirv_opt { true };
 
 class shader_includer : public shaderc::CompileOptions::IncluderInterface {
     struct include_result : shaderc_include_result {
@@ -68,7 +75,8 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
     options.SetTargetEnvironment(shaderc_target_env_vulkan, spv16 ? shaderc_env_version_vulkan_1_3 : shaderc_env_version_vulkan_1_2);
     options.SetTargetSpirv(spv16 ? shaderc_spirv_version_1_6 : shaderc_spirv_version_1_5);
     // spirv-opt workarounds for CM1 (#10734), BF16 (#15344), RoPE (#16860), and SPV_VALVE_mixed_float_dot_product.
-    if (name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
+    if (g_spirv_opt.load(std::memory_order_relaxed) &&
+        name.find("_cm1") == std::string::npos && name.find("bf16") == std::string::npos &&
         name.find("rope") == std::string::npos && name.find("_dot2") == std::string::npos) {
         options.SetOptimizationLevel(shaderc_optimization_level_performance);
     }
@@ -107,6 +115,10 @@ std::vector<uint32_t> compile_variant(size_t size, const char * data, std::strin
 
 } // namespace
 
+extern "C" GGML_VK_SHADERC_API void ggml_vk_set_spirv_opt(int enabled) {
+    g_spirv_opt.store(enabled != 0, std::memory_order_relaxed);
+}
+
 const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t * word_count, const char ** error) {
     // Specializations and devices can share the original module. Device-specific SPIR-V edits use a copy.
     struct entry {
@@ -116,7 +128,9 @@ const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t *
     };
     static std::mutex mutex;
     static std::unordered_map<std::string, entry> cache;
-    std::string key(data, size);
+    // The optimized and the unoptimized SPIR-V must not share a cache entry.
+    std::string key = g_spirv_opt.load(std::memory_order_relaxed) ? "opt:" : "raw:";
+    key.append(data, size);
     entry * shader;
     {
         std::lock_guard<std::mutex> guard(mutex);
