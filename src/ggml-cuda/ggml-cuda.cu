@@ -3995,6 +3995,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 if (src0_type == GGML_TYPE_F8_E4M3 && src1_type == GGML_TYPE_F32) {
                     return true;
                 }
+                if (src0_type == GGML_TYPE_F8_E4M3 && src1_type == GGML_TYPE_BF16) {
+                    return true;
+                }
                 if (src0_type == GGML_TYPE_NVFP4 &&
                     (src1_type == GGML_TYPE_F32 || src1_type == GGML_TYPE_F16) &&
                     ggml_is_contiguous(op->src[0]) && ggml_is_contiguous(op->src[1])) {
