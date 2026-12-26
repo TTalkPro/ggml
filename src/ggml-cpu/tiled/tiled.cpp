@@ -591,6 +591,23 @@ static bool ggml_tiled_matmul_forced(void) {
     return forced;
 }
 
+// GGML_CPU_TILED_MM_MIN_ROWS: 行数门槛(缺省 8 = 上游口径)。
+//   S-77:DeepSeek-V4.1 的投机验证窗只有 2..8 行,绝大多数 < 8 ⇒ 窗级 GEMM 从来没被走到,
+//   专家算子退回逐 token 拼法(每个 token 各读一遍专家权重)。这个旋钮让门槛可调,
+//   便于按目标模型的窗形状选点(实测见 tasks/S-77.md 刀 ⑳)。
+static int64_t ggml_tiled_min_rows(void) {
+    static int64_t rows = 8;
+    static std::once_flag flag;
+    std::call_once(flag, []() {
+        const char * env = getenv("GGML_CPU_TILED_MM_MIN_ROWS");
+        if (env) {
+            const int64_t v = atoll(env);
+            if (v >= 1) rows = v;
+        }
+    });
+    return rows;
+}
+
 // hard constraints shared by the MUL_MAT and MUL_MAT_ID entries; the src0 type gate is the
 // entries' type switch
 
@@ -1205,7 +1222,7 @@ static bool ggml_tiled_matmul_type_dispatch(const struct ggml_compute_params * p
 
 static bool ggml_tiled_min_batch(int64_t rows) {
     //  Profitable at rows >= 8, take even when unprofitable if we're forced
-    return rows >= 8 || ggml_tiled_matmul_forced();
+    return rows >= ggml_tiled_min_rows() || ggml_tiled_matmul_forced();
 }
 
 // tiled K-quant matmul; returns true if the op was computed here,
