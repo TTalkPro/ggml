@@ -5293,6 +5293,15 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->vendor_id = device->properties.vendorID;
         device->driver_id = driver_props.driverID;
 
+        // spirv-opt (shaderc 的 performance 优化) 是 shader 编译的大头。llama.cpp f157f86 在 NVIDIA 上默认关掉它
+        // （他们量下来几乎不提速、还省一半 shaderc 时间）。⚠️ 我们这套 shader 上正好相反：RTX 4060 Laptop +
+        // Qwen3.5-9B Q4_K_M 实测，关掉 ⇒ 11.2 tok/s，开着 ⇒ 21.0 tok/s（K 循环不展开）。⇒ 默认**开着**，
+        // GGML_VK_SPIRV_OPT=0 只是留给实验（要重测上游那条时用）。
+        {
+            const char * spirv_opt_env = getenv("GGML_VK_SPIRV_OPT");
+            ggml_vk_set_spirv_opt(spirv_opt_env == nullptr || spirv_opt_env[0] == '1' ? 1 : 0);
+        }
+
         device->external_memory_host = device->external_memory_host && ggml_vk_external_memory_host_usable(device->driver_id);
 
         // Implementing the async backend interfaces seems broken on older Intel HW,

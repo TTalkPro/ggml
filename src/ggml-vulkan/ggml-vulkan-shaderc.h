@@ -22,3 +22,9 @@ const char * ggml_vk_embedded_shader_source(const char * name, size_t * size);
 
 // Compiles a shader variant from its recipe on first use and returns its SPIR-V. On failure it returns nullptr and sets *error.
 extern "C" GGML_VK_SHADERC_API const uint32_t * ggml_vk_compile_shader(size_t size, const char * data, size_t * word_count, const char ** error);
+
+// Turns the spirv-opt (shaderc optimization) passes on or off.
+// spirv-opt takes most of the shader compile time; llama.cpp f157f86 skips it on the NVIDIA driver,
+// this fork measured the opposite and keeps it on (GGML_VK_SPIRV_OPT=0 to experiment).
+// Must be set before the first shader is compiled; default is on.
+extern "C" GGML_VK_SHADERC_API void ggml_vk_set_spirv_opt(int enabled);

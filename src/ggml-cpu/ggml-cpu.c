@@ -1742,44 +1742,65 @@ typedef const void * (*ggml_cpu_expert_base_fn)(const struct ggml_tensor * src0,
 typedef void (*ggml_cpu_expert_prepare_fn)(const struct ggml_tensor * src0, const int64_t * row_counts, int64_t n_experts, void * userdata);
 typedef bool (*ggml_cpu_expert_skip_fn)(const struct ggml_tensor * src0, int64_t expert, void * userdata);
 
+#if defined(_MSC_VER) && !defined(__clang__)
+// MSVC 的 C 模式没有 C11 的 _Atomic / <stdatomic.h>（本文件顶部的 MSVC 分支只自造了
+//   atomic_int 的那套），而这四个钩子都要能并发读写 ⇒ 用 Interlocked 的指针槽存。
+//   函数指针与 void* 之间的转换在 MSVC 上成立（这也只是本机调试用的路径）。
+typedef void * ggml_expert_slot;
+static void ggml_expert_slot_store(ggml_expert_slot * slot, void * val) {
+    InterlockedExchangePointer((PVOID volatile *) slot, (PVOID) val);
+}
+static void * ggml_expert_slot_load(ggml_expert_slot * slot) {
+    return InterlockedCompareExchangePointer((PVOID volatile *) slot, NULL, NULL);
+}
+static ggml_expert_slot g_expert_base_fn;
+static ggml_expert_slot g_expert_userdata;
+static ggml_expert_slot g_expert_prepare_fn;
+static ggml_expert_slot g_expert_skip_fn;
+#define GGML_EXPERT_STORE(slot, val) ggml_expert_slot_store(&(slot), (void *) (val))
+#define GGML_EXPERT_LOAD(slot)       ggml_expert_slot_load(&(slot))
+#else
 static _Atomic(ggml_cpu_expert_base_fn)    g_expert_base_fn;
 static _Atomic(void *)                     g_expert_userdata;
 static _Atomic(ggml_cpu_expert_prepare_fn) g_expert_prepare_fn;
 static _Atomic(ggml_cpu_expert_skip_fn)    g_expert_skip_fn;
+#define GGML_EXPERT_STORE(slot, val) atomic_store(&(slot), (val))
+#define GGML_EXPERT_LOAD(slot)       atomic_load_explicit(&(slot), memory_order_relaxed)
+#endif
 
 void ggml_cpu_set_expert_hooks(ggml_cpu_expert_prepare_fn prepare, ggml_cpu_expert_base_fn base,
                                ggml_cpu_expert_skip_fn skip, void * userdata) {
     // clear prepare first so a concurrent mul_mat_id never sees the new prepare with the old userdata
-    atomic_store(&g_expert_prepare_fn, NULL);
-    atomic_store(&g_expert_userdata, userdata);
-    atomic_store(&g_expert_skip_fn, skip);
-    atomic_store(&g_expert_base_fn, base);
-    atomic_store(&g_expert_prepare_fn, prepare);
+    GGML_EXPERT_STORE(g_expert_prepare_fn, NULL);
+    GGML_EXPERT_STORE(g_expert_userdata, userdata);
+    GGML_EXPERT_STORE(g_expert_skip_fn, skip);
+    GGML_EXPERT_STORE(g_expert_base_fn, base);
+    GGML_EXPERT_STORE(g_expert_prepare_fn, prepare);
 }
 
 static inline bool ggml_cpu_expert_hooks_set(void) {
-    return atomic_load_explicit(&g_expert_base_fn, memory_order_relaxed) != NULL;
+    return GGML_EXPERT_LOAD(g_expert_base_fn) != NULL;
 }
 
 static inline void ggml_cpu_expert_prepare(const struct ggml_tensor * src0, const int64_t * row_counts, int64_t n_as) {
-    const ggml_cpu_expert_prepare_fn fn = atomic_load_explicit(&g_expert_prepare_fn, memory_order_relaxed);
+    const ggml_cpu_expert_prepare_fn fn = (ggml_cpu_expert_prepare_fn) GGML_EXPERT_LOAD(g_expert_prepare_fn);
     if (fn) {
-        fn(src0, row_counts, n_as, atomic_load_explicit(&g_expert_userdata, memory_order_relaxed));
+        fn(src0, row_counts, n_as, GGML_EXPERT_LOAD(g_expert_userdata));
     }
 }
 
 static inline const char * ggml_cpu_expert_base(const struct ggml_tensor * src0, int64_t expert) {
-    const ggml_cpu_expert_base_fn fn = atomic_load_explicit(&g_expert_base_fn, memory_order_relaxed);
+    const ggml_cpu_expert_base_fn fn = (ggml_cpu_expert_base_fn) GGML_EXPERT_LOAD(g_expert_base_fn);
     if (fn) {
-        const void * p = fn(src0, expert, atomic_load_explicit(&g_expert_userdata, memory_order_relaxed));
+        const void * p = fn(src0, expert, GGML_EXPERT_LOAD(g_expert_userdata));
         if (p) return (const char *) p;
     }
     return (const char *) src0->data + expert*src0->nb[2];
 }
 
 static inline bool ggml_cpu_expert_skip(const struct ggml_tensor * src0, int64_t expert) {
-    const ggml_cpu_expert_skip_fn fn = atomic_load_explicit(&g_expert_skip_fn, memory_order_relaxed);
-    return fn && fn(src0, expert, atomic_load_explicit(&g_expert_userdata, memory_order_relaxed));
+    const ggml_cpu_expert_skip_fn fn = (ggml_cpu_expert_skip_fn) GGML_EXPERT_LOAD(g_expert_skip_fn);
+    return fn && fn(src0, expert, GGML_EXPERT_LOAD(g_expert_userdata));
 }
 
 static void ggml_compute_forward_mul_mat_id(
