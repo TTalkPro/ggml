@@ -2857,7 +2857,7 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 //   把 {MUL_MAT_ID, MUL_MAT_ID, GLU} 三连拆开,gate/up 的融合核就再也上不了(激活要读两遍)。
 //   纯 view 节点不改数据 ⇒ 允许融合核跨过去(view 节点本来就不执行,跳过它没有副作用)。
 static bool ggml_cuda_fusion_view_node(const ggml_tensor * node) {
-    return node->op == GGML_OP_VIEW && node->view_src != nullptr &&
+    return (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE) && node->view_src != nullptr &&
         node->src[0] != nullptr && node->src[0]->op == GGML_OP_NONE &&
         ggml_is_contiguous(node);   // 非连续的 view 要真拷 ⇒ 不能跳过
 }
@@ -2941,6 +2941,71 @@ static bool ggml_cuda_can_fuse_mul_mat_glu(const ggml_cgraph * cgraph, int i, in
     }
 
     return true;
+}
+
+// Keelson S-80:HC(hyper connection)的 norm 是 ggml_mul(rms_norm(x), gamma),gamma 是「权重的 view」
+//   (ggml_reshape_2d)⇒ 图里 RMS_NORM 与 MUL 之间夹着一个 view 节点 ⇒ {RMS_NORM, MUL} 的相邻匹配不上
+//   ⇒ norm 与 gamma 的乘法分成两个核(宽残差 8192 元素/token ⇒ 每个 HC 读多搬一趟 64 MB)。
+//   view 是纯改形状 ⇒ 允许融合核跨过去,和上面 gate/up 的处理一个路子。
+//   返回 0 = 没融;返回 N = 这一组占了 N+1 个节点(调用方跳过 N 个)。
+static int ggml_cuda_try_fuse_rms_norm_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
+        return 0;
+    }
+
+    // 找 MUL:中间允许夹着「纯 view」节点(权重的 reshape)
+    constexpr int max_view_nodes = 8;
+    // A/B 开关:GGML_CUDA_FUSE_NO_VIEW=1 ⇒ 只认「相邻」的旧口径(跨 view 融合关掉)
+    static const bool no_view = getenv("GGML_CUDA_FUSE_NO_VIEW") != nullptr;
+    int j = i + 1;
+    int skipped = 0;
+    while (!no_view && j < cgraph->n_nodes && skipped < max_view_nodes && ggml_cuda_fusion_view_node(cgraph->nodes[j])) {
+        j++;
+        skipped++;
+    }
+    if (skipped == 0 || j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_MUL) {
+        // 相邻的情形走原来的老路(还有 {RMS_NORM, MUL, ADD} 的三连)
+        return 0;
+    }
+
+    ggml_tensor * rms_norm = cgraph->nodes[i];
+    ggml_tensor * mul      = cgraph->nodes[j];
+    if (mul->src[0] != rms_norm && mul->src[1] != rms_norm) {
+        ggml_cuda_fuse_miss("rms_norm_mul: mul srcs are not the norm");
+        return 0;
+    }
+
+    const int    idxs[2] = { i, j };
+    const ggml_op ops[2]  = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int    outs[1]  = { j };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 2, ops, outs, 1)) {
+        ggml_cuda_fuse_miss("rms_norm_mul: can_fuse_subgraph");
+        return 0;
+    }
+
+    // 类型 / 步长(和相邻情形的老口径一致)
+    const ggml_type type = rms_norm->type;
+    if ((type != GGML_TYPE_F32 && type != GGML_TYPE_BF16) || rms_norm->src[0]->type != type) {
+        ggml_cuda_fuse_miss("rms_norm_mul: type");
+        return 0;
+    }
+    const ggml_tensor * mul_src = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    if (mul_src->type != GGML_TYPE_F32 || mul->type != type) {
+        ggml_cuda_fuse_miss("rms_norm_mul: mul type");
+        return 0;
+    }
+    if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
+        ggml_cuda_fuse_miss("rms_norm_mul: broadcast");
+        return 0;
+    }
+    if (!ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
+        ggml_cuda_fuse_miss("rms_norm_mul: contiguous rows");
+        return 0;
+    }
+
+    ggml_cuda_op_rms_norm_fused(*cuda_ctx, rms_norm, mul);
+    ggml_cuda_fuse_hit("rms_norm_mul");
+    return j - i;
 }
 
 // try and fuse nodes and return the number of nodes to skip
@@ -3536,6 +3601,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
         ggml_cuda_op_rms_norm_fused_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
         return 2;
+    }
+
+    // Keelson S-80:HC 的 norm 与 gamma 之间夹着 view(权重的 reshape)⇒ 相邻口径匹配不上
+    if (int n = ggml_cuda_try_fuse_rms_norm_mul(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
