@@ -33,6 +33,25 @@
 #include <string>
 #include <unordered_map>
 
+// Keelson S-80:融合为什么没上 —— 逐条原因打一行(每个原因只打一次)。
+//   环境变量 GGML_CUDA_FUSE_DEBUG=2(1 = 只打命中的 fusion 名)。
+static void ggml_cuda_fuse_miss(const char * reason) {
+    static const bool enabled = []() {
+        const char * e = getenv("GGML_CUDA_FUSE_DEBUG");
+        return e && atoi(e) >= 2;
+    }();
+    if (!enabled) {
+        return;
+    }
+    static std::mutex mu;
+    static std::set<std::string> seen;
+    std::lock_guard<std::mutex> lock(mu);
+    if (!seen.insert(reason).second) {
+        return;
+    }
+    fprintf(stderr, "[fusemiss] %s\n", reason);
+}
+
 // the weight scale forms that the fused gate/up/GLU kernels apply: per-tensor or per-expert, NVFP4 (mmvq/mmq) or F8 (mmvf)
 static bool ggml_cuda_mm_weight_scale_fusable(const ggml_tensor * mm) {
     const ggml_tensor * s = ggml_get_src_scale(mm, 0);
@@ -63,6 +82,7 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 
     if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
         if (!ggml_cuda_mm_weight_scale_fusable(ffn_up) || !ggml_cuda_mm_weight_scale_fusable(ffn_gate)) {
+            ggml_cuda_fuse_miss("mul_mat: weight scale not fusable");
             return false;
         }
     }
@@ -72,6 +92,7 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     const ggml_tensor * ffn_gate_out = has_bias ? ffn_gate_bias : ffn_gate;
 
     if (glu->src[0] != ffn_gate_out || glu->src[1] != ffn_up_out) {
+        ggml_cuda_fuse_miss("mul_mat: glu srcs");
         return false;
     }
 
@@ -98,24 +119,29 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
 
     if (ffn_up->src[0]->type != ffn_gate->src[0]->type || !ggml_are_same_shape(ffn_up->src[0], ffn_gate->src[0]) ||
         !ggml_are_same_stride(ffn_up->src[0], ffn_gate->src[0])) {
+        ggml_cuda_fuse_miss("mul_mat: weight shape/stride");
         return false;
     }
 
     if (ffn_up->src[1] != ffn_gate->src[1]) {
+        ggml_cuda_fuse_miss("mul_mat: src1 differs");
         return false;
     }
 
     if (is_mul_mat_id && ffn_up->src[2] != ffn_gate->src[2]) {
+        ggml_cuda_fuse_miss("mul_mat: ids differ");
         return false;
     }
 
     static constexpr std::array<ggml_glu_op, 4> valid_glu_ops = { GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_SWIGLU_OAI, GGML_GLU_OP_SWIGLU_CLAMP };
 
     if (std::find(valid_glu_ops.begin(), valid_glu_ops.end(), ggml_get_glu_op(glu)) == valid_glu_ops.end()) {
+        ggml_cuda_fuse_miss("mul_mat: glu op");
         return false;
     }
 
     if (const bool swapped = ggml_get_op_params_i32(glu, 1); swapped) {
+        ggml_cuda_fuse_miss("mul_mat: glu swapped");
         return false;
     }
 
@@ -258,35 +284,45 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
 
     if ((up->op != GGML_OP_MUL_MAT && up->op != GGML_OP_MUL_MAT_ID) || !ggml_cuda_mmq_fusion_supported(x_up->type) ||
             (y->type != GGML_TYPE_F32 && y->type != GGML_TYPE_BF16)) {
+        ggml_cuda_fuse_miss("mul_mat_q: weight type / src1 type");
         return false;
     }
 
     // The fused kernel is only compiled for weights whose rows fill whole tiles (no fallback).
     if (ggml_cuda_mmq_needs_fallback(x_up->ne[1])) {
+        ggml_cuda_fuse_miss("mul_mat_q: mmq needs fallback");
         return false;
     }
 
     if (!ggml_cuda_should_fuse_mul_mat(up, gate, glu)) {
+        ggml_cuda_fuse_miss("mul_mat_q: should_fuse_mul_mat");
         return false;
     }
 
     // The fused kernel runs both MUL_MATs at one src1 precision, see ggml_cuda_mul_mat_q.
     if (ggml_prec_get_src(up, 1) != ggml_prec_get_src(gate, 1)) {
+        ggml_cuda_fuse_miss("mul_mat_q: src1 precision");
         return false;
     }
 
     // The fused write-back applies SWIGLU_OAI with the default alpha and limit of ggml_cuda_op_swiglu_oai_single.
     if (ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU_OAI && (ggml_get_op_params_f32(glu, 2) != 1.702f || ggml_get_op_params_f32(glu, 3) != 7.0f)) {
+        ggml_cuda_fuse_miss("mul_mat_q: swiglu_oai alpha/limit");
         return false;
     }
 
     // NVIDIA only: the fused write-back relies on the MMA accumulator layout.
-    return turing_mma_available(ggml_cuda_info().devices[device].cc);
+    if (!turing_mma_available(ggml_cuda_info().devices[device].cc)) {
+        ggml_cuda_fuse_miss("mul_mat_q: no turing mma");
+        return false;
+    }
+    return true;
 }
 
 static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
     // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
     if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
+        ggml_cuda_fuse_miss("mul_mat_q: hinted matmul");
         return false;
     }
 
@@ -297,6 +333,7 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     };
     const int device = ggml_cuda_get_device();
     if (!ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, device) || bad_padding_clear(up->src[0]) || bad_padding_clear(gate->src[0])) {
+        ggml_cuda_fuse_miss("mul_mat_q: matches / bad_padding_clear");
         return false;
     }
 
@@ -312,14 +349,20 @@ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_t
     const bool    use_mmvq  = is_id ? ncols <= get_mmvq_mmid_max_batch(x_up->type, cc) : ggml_cuda_should_use_mmvq(x_up->type, cc, ncols);
     // do not fuse the matmuls that few-row MMQ takes in ggml_cuda_mul_mat; for MUL_MAT_ID the fused MMQ keeps the expert gate and up
     if (!is_id && ggml_cuda_should_use_mmq_few(x_up, y, nullptr, up, cc)) {
+        ggml_cuda_fuse_miss("mul_mat_q: mmq_few");
         return false;
     }
     if (use_mmvq || !ggml_cuda_should_use_mmq(x_up->type, cc, ncols, /*n_experts =*/ is_id ? x_up->ne[2] : 0)) {
+        ggml_cuda_fuse_miss("mul_mat_q: mmvq / should_use_mmq");
         return false;
     }
 
     // The fused kernel needs one block per tile (no stream-k split), so only fuse if the tiling is efficient.
-    return ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device);
+    if (!ggml_cuda_mmq_fusion_is_efficient(x_up->type, ggml_prec_get_src(up, 1), x_up->ne[1], ncols, nchannels, device)) {
+        ggml_cuda_fuse_miss("mul_mat_q: fusion tiling not efficient");
+        return false;
+    }
+    return true;
 }
 
 static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
@@ -1492,7 +1535,7 @@ void ggml_cuda_fuse_hit(const char * name) {
     if (!seen.insert(name).second) {
         return;
     }
-    GGML_LOG_INFO("[fuse] %s\n", name);
+    fprintf(stderr, "[fuse] %s\n", name);
 }
 
 bool ggml_cuda_fuse_off(const char * name) {
@@ -2810,6 +2853,96 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// Keelson S-80:池化权重按层切段时,权重是「pool 的 view」⇒ 图里两个 matmul 之间会夹着 view 节点,
+//   把 {MUL_MAT_ID, MUL_MAT_ID, GLU} 三连拆开,gate/up 的融合核就再也上不了(激活要读两遍)。
+//   纯 view 节点不改数据 ⇒ 允许融合核跨过去(view 节点本来就不执行,跳过它没有副作用)。
+static bool ggml_cuda_fusion_view_node(const ggml_tensor * node) {
+    return node->op == GGML_OP_VIEW && node->view_src != nullptr &&
+        node->src[0] != nullptr && node->src[0]->op == GGML_OP_NONE &&
+        ggml_is_contiguous(node);   // 非连续的 view 要真拷 ⇒ 不能跳过
+}
+
+// 找 {MUL_MAT(_ID), MUL_MAT(_ID), GLU} 三连:两个 matmul 之间、以及第二个 matmul 与 GLU 之间
+//   都允许夹着「纯 view」节点。
+static bool ggml_cuda_find_mul_mat_glu_nodes(const ggml_cgraph * cgraph, int i, ggml_op op, int & idx1, int & idx2) {
+    // 只有 matmul 节点才往下找(否则每个节点都扫一遍 ⇒ 建图 O(n²))
+    if (cgraph->nodes[i]->op != op) {
+        return false;
+    }
+
+    // 最多跨过几个 view 节点(池化权重的 view)
+    constexpr int max_view_nodes = 8;
+
+    // A/B 开关:GGML_CUDA_FUSE_NO_VIEW=1 ⇒ 只认「三连相邻」的旧口径(跨 view 融合关掉)
+    static const bool no_view = getenv("GGML_CUDA_FUSE_NO_VIEW") != nullptr;
+
+    int j = i + 1;
+    int skipped = 0;
+    while (!no_view && j < cgraph->n_nodes && skipped < max_view_nodes && ggml_cuda_fusion_view_node(cgraph->nodes[j])) {
+        j++;
+        skipped++;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != op) {
+        return false;
+    }
+
+    int k = j + 1;
+    skipped = 0;
+    while (!no_view && k < cgraph->n_nodes && skipped < max_view_nodes && ggml_cuda_fusion_view_node(cgraph->nodes[k])) {
+        k++;
+        skipped++;
+    }
+    if (k >= cgraph->n_nodes || cgraph->nodes[k]->op != GGML_OP_GLU) {
+        return false;
+    }
+
+    idx1 = j;
+    idx2 = k;
+    return true;
+}
+
+// 三连能不能融:子图检查 + 角色(gate/up 由 GLU 的输入决定)+ 内存区间检查
+static bool ggml_cuda_can_fuse_mul_mat_glu(const ggml_cgraph * cgraph, int i, int idx1, int idx2, ggml_op op,
+                                            ggml_tensor *& gate_out, ggml_tensor *& up_out) {
+    const int    idxs[3] = { i, idx1, idx2 };
+    const ggml_op ops[3]  = { op, op, GGML_OP_GLU };
+    const int    outs[1]  = { idx2 };
+
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, ops, outs, 1)) {
+        ggml_cuda_fuse_miss("mul_mat: can_fuse_subgraph");
+        return false;
+    }
+
+    ggml_tensor * glu = cgraph->nodes[idx2];
+    if (glu->src[0] == cgraph->nodes[i] && glu->src[1] == cgraph->nodes[idx1]) {
+        gate_out = cgraph->nodes[i];
+        up_out   = cgraph->nodes[idx1];
+    } else if (glu->src[0] == cgraph->nodes[idx1] && glu->src[1] == cgraph->nodes[i]) {
+        gate_out = cgraph->nodes[idx1];
+        up_out   = cgraph->nodes[i];
+    } else {
+        ggml_cuda_fuse_miss("mul_mat: glu srcs are not the two matmuls");
+        return false;
+    }
+
+    if (!ggml_cuda_should_fuse_mul_mat(up_out, gate_out, glu)) {
+        ggml_cuda_fuse_miss("mul_mat: should_fuse_mul_mat");
+        return false;
+    }
+
+    // mmvq quantizes src1 into a pool buffer before the matmul writes, so the output may overlap src1
+    const bool src1_quantized = !ggml_cuda_should_fuse_mul_mat_vec_f(up_out, gate_out) &&
+                                 ggml_cuda_should_fuse_mul_mat_vec_q(up_out);
+    const int  out_nodes[]    = { idx2 };
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, idx2 - i + 1, out_nodes, 1,
+                                               src1_quantized ? up_out->src[1] : nullptr)) {
+        ggml_cuda_fuse_miss("mul_mat: memory ranges");
+        return false;
+    }
+
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (!ggml_cuda_fuse_off("inkling2")) {
@@ -3190,17 +3323,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fused_node_count  = 5;
                 break;
             }
-        } else if (ggml_cuda_can_fuse(cgraph, i, { op, op, GGML_OP_GLU }, {})) {
-            ggml_tensor * glu  = cgraph->nodes[i + 2];
-            ggml_tensor * gate = glu->src[0];
-            ggml_tensor * up   = glu->src[1];
-
-            bool ok = (gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) ||
-                      (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i]);
-
-            if (!ok) {
+        } else {
+            int idx1 = -1;
+            int idx2 = -1;
+            if (!ggml_cuda_find_mul_mat_glu_nodes(cgraph, i, op, idx1, idx2)) {
                 continue;
             }
+
+            ggml_tensor * gate = nullptr;
+            ggml_tensor * up   = nullptr;
+            if (!ggml_cuda_can_fuse_mul_mat_glu(cgraph, i, idx1, idx2, op, gate, up)) {
+                continue;
+            }
+
+            ggml_tensor * glu = cgraph->nodes[idx2];
 
             const ggml_tensor * src0 = up->src[0];
             const ggml_tensor * src1 = up->src[1];
@@ -3216,7 +3352,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
-                fused_node_count  = 3;
+                fused_node_count  = idx2 - i + 1;
                 break;
             }
 
@@ -3230,7 +3366,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
                 ggml_cuda_mul_mat_vec_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
                 fused_mul_mat_vec = true;
-                fused_node_count  = 3;
+                fused_node_count  = idx2 - i + 1;
                 break;
             }
 
@@ -3244,8 +3380,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.prec_src1  = ggml_prec_get_src(up, 1);
 
                 ggml_cuda_mul_mat_q(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                ggml_cuda_fuse_hit("mul_mat_q_glu");
                 fused_mul_mat_vec = true;
-                fused_node_count  = 3;
+                fused_node_count  = idx2 - i + 1;
                 break;
             }
         }
