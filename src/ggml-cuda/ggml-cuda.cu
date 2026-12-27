@@ -1236,6 +1236,18 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     }
 #endif // GGML_USE_HIP
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    // keelson S-81:排查(GGML_SCHED_DEBUG=1)——输入上传等了多久(PerThread 流与主流之间有隐式顺序 ⇒ 在飞的图会卡住它)
+    static const bool sched_dbg = getenv("GGML_SCHED_DEBUG") != nullptr;
+    if (sched_dbg) {
+        const auto t0 = std::chrono::steady_clock::now();
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (ms > 3.0) {
+            std::fprintf(stderr, "[set-tensor] dev %d '%s' %.1f MiB waited %.1f ms\n", ctx->device, tensor->name,
+                         size / 1024.0 / 1024.0, ms);
+        }
+        return;
+    }
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 

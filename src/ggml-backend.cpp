@@ -20,6 +20,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+// keelson S-81:排查用(GGML_SCHED_DEBUG=1)——compute_splits 里每一处等 GPU 的地方打一行(哪一处、等了多久)。
+//   prefill 流水调查用:找「异步发图却还在主机上等」的那一处。
+static bool ggml_sched_debug_on() {
+    static const bool on = getenv("GGML_SCHED_DEBUG") != nullptr;
+    return on;
+}
 #include <cstdint>
 #include <list>
 #include <mutex>
@@ -1269,6 +1277,7 @@ struct ggml_backend_sched {
     int cur_copy;
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+    bool local_sync;  // keelson S-81:这块 sched 的计算缓冲只给它自己的图用(流水槽位)⇒ 等它算完只等它自己的事件,不整卡同步
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -1330,6 +1339,42 @@ struct ggml_backend_sched {
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
 #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
+
+// keelson S-81:等「这块 sched 上一次发出的图」算完。local_sync(流水槽位:计算缓冲只给自己的图用)⇒ 只等它每个后端末尾
+//   记的事件;否则(缺省)整卡同步 —— 同一张卡上别的图可能还在读这块 sched 的缓冲(例如与别的 sched 共用缓冲池)。
+static void ggml_backend_sched_wait_done(ggml_backend_sched_t sched) {
+    for (int i = 0; i < sched->n_backends; i++) {
+        if (sched->local_sync && sched->events[i][sched->cur_copy] != NULL) {
+            ggml_backend_event_synchronize(sched->events[i][sched->cur_copy]);
+        } else {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+    }
+}
+
+void ggml_backend_sched_set_local_sync(ggml_backend_sched_t sched, bool on) {
+    GGML_ASSERT(sched);
+    sched->local_sync = on;
+    // S-81:同样的前提(缓冲只给自己的图用)⇒ 换下来的旧缓冲不在原地 free(cudaFree 会同步整张卡,卡上别的图还在飞)
+    ggml_gallocr_set_defer_free(sched->galloc, on);
+    if (!on) {
+        return;
+    }
+    for (int b = 0; b < sched->n_backends; b++) {
+        bool have = false;
+        for (int c = 0; c < GGML_SCHED_MAX_COPIES; c++) {
+            have = have || sched->events[b][c] != NULL;
+        }
+        if (!have) {
+            sched->events[b][sched->cur_copy] = ggml_backend_event_new(sched->backends[b]->device);
+        }
+    }
+}
+
+void ggml_backend_sched_free_retired(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_free_retired(sched->galloc);
+}
 
 static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split * split) {
     int new_cap = GGML_SCHED_MAX_SPLIT_INPUTS;
@@ -2389,6 +2434,15 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // a reallocation with an unchanged graph size means that the previous reservation was not sufficient
         const bool graph_size_changed = sched->prev_graph_size != sched->graph_size;
+        const auto dbg_t0 = std::chrono::steady_clock::now();
+        const bool dbg = ggml_sched_debug_on();
+        if (dbg)  // keelson S-81:排查 —— 为什么要走重新预留这条路
+            std::fprintf(stderr, "[sched-realloc] backend_ids_changed=%d alloc_failed=%d graph_size_changed=%d n_nodes=%d n_leafs=%d\n",
+                         (int)backend_ids_changed, (int)!backend_ids_changed, (int)graph_size_changed, sched->graph.n_nodes,
+                         sched->graph.n_leafs);
+        auto dbg_ms = [&dbg_t0]() {
+            return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dbg_t0).count();
+        };
 
         // a scheduler that shares its buffers plans each new graph in buffers sized for the graphs of all its users,
         // so only a growth of the buffers is a reallocation
@@ -2399,16 +2453,25 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 
         // the re-allocation may cause the split inputs to be moved to a different address
         // synchronize without ggml_backend_sched_synchronize to avoid changing cur_copy
-        for (int i = 0; i < sched->n_backends; i++) {
-            ggml_backend_synchronize(sched->backends[i]);
+        if (sched->local_sync) {
+            ggml_backend_sched_wait_done(sched);  // S-81:流水槽位只等自己(别的 sched 的图可以同时在飞)
+        } else {
+            for (int i = 0; i < sched->n_backends; i++) {
+                ggml_backend_synchronize(sched->backends[i]);
+            }
         }
 
         const size_t size_prev = shared ? ggml_backend_sched_get_buffers_size(sched) : 0;
+        double dbg_t_wait = 0;
+        if (dbg) {
+            dbg_t_wait = dbg_ms();
+        }
 
         if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
             GGML_LOG_ERROR("%s: failed to reserve graph buffers\n", __func__);
             return false;
         }
+        if (dbg) std::fprintf(stderr, "[sched-realloc]   wait=%.1f ms reserve=%.1f ms", dbg_t_wait, dbg_ms() - dbg_t_wait);
 
         if (shared && ggml_backend_sched_get_buffers_size(sched) > size_prev) {
             ggml_backend_sched_on_realloc(sched, backend_ids_changed, graph_size_changed);
@@ -2417,6 +2480,7 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             GGML_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             return false;
         }
+        if (dbg) std::fprintf(stderr, " alloc=%.1f ms\n", dbg_ms());
     }
 
     return true;
@@ -3002,6 +3066,13 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    if (sched->local_sync) {  // S-81:流水槽位 —— 只等这块 sched 自己的图
+        ggml_backend_sched_wait_done(sched);
+        if (!sched->is_alloc) {
+            sched->next_copy = 0;
+        }
+        return;
+    }
     for (int i = 0; i < sched->n_backends; i++) {
         ggml_backend_synchronize(sched->backends[i]);
     }

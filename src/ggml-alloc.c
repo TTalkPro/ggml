@@ -495,7 +495,26 @@ struct ggml_gallocr_buf_pool {
     struct vbuffer ** buffers; // [n_buffers]
     int n_buffers;
     uint64_t gen; // incremented when an allocator reallocates a buffer, or resets a buffer whose reset frees tensor state
+    // keelson S-81:延迟释放。defer_free 置位后,重新预留时换下来的旧缓冲不在这里 free(后端的 free 会同步整张设备 —— 同一张卡上
+    //   别的图还在飞时,这一次 free 就等到它算完),而是记进 retired,由 ggml_gallocr_free_retired 在「设备空了」的时刻释放。
+    struct vbuffer ** retired; // [n_retired]
+    int n_retired;
+    int cap_retired;
+    bool defer_free;
 };
+
+static void ggml_gallocr_retire(struct ggml_gallocr_buf_pool * pool, struct vbuffer * buf) {
+    if (buf == NULL) {
+        return;
+    }
+    if (pool->n_retired == pool->cap_retired) {
+        pool->cap_retired = pool->cap_retired ? pool->cap_retired * 2 : 16;
+        pool->retired = (struct vbuffer **) realloc(pool->retired, pool->cap_retired * sizeof(struct vbuffer *));
+        GGML_ASSERT(pool->retired != NULL);
+    }
+    pool->retired[pool->n_retired++] = buf;
+}
+
 
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
@@ -532,6 +551,10 @@ static void ggml_gallocr_buf_pool_release(struct ggml_gallocr_buf_pool * pool) {
     if (--pool->n_users > 0) {
         return;
     }
+    for (int i = 0; i < pool->n_retired; i++) {
+        ggml_vbuffer_free(pool->retired[i]);
+    }
+    free(pool->retired);
     for (int i = 0; i < pool->n_buffers; i++) {
         // skip if already freed
         bool freed = false;
@@ -599,6 +622,22 @@ ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
     galloc->buffers = galloc->pool->buffers;
 
     return galloc;
+}
+
+void ggml_gallocr_set_defer_free(ggml_gallocr_t galloc, bool on) {
+    GGML_ASSERT(galloc != NULL);
+    galloc->pool->defer_free = on;
+}
+
+void ggml_gallocr_free_retired(ggml_gallocr_t galloc) {
+    GGML_ASSERT(galloc != NULL);
+    struct ggml_gallocr_buf_pool * pool = galloc->pool;
+    for (int i = 0; i < pool->n_retired; i++) {
+        ggml_vbuffer_free(pool->retired[i]);
+    }
+    free(pool->retired);
+    pool->retired = NULL;
+    pool->n_retired = pool->cap_retired = 0;
 }
 
 bool ggml_gallocr_buf_pool_shared(ggml_gallocr_t galloc) {
@@ -1007,7 +1046,12 @@ static bool ggml_gallocr_reserve_n_impl(
                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
                 }
             }
-            ggml_vbuffer_free(galloc->buffers[i]);
+            if (galloc->pool->defer_free) {
+                // keelson S-81:别的图可能还在同一张卡上飞 —— 旧缓冲先记下,等设备空了再 free(见 ggml_gallocr_free_retired)
+                ggml_gallocr_retire(galloc->pool, galloc->buffers[i]);
+            } else {
+                ggml_vbuffer_free(galloc->buffers[i]);
+            }
             galloc->buffers[i] = NULL;
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
@@ -1082,11 +1126,23 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
     return talloc->size_max >= node_size;
 }
 
+// keelson S-81:排查(GGML_SCHED_DEBUG=1)——galloc 为什么认为要重新预留(打印后返回 true)
+static bool ga_dbg(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("GGML_SCHED_DEBUG") != NULL;
+    return on;
+}
+
+#define GA_REALLOC_WHY(...) do { \
+        if (ga_dbg()) fprintf(stderr, "[galloc-realloc] " __VA_ARGS__); \
+        return true; \
+    } while (0)
+
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
     // an allocator that shares the buffers frees a buffer before it grows it, and leaves it freed if the growth fails
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers[i] == NULL) {
-            return true;
+            GA_REALLOC_WHY("buffer %d freed\n", i);
         }
     }
 
@@ -1094,14 +1150,14 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
 #endif
-        return true;
+        GA_REALLOC_WHY("n_nodes %d -> %d\n", galloc->n_nodes, graph->n_nodes);
     }
 
     if (galloc->n_leafs != graph->n_leafs) {
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
-        return true;
+        GA_REALLOC_WHY("n_leafs %d -> %d\n", galloc->n_leafs, graph->n_leafs);
     }
 
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -1112,7 +1168,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif
-            return true;
+            GA_REALLOC_WHY("node %d '%s' (%s) not valid\n", i, node->name, ggml_op_desc(node));
         }
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -1124,7 +1180,7 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
 #ifndef NDEBUG
                 GGML_LOG_DEBUG("%s: src %d (%s) of node %s is not valid\n", __func__, j, src->name, node->name);
 #endif
-                return true;
+                GA_REALLOC_WHY("src %d '%s' of node %d '%s' not valid\n", j, src->name, i, node->name);
             }
         }
     }

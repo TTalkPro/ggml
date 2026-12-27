@@ -73,6 +73,11 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// keelson S-81:重新预留时换下来的旧缓冲延迟释放(on = true 时记入 retired,不在原地 free —— 后端的 free 会同步整张设备)。
+//   ggml_gallocr_free_retired 真正释放它们(会等到设备空;由调用方挑没有图在飞的时刻调)。ggml_gallocr_free 也会释放它们。
+GGML_API void ggml_gallocr_set_defer_free(ggml_gallocr_t galloc, bool on);
+GGML_API void ggml_gallocr_free_retired(ggml_gallocr_t galloc);
+
 // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 // and are freed with the last of these allocators
 // graphs of allocators that share buffers must not be computed at the same time, the caller orders them

@@ -420,6 +420,14 @@ extern "C" {
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // keelson S-81: declare that the compute buffers of this scheduler are used by its own graphs only (a prefill
+    // pipeline slot). ggml_backend_sched_synchronize and the buffer re-reservation then wait for this scheduler's
+    // last compute only (its per-backend events), not for the whole device, so other schedulers' graphs can be in
+    // flight on the same GPUs. Each backend gets an event if it has none (n_copies == 1).
+    GGML_API void                 ggml_backend_sched_set_local_sync(ggml_backend_sched_t sched, bool on);
+    // keelson S-81:释放这块 sched 重新预留时换下来、延迟释放的旧计算缓冲(会等到设备空;调之前先 synchronize)。
+    GGML_API void                 ggml_backend_sched_free_retired(ggml_backend_sched_t sched);
+
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
 
