@@ -298,6 +298,11 @@ void ggml_cuda_mul_mat_q(
                         ggml_type_name(src0->type), (long long) ne11, (long long) ne12, (long long) ne02, hint,
                         (long long) n_expert_used, (long long) ncols_opt, fallback ? 1 : 0, J_best, nthreads_best, (int) prec_src1);
             }
+        } else if (getenv("GGML_CUDA_MMQ_DEBUG") != nullptr) {
+            // dense path: print the shape that is actually tiled (K = ne00, N = ne01, M = ne11 tokens)
+            fprintf(stderr, "[mmq] %s K=%lld N=%lld M=%lld fallback=%d J=%d nthreads=%d prec=%d native_fp4=%d\n",
+                    ggml_type_name(src0->type), (long long) ne00, (long long) ne01, (long long) ne11,
+                    fallback ? 1 : 0, J_best, nthreads_best, (int) prec_src1, use_native_fp4 ? 1 : 0);
         }
     }
     GGML_ASSERT(J_best > 0);

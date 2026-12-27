@@ -1051,6 +1051,18 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 #endif // defined(GGML_USE_HIP)
     const dim3 block_nums_xy_tiling = rows_innermost ? dim3(nti, args.ntj, ntzw) : dim3(args.ntj, nti, ntzw);
 
+    // [KEELSON S-80 DEBUG] opt-in trace of the actual MMQ launch geometry.
+    //   nsys only shows the grid; this prints what the grid means (K = ncols_x, N = nrows_x,
+    //   M = ncols_dst) so that a kernel time can be attributed to a matmul shape.
+    static const bool dbg_geom = getenv("GGML_CUDA_MMQ_DEBUG") != nullptr;
+    if (dbg_geom) {
+        fprintf(stderr, "[mmq-launch] dev=%d %s K=%lld N=%lld M=%lld J=%d I=%d ntj=%d nti=%d ntzw=%d grid=(%d,%d,%d) fusion=%d\n",
+                id, ggml_type_name(type), (long long) args.ncols_x, (long long) args.nrows_x, (long long) args.ncols_dst,
+                J, I_dst, (int) args.ntj, nti, ntzw,
+                (int) block_nums_xy_tiling.x, (int) block_nums_xy_tiling.y, (int) block_nums_xy_tiling.z,
+                has_fusion ? 1 : 0);
+    }
+
     GGML_ASSERT(args.ids_dst || args.nchannels_y % args.nchannels_x == 0);
     GGML_ASSERT(                args.nsamples_y  % args.nsamples_x  == 0);
     const int channel_ratio = args.ids_dst ? 1 : args.nchannels_y / args.nchannels_x;
