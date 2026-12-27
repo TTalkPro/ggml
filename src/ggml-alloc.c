@@ -503,6 +503,13 @@ struct ggml_gallocr_buf_pool {
     bool defer_free;
 };
 
+// keelson S-83:主机缓冲的定额余量(缺省 256 MiB;GGML_GALLOC_HOST_SLACK_MB,0 = 关)
+static size_t ggml_gallocr_host_slack_default(void) {
+    const char * e = getenv("GGML_GALLOC_HOST_SLACK_MB");
+    const int mb = e ? atoi(e) : 256;
+    return mb > 0 ? (size_t) mb * 1024 * 1024 : 0;
+}
+
 static void ggml_gallocr_retire(struct ggml_gallocr_buf_pool * pool, struct vbuffer * buf) {
     if (buf == NULL) {
         return;
@@ -525,6 +532,10 @@ struct ggml_gallocr {
     int n_buffers;
     // keelson S-82:分配计算缓冲时留的余量(1.0 = 不留,上游口径)。>1 ⇒ 每次换缓冲按 need × factor 分配。
     double headroom;
+    // keelson S-83:主机侧(锁页)缓冲另加一段定额余量。prefill 的掩码张量在 CPU 上、每块 +8 MiB(2048 行 × n_kv × f16),
+    //   15% 的几何余量在 50 MiB 上下只有 7 MiB ⇒ **每块**都差 1 MiB 装不下 ⇒ 每块走一遍「分配失败 → 等在飞的图 → 重新预留」
+    //   (实测每次主机堵 ~110 ms)。主机内存不值钱 ⇒ 主机缓冲按 need + slack 分配(缺省 256 MiB,GGML_GALLOC_HOST_SLACK_MB)。
+    size_t host_slack;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -589,6 +600,7 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     GGML_ASSERT(galloc->buf_tallocs != NULL);
 
     galloc->headroom = 1.0;
+    galloc->host_slack = ggml_gallocr_host_slack_default();  // keelson S-83
 
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
@@ -625,6 +637,7 @@ ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
     galloc->pool->n_users++;
     galloc->buffers = galloc->pool->buffers;
     galloc->headroom = parent->headroom;  // keelson S-82:子分配器继承余量
+    galloc->host_slack = parent->host_slack;  // S-83
 
     return galloc;
 }
@@ -1075,6 +1088,13 @@ static bool ggml_gallocr_reserve_n_impl(
                     const double inflated = (double) want * galloc->headroom;
                     if (inflated > (double) want) {
                         want = (size_t) inflated;
+                    }
+                }
+                if (galloc->host_slack > 0 && ggml_backend_buft_is_host(galloc->bufts[i]) &&
+                    (double) want + (double) galloc->host_slack < (double) SIZE_MAX) {
+                    const size_t with_slack = want + galloc->host_slack;  // keelson S-83:主机缓冲的定额余量(见 struct)
+                    if (with_slack > want) {
+                        want = with_slack;
                     }
                 }
                 if (want < prev_sizes[c]) {
