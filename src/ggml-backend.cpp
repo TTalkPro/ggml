@@ -20,7 +20,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 // keelson S-81:排查用(GGML_SCHED_DEBUG=1)——compute_splits 里每一处等 GPU 的地方打一行(哪一处、等了多久)。
 //   prefill 流水调查用:找「异步发图却还在主机上等」的那一处。
@@ -33,6 +35,7 @@ static bool ggml_sched_debug_on() {
 #include <mutex>
 #include <map>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1278,6 +1281,9 @@ struct ggml_backend_sched {
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
     bool local_sync;  // keelson S-81:这块 sched 的计算缓冲只给它自己的图用(流水槽位)⇒ 等它算完只等它自己的事件,不整卡同步
+    bool pipe;        // keelson S-83:流水模式 —— 输入拷贝不做主机侧等待(见 ggml_backend_sched_set_pipe)
+    ggml_backend_event_t copy_done[GGML_SCHED_MAX_BACKENDS];  // S-83:该后端上一次 compute 的输入上传完成事件
+    struct ggml_backend_sched_launcher * launcher;  // S-83:发射线程(流水模式下最后一段图交给它发;懒建,见 ggml_backend_sched_launch_post)
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -1335,6 +1341,99 @@ struct ggml_backend_sched {
     int prefetch_backend_id; // the backend that copies them
 };
 
+// keelson S-83:发射线程。两卡按层切的 prefill 里,每块的最后一段图(第二张卡的半栈,~2500 节点)由主机逐节点发射;
+//   CUDA 的待发队列只有 1024 个位置(micro:queue.cu —— 第 1028 个 launch 开始被堵),发满之后主机就被锁在这张卡的消费速度上,
+//   这段时间里主机发不出下一块的第一张卡半栈 ⇒ 第一张卡每块空转 ~80–110 ms(nsys:dev0 每轮饿 662 ms,期间主机都在 dev1 的 launch 里)。
+//   把这最后一段交给发射线程,主机回头去建图 / 发下一块的第一张卡半栈;两张卡就都不断粮。
+//   作业按序排队(同一条线程 ⇒ 同一张卡上流的先后 = 作业先后);调用方在动这块 sched 的状态(分段 / 输入 / 释放)之前 ggml_backend_sched_launch_join。
+struct ggml_backend_sched_launcher {
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;      // 新作业 / 停机
+    std::condition_variable done_cv; // 作业发完
+    ggml_backend_t backend = nullptr;
+    struct ggml_cgraph * graph = nullptr;
+    ggml_backend_event_t done_event = nullptr;  // 发完在这段图后面记的事件(sched->events[id][copy]),由这条线程记
+    bool has_job = false;            // 待发或在发
+    bool stop = false;
+    enum ggml_status status = GGML_STATUS_SUCCESS;  // 最近一次作业的返回值(join 时交给调用方)
+
+    void run() {
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            cv.wait(lk, [this] { return stop || has_job; });
+            if (stop) {
+                return;
+            }
+            ggml_backend_t be = backend;
+            struct ggml_cgraph * g = graph;
+            ggml_backend_event_t ev = done_event;
+            lk.unlock();
+            const enum ggml_status st = ggml_backend_graph_compute_async(be, g);  // 被队列深度节流就节流 —— 这是开这条线程的原因
+            if (ev != NULL) {
+                ggml_backend_event_record(ev, be);
+            }
+            lk.lock();
+            status = st;
+            has_job = false;
+            done_cv.notify_all();
+        }
+    }
+
+    explicit ggml_backend_sched_launcher() : th([this] { run(); }) {}
+
+    void post(ggml_backend_t be, struct ggml_cgraph * g, ggml_backend_event_t ev) {
+        // ⚠️ 必须先把作业字段填好再拿锁置 has_job(线程可能正空转等)
+        std::lock_guard<std::mutex> lk(mu);
+        GGML_ASSERT(!has_job && "keelson S-83: launcher busy —— 调用方发新作业前要先 join");
+        backend = be;
+        graph = g;
+        done_event = ev;
+        has_job = true;
+        cv.notify_all();
+    }
+
+    // 等在飞的作业发完(发完 ≠ 算完;算完由调用方按事件等)
+    enum ggml_status join() {
+        std::unique_lock<std::mutex> lk(mu);
+        done_cv.wait(lk, [this] { return !has_job; });
+        const enum ggml_status st = status;
+        status = GGML_STATUS_SUCCESS;
+        return st;
+    }
+
+    ~ggml_backend_sched_launcher() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        if (th.joinable()) {
+            th.join();  // 还有作业在发就让它发完(run 看到 stop 才退)
+        }
+    }
+};
+
+// keelson S-83:等这块 sched 上交给发射线程的作业发完,把它的返回值交给调用方。
+//   谁调:任何要改写 sched 状态(分段 / 输入拷贝槽 / 释放)或要等图算完的入口。
+static enum ggml_status ggml_backend_sched_launch_join(ggml_backend_sched_t sched) {
+    if (sched->launcher == nullptr) {
+        return GGML_STATUS_SUCCESS;
+    }
+    return sched->launcher->join();
+}
+
+// keelson S-83:这段图要不要交给发射线程 —— 流水模式 + 不是 CPU 段 + 没有逐节点回调 + 没有主机权重预取(那段的事件得在发射后由主机记)。
+//   GGML_SCHED_LAUNCH_THREAD=0 关掉(对照用)。
+static bool ggml_backend_sched_launch_defer(ggml_backend_sched_t sched, ggml_backend_t backend) {
+    static const int opt = [] {
+        const char * s = getenv("GGML_SCHED_LAUNCH_THREAD");
+        return s != nullptr ? atoi(s) : 1;
+    }();
+    return opt != 0 && sched->pipe && !sched->callback_eval && !sched->host_weight_prefetch &&
+           ggml_backend_dev_type(ggml_backend_get_device(backend)) != GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
@@ -1367,6 +1466,21 @@ void ggml_backend_sched_set_local_sync(ggml_backend_sched_t sched, bool on) {
         }
         if (!have) {
             sched->events[b][sched->cur_copy] = ggml_backend_event_new(sched->backends[b]->device);
+        }
+    }
+}
+
+// keelson S-83:流水模式(见 ggml-backend.h)
+void ggml_backend_sched_set_pipe(ggml_backend_sched_t sched, bool on) {
+    GGML_ASSERT(sched);
+    sched->pipe = on;
+}
+
+void ggml_backend_sched_wait_copies(ggml_backend_sched_t sched) {
+    GGML_ASSERT(sched);
+    for (int b = 0; b < sched->n_backends; b++) {
+        if (sched->copy_done[b] != NULL) {
+            ggml_backend_event_synchronize(sched->copy_done[b]);
         }
     }
 }
@@ -2519,11 +2633,19 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         }
     }
 
-    // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
+    // keelson S-83:流水模式下,主机内存(用户输入 / CPU 段算出的)直接异步上传,不做任何主机侧等待:
+    //   调用方保证主机内存在这块 sched 的下一次 compute 之前不被改写(改写前 wait_copies),且放在锁页内存里
+    //   (pageable 的异步上传在流里挂着跨卡等待时会把主机堵到那段算完)。
     ggml_backend_buffer_t input_buf = input->view_src ? input->view_src->buffer : input->buffer;
-    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
-            ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
-            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
+    const bool from_host = ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+            ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0;
+    if (sched->pipe && from_host) {
+        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        return false;
+    }
+
+    // without pipeline parallelism the input copy has a single slot, so it can be written in order on the split backend
+    if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL && from_host) {
         ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
         return true;
     }
@@ -2540,9 +2662,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     }
 
     // wait for the split backend to finish using the input before overwriting it
+    // S-83:流水模式下 input_cpy 只给自己的图用,拷贝排在这条流上按序 ⇒ 不必在主机上等(有事件就只排一次流内等待)
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
+    } else if (!sched->pipe) {
         ggml_backend_synchronize(split_backend);
     }
 
@@ -2685,6 +2808,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const auto dbg_tc0 = std::chrono::steady_clock::now();  // S-83:排查 —— 输入拷贝阶段的主机墙钟
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
@@ -2720,9 +2844,32 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         if (ggml_sched_debug_on())
-            std::fprintf(stderr, "[split] id=%d backend=%d inputs=%d cb=%p\n", split_id, split_backend_id,
-                         split->n_inputs, (void*)sched->callback_eval);
-        if (!sched->callback_eval) {
+            std::fprintf(stderr, "[split] id=%d backend=%d inputs=%d cb=%p copy_wall=%.1f ms\n", split_id, split_backend_id,
+                         split->n_inputs, (void*)sched->callback_eval,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dbg_tc0).count());
+        // S-83:流水模式 —— 这一段的输入都已排进 split_backend 的流;记一个事件,槽位被复用、要改写它的主机输入时只等这个
+        //   (不等计算;计算缓冲的复用靠同一条流的先后)。
+        if (sched->pipe) {
+            if (sched->copy_done[split_backend_id] == NULL) {
+                sched->copy_done[split_backend_id] = ggml_backend_event_new(split_backend->device);
+            }
+            if (sched->copy_done[split_backend_id] != NULL) {
+                ggml_backend_event_record(sched->copy_done[split_backend_id], split_backend);
+            }
+        }
+
+        // keelson S-83:流水模式下,最后一段图交给发射线程(见 ggml_backend_sched_launcher);它的事件由发射线程在发完之后记
+        const bool deferred = split_id == sched->n_splits - 1 && ggml_backend_sched_launch_defer(sched, split_backend);
+        if (deferred) {
+            if (sched->launcher == nullptr) {
+                sched->launcher = new ggml_backend_sched_launcher();
+            }
+            const enum ggml_status pj = ggml_backend_sched_launch_join(sched);  // 上一块留下的作业(通常早发完了)
+            if (pj != GGML_STATUS_SUCCESS) {
+                return pj;
+            }
+            sched->launcher->post(split_backend, &split->graph, sched->events[split_backend_id][sched->cur_copy]);
+        } else if (!sched->callback_eval) {
             const auto dbg_lt0 = std::chrono::steady_clock::now();
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ggml_sched_debug_on())
@@ -2772,12 +2919,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // the next split's host-weight uploads are ordered after this split
-        if (sched->host_weight_prefetch && sched->weight_prefetch_run_done[split_backend_id] != NULL) {
+        if (!deferred && sched->host_weight_prefetch && sched->weight_prefetch_run_done[split_backend_id] != NULL) {
             ggml_backend_event_record(sched->weight_prefetch_run_done[split_backend_id], split_backend);
         }
 
         // record the event of this split
-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+        if (!deferred && sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
@@ -2921,6 +3068,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     if (sched == NULL) {
         return;
     }
+    delete sched->launcher;  // S-83:停发射线程(还有作业在发就让它发完)—— 要在放 events / splits 之前
     for (int b = 0; b < sched->n_backends; b++) {
         for (int c = 0; c < sched->n_copies; c++) {
             ggml_backend_event_free(sched->events[b][c]);
@@ -2928,6 +3076,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         ggml_backend_event_free(sched->prefetch_events[b]);
         ggml_backend_event_free(sched->weight_prefetch_run_done[b]);
         ggml_backend_event_free(sched->weight_prefetch_done[b]);
+        ggml_backend_event_free(sched->copy_done[b]);  // S-83
     }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
@@ -2967,6 +3116,7 @@ void ggml_backend_sched_set_weight_prefetch(ggml_backend_sched_t sched, bool wei
 
 void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_launch_join(sched);  // S-83:发射线程还在用这块 sched 的分段 ⇒ 先等它发完
     // reset state for the next run
     if (!sched->is_reset) {
         ggml_hash_set_reset(&sched->hash_set);
@@ -2980,6 +3130,7 @@ void ggml_backend_sched_reset(ggml_backend_sched_t sched) {
 
 void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph, size_t * sizes) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_launch_join(sched);  // S-83:发射线程还在用这块 sched 的分段 ⇒ 先等它发完
     GGML_ASSERT(sizes);
     ggml_backend_sched_fit_graph(sched, measure_graph);
 
@@ -2994,6 +3145,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
 
 bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph * measure_graph) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_launch_join(sched);  // S-83:发射线程还在用这块 sched 的分段 ⇒ 先等它发完
     ggml_backend_sched_fit_graph(sched, measure_graph);
 
     ggml_backend_sched_synchronize(sched);
@@ -3039,6 +3191,7 @@ bool ggml_backend_sched_can_reuse(ggml_backend_sched_t sched) {
 
 bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_launch_join(sched);  // S-83:发射线程还在用这块 sched 的分段 ⇒ 先等它发完
     ggml_backend_sched_fit_graph(sched, graph);
     GGML_ASSERT(!sched->is_alloc);
 
@@ -3064,6 +3217,7 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_launch_join(sched);  // S-83:发射线程还在用这块 sched 的分段 ⇒ 先等它发完
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset(sched);
     }
@@ -3079,6 +3233,7 @@ enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sch
 
 void ggml_backend_sched_synchronize(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
+    ggml_backend_sched_launch_join(sched);  // S-83:发射线程还在用这块 sched 的分段 ⇒ 先等它发完
     if (sched->local_sync) {  // S-81:流水槽位 —— 只等这块 sched 自己的图
         ggml_backend_sched_wait_done(sched);
         if (!sched->is_alloc) {

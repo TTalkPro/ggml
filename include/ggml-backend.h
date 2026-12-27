@@ -425,6 +425,17 @@ extern "C" {
     // last compute only (its per-backend events), not for the whole device, so other schedulers' graphs can be in
     // flight on the same GPUs. Each backend gets an event if it has none (n_copies == 1).
     GGML_API void                 ggml_backend_sched_set_local_sync(ggml_backend_sched_t sched, bool on);
+    // keelson S-83:流水模式(前提同 set_local_sync:缓冲只给自己的图用;另要求主机侧输入放在锁页内存里)。
+    //   copy_input 不再做任何**主机侧**等待:主机输入直接异步上传、不等「上一张图用完 input_cpy」、上传后不整卡同步
+    //   ( pageable 内存的 cudaMemcpyAsync 在流里挂着跨卡等待时会把主机堵到那段算完 —— 两卡按层切的 prefill 因此变成
+    //   严格串行 )。调用方保证:主机输入内存在这块 sched 的下一次 compute 之前不被改写(改写前先 wait_copies)。
+    //   另外:compute_splits 的**最后一段图**(非 CPU、无回调)交给这块 sched 自己的发射线程去发 —— CUDA 待发队列只有 1024 个位置,
+    //   发满后主机被锁在那张卡的消费速度上,回头发不出下一块的第一张卡半栈(第一张卡每块空转 ~100 ms)。
+    //   GGML_SCHED_LAUNCH_THREAD=0 关掉。sched 的各入口在动自己的状态前会先等发射线程发完。
+    GGML_API void                 ggml_backend_sched_set_pipe(ggml_backend_sched_t sched, bool on);
+    // keelson S-83:只等这块 sched 上一次 compute 的**输入上传**做完(不等计算)。流水槽位被下一块复用、要改写它的主机
+    //   输入之前调;计算缓冲的复用靠同一条流上的先后来保证,不必等整张图。
+    GGML_API void                 ggml_backend_sched_wait_copies(ggml_backend_sched_t sched);
     // keelson S-81:释放这块 sched 重新预留时换下来、延迟释放的旧计算缓冲(会等到设备空;调之前先 synchronize)。
     GGML_API void                 ggml_backend_sched_free_retired(ggml_backend_sched_t sched);
     // keelson S-82:计算缓冲留余量(几何增长)—— 形状逐批变大的图(prefill)否则每块都换一次缓冲
