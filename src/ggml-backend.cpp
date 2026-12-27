@@ -1376,6 +1376,12 @@ void ggml_backend_sched_free_retired(ggml_backend_sched_t sched) {
     ggml_gallocr_free_retired(sched->galloc);
 }
 
+// keelson S-82:计算缓冲留余量(见 ggml-alloc.h / ggml-backend.h 的说明)
+void ggml_backend_sched_set_headroom(ggml_backend_sched_t sched, double factor) {
+    GGML_ASSERT(sched);
+    ggml_gallocr_set_headroom(sched->galloc, factor);
+}
+
 static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split * split) {
     int new_cap = GGML_SCHED_MAX_SPLIT_INPUTS;
     if (split->inputs_capacity > 0) {

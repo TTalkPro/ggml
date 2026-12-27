@@ -427,6 +427,9 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_local_sync(ggml_backend_sched_t sched, bool on);
     // keelson S-81:释放这块 sched 重新预留时换下来、延迟释放的旧计算缓冲(会等到设备空;调之前先 synchronize)。
     GGML_API void                 ggml_backend_sched_free_retired(ggml_backend_sched_t sched);
+    // keelson S-82:计算缓冲留余量(几何增长)—— 形状逐批变大的图(prefill)否则每块都换一次缓冲
+    //   (旧缓冲退役占显存 + cudaFree 同步整卡)。factor = 1.0 ⇒ 缺省行为不变。
+    GGML_API void                 ggml_backend_sched_set_headroom(ggml_backend_sched_t sched, double factor);
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);

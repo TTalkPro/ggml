@@ -78,6 +78,12 @@ GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_i
 GGML_API void ggml_gallocr_set_defer_free(ggml_gallocr_t galloc, bool on);
 GGML_API void ggml_gallocr_free_retired(ggml_gallocr_t galloc);
 
+// keelson S-82:分配计算缓冲时留「几何余量」。
+//   背景:形状逐批变大的图(prefill 的 n_kv 每块在长 ⇒ 掩码张量每块变大)会让**每块**都换一次计算缓冲:
+//   换一次 = 旧缓冲退役(占着显存,直到调用方释放)+ 一次 cudaMalloc + 一次 cudaFree(cudaFree 同步整卡 ⇒ 流水白做)。
+//   factor = 1.0(缺省)⇒ 行为与上游一致;factor > 1 ⇒ 每次换缓冲按 need × factor 分配 ⇒ 换缓冲的频率降到 ~1/(factor−1)。
+GGML_API void ggml_gallocr_set_headroom(ggml_gallocr_t galloc, double factor);
+
 // create an allocator that allocates its graphs in the buffers of parent, the buffers grow to fit the graphs of the parent and of all its children
 // and are freed with the last of these allocators
 // graphs of allocators that share buffers must not be computed at the same time, the caller orders them

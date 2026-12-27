@@ -523,6 +523,8 @@ struct ggml_gallocr {
     uint64_t alloc_gen; // pool->gen at the last ggml_gallocr_alloc_graph, UINT64_MAX if none
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
+    // keelson S-82:分配计算缓冲时留的余量(1.0 = 不留,上游口径)。>1 ⇒ 每次换缓冲按 need × factor 分配。
+    double headroom;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -586,6 +588,8 @@ ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs
     galloc->buf_tallocs = calloc(n_bufs, sizeof(struct ggml_dyn_tallocr *));
     GGML_ASSERT(galloc->buf_tallocs != NULL);
 
+    galloc->headroom = 1.0;
+
     for (int i = 0; i < n_bufs; i++) {
         galloc->bufts[i] = bufts[i];
 
@@ -620,6 +624,7 @@ ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
     galloc->pool = parent->pool;
     galloc->pool->n_users++;
     galloc->buffers = galloc->pool->buffers;
+    galloc->headroom = parent->headroom;  // keelson S-82:子分配器继承余量
 
     return galloc;
 }
@@ -627,6 +632,12 @@ ggml_gallocr_t ggml_gallocr_new_child(ggml_gallocr_t parent) {
 void ggml_gallocr_set_defer_free(ggml_gallocr_t galloc, bool on) {
     GGML_ASSERT(galloc != NULL);
     galloc->pool->defer_free = on;
+}
+
+// keelson S-82:分配计算缓冲时留余量(见 ggml-alloc.h 的说明)。
+void ggml_gallocr_set_headroom(ggml_gallocr_t galloc, double factor) {
+    GGML_ASSERT(galloc != NULL);
+    galloc->headroom = factor > 1.0 ? factor : 1.0;
 }
 
 void ggml_gallocr_free_retired(ggml_gallocr_t galloc) {
@@ -923,6 +934,13 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 }
 
+// keelson S-81:排查(GGML_SCHED_DEBUG=1)——galloc 为什么认为要重新预留(打印后返回 true)
+static bool ga_dbg(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("GGML_SCHED_DEBUG") != NULL;
+    return on;
+}
+
 static bool ggml_gallocr_reserve_n_impl(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids, bool no_alloc) {
     size_t min_hash_size = graph->n_nodes + graph->n_leafs;
@@ -1046,6 +1064,34 @@ static bool ggml_gallocr_reserve_n_impl(
                     prev_sizes[c] = ggml_vbuffer_chunk_size(galloc->buffers[i], c);
                 }
             }
+            // keelson S-82:留余量(几何增长)。形状逐批变大的图(prefill 的 n_kv 每块在长)否则**每块**都要换一次
+            //   计算缓冲:换一次 = 旧缓冲退役(占显存)+ 一次 cudaMalloc + 一次 cudaFree(cudaFree 同步整卡)。
+            //   ⇒ 按 need × factor 分配,换缓冲的频率降到 ~1/(factor−1),显存与同步的代价摊薄。
+            //   min_sizes 是 vbuffer 分配时的「每块下限」—— 不改 tallocr 的记录值(否则会连乘放大)。
+            size_t min_sizes[GGML_VBUFFER_MAX_CHUNKS] = { 0 };
+            for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                size_t want = ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c);
+                if (galloc->headroom > 1.0) {
+                    const double inflated = (double) want * galloc->headroom;
+                    if (inflated > (double) want) {
+                        want = (size_t) inflated;
+                    }
+                }
+                if (want < prev_sizes[c]) {
+                    want = prev_sizes[c];
+                }
+                min_sizes[c] = want;
+            }
+            if (ga_dbg()) {  // keelson S-82 排查:换缓冲时每块的大小(旧 → 新)
+                fprintf(stderr, "[galloc-buf] dev %d:", i);
+                for (int c = 0; c < galloc->buf_tallocs[i]->n_chunks; c++) {
+                    const size_t cur = galloc->buffers[i] ? ggml_vbuffer_chunk_size(galloc->buffers[i], c) : 0;
+                    fprintf(stderr, " [%.1f → %.1f MiB (need %.1f)]",
+                            cur / 1048576.0, min_sizes[c] / 1048576.0,
+                            ggml_dyn_tallocr_max_size(galloc->buf_tallocs[i], c) / 1048576.0);
+                }
+                fprintf(stderr, "\n");
+            }
             if (galloc->pool->defer_free) {
                 // keelson S-81:别的图可能还在同一张卡上飞 —— 旧缓冲先记下,等设备空了再 free(见 ggml_gallocr_free_retired)
                 ggml_gallocr_retire(galloc->pool, galloc->buffers[i]);
@@ -1056,7 +1102,7 @@ static bool ggml_gallocr_reserve_n_impl(
             // the tensors allocated in the old buffer are no longer valid
             galloc->pool->gen++;
             if (!no_alloc) {
-                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], shared ? prev_sizes : NULL, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+                galloc->buffers[i] = ggml_vbuffer_alloc(galloc->bufts[i], galloc->buf_tallocs[i], min_sizes, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
                 if (galloc->buffers[i] == NULL) {
                     GGML_LOG_ERROR("%s: failed to allocate %s buffer of size %zu\n", __func__, ggml_backend_buft_name(galloc->bufts[i]), new_size);
                     return false;
@@ -1124,13 +1170,6 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
         node_size = ggml_backend_buft_get_alloc_size(galloc->bufts[talloc->buffer_id], node);
     }
     return talloc->size_max >= node_size;
-}
-
-// keelson S-81:排查(GGML_SCHED_DEBUG=1)——galloc 为什么认为要重新预留(打印后返回 true)
-static bool ga_dbg(void) {
-    static int on = -1;
-    if (on < 0) on = getenv("GGML_SCHED_DEBUG") != NULL;
-    return on;
 }
 
 #define GA_REALLOC_WHY(...) do { \
