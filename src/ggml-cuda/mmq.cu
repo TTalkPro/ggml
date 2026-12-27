@@ -255,12 +255,24 @@ void ggml_cuda_mul_mat_q(
     int nthreads_best = 0;
     {
         int64_t ncols_opt = ne11;
+        int64_t n_expert_used = 0;
+        int32_t hint = 0;
         if (ids) {
-            const int64_t n_expert_used = ids->ne[0];
+            n_expert_used = ids->ne[0];
             ncols_opt = ne12;
 
-            // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
-            ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            // Each expert only sees ne12*n_expert_used/n_experts tokens on average.
+            // n_experts = the matrices the ids can reference, by default all of src0 (ne02). A node built against a
+            //   slice of a shared expert pool carries ggml_mul_mat_id_set_n_experts in its op_params. With a fused
+            //   GLU dst is the GLU node and not the MUL_MAT_ID with the hint (fused scale without GLU: dst is the MUL_MAT_ID).
+            int64_t n_experts = ne02;
+            if (!fusion || !fusion->gate) {
+                hint = ggml_get_op_params_i32(dst, 4);
+                if (hint > 0) {
+                    n_experts = std::min<int64_t>(hint, ne02);
+                }
+            }
+            ncols_opt = (ne12*n_expert_used + n_experts - 1) / n_experts;
             if (cc == GGML_CUDA_CC_BLACKWELL && !fallback && ncols_opt <= 16 &&
                     (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
                 ncols_opt = ncols_opt <= 8 ? 16 : 32;
@@ -268,6 +280,25 @@ void ggml_cuda_mul_mat_q(
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
+        if (ids) { // GGML_CUDA_MMQ_ID_J: force the tile width (bench only); GGML_CUDA_MMQ_DEBUG=1: print the choice
+            static const char * env_j   = getenv("GGML_CUDA_MMQ_ID_J");
+            static const bool  env_dbg = getenv("GGML_CUDA_MMQ_DEBUG") != nullptr;
+            if (env_j) {
+                const int j = atoi(env_j);
+                if (j >= 8 && j <= 128 && j % 8 == 0) {
+                    const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(src0->type, j, fallback, cc, prec_src1);
+                    if (config.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(config, cc) <= smpbo) {
+                        J_best = j;
+                        nthreads_best = config.nthreads;
+                    }
+                }
+            }
+            if (env_dbg) {
+                fprintf(stderr, "[mmq-id] %s ne11=%lld ne12=%lld ne02=%lld hint=%d n_expert_used=%lld ncols_opt=%lld fallback=%d J=%d nthreads=%d prec=%d\n",
+                        ggml_type_name(src0->type), (long long) ne11, (long long) ne12, (long long) ne02, hint,
+                        (long long) n_expert_used, (long long) ncols_opt, fallback ? 1 : 0, J_best, nthreads_best, (int) prec_src1);
+            }
+        }
     }
     GGML_ASSERT(J_best > 0);
 

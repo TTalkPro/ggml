@@ -1377,6 +1377,15 @@ extern "C" {
             struct ggml_tensor  * scale_as,
             struct ggml_tensor  * scale_b);
 
+    // Hint for a MUL_MAT_ID node from ggml_mul_mat_id / ggml_mul_mat_id_ext:
+    //   the ids of this node can only reference n_experts of the as->ne[2] matrices (e.g. one layer's
+    //   slice of a shared expert pool). The CUDA backend uses it to pick the tile width J for the
+    //   quantized matmul (rows per expert = n_tokens * n_expert_used / n_experts).
+    //   0 (default) = all of as->ne[2]. No effect on the result.
+    GGML_API void ggml_mul_mat_id_set_n_experts(
+            struct ggml_tensor * a,
+            int32_t              n_experts);
+
     // A: m columns, n rows,
     // B: p columns, n rows,
     // result is m columns, p rows

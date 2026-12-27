@@ -3576,6 +3576,13 @@ struct ggml_tensor * ggml_mul_mat_id_ext(
     return result;
 }
 
+void ggml_mul_mat_id_set_n_experts(struct ggml_tensor * a, int32_t n_experts) {
+    GGML_ASSERT(a->op == GGML_OP_MUL_MAT_ID);
+    GGML_ASSERT(n_experts >= 0);
+    // op_params of MUL_MAT_ID: [0] = prec acc, [2] = prec src0, [3] = prec src1. [4] is free.
+    ggml_set_op_params_i32(a, 4, n_experts);
+}
+
 // ggml_out_prod
 
 static inline bool ggml_can_out_prod(const struct ggml_tensor * t0, const struct ggml_tensor * t1) {
