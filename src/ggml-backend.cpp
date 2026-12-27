@@ -2713,8 +2713,15 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             ggml_backend_sched_prefetch_host_weights(sched, split_id);
         }
 
+        if (ggml_sched_debug_on())
+            std::fprintf(stderr, "[split] id=%d backend=%d inputs=%d cb=%p\n", split_id, split_backend_id,
+                         split->n_inputs, (void*)sched->callback_eval);
         if (!sched->callback_eval) {
+            const auto dbg_lt0 = std::chrono::steady_clock::now();
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (ggml_sched_debug_on())
+                std::fprintf(stderr, "[split-launch] backend=%d nodes=%d wall=%.1f ms\n", split_backend_id,
+                             split->graph.n_nodes, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - dbg_lt0).count());
             if (ec != GGML_STATUS_SUCCESS) {
                 if (sched->weight_prefetch_done[split_backend_id] != NULL) {
                     ggml_backend_event_synchronize(sched->weight_prefetch_done[split_backend_id]);
