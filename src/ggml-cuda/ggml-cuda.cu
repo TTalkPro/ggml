@@ -600,16 +600,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 
     // captured CUDA graphs can still use freed buffers, so they must be captured again
     void invalidate_cuda_graphs() {
-#ifdef USE_CUDA_GRAPH
-        int n_captured = 0;
-        for (const auto & [key, graph] : ctx.cuda_graphs) {
-            n_captured += graph->instances.size();
-        }
-        if (n_captured > 0) {
-            GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: memory freed, %d captured CUDA graphs must be captured again\n", device, n_captured);
-        }
-        ctx.cuda_graphs.clear();
-#endif // USE_CUDA_GRAPH
+        ctx.invalidate_cuda_graphs();
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
@@ -700,6 +691,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     static const size_t CUDA_POOL_VMM_MAX_SIZE = 1ull << 35; // 32 GB
 
+    ggml_backend_cuda_context & ctx;
     int device;
     int physical_device;
     CUdeviceptr pool_addr = 0;
@@ -711,7 +703,19 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     std::vector<std::pair<CUdeviceptr, size_t>> mappings;
 #endif
 
-    explicit ggml_cuda_pool_vmm(int device) :
+    // keelson S-86:乱序释放的洞(相对 pool_addr 的 VA 偏移区间)。计算缓冲/scratch 的
+    // free 顺序不再被假设成严格 LIFO(块变小 / 切点变化时,跨发射线程与主流的
+    // scratch 生命周期会交错)。只复用、不 unmap:物理页保持映射,在飞的 kernel 和
+    // 已捕获的 graph 不会摸到失效页(S-83 试过的 unmap 版暴露 launch_chunk 主机
+    // 暂存区 SEGV_ACCERR,已回滚)。栈顶归还时向栈顶合并,VMM 预留依旧单调。
+    struct hole { size_t off; size_t size; };
+    std::vector<hole> holes;
+    size_t holes_bytes = 0;
+    size_t live_bytes  = 0;   // 在用字节(析构时的泄漏检查)
+    std::mutex mu;            // 发射线程与主流可能先后摸同一个池
+
+    explicit ggml_cuda_pool_vmm(ggml_backend_cuda_context & ctx, int device) :
+        ctx(ctx),
         device(device),
         physical_device(ggml_cuda_get_physical_device(device)),
         granularity(ggml_cuda_info().devices[device].vmm_granularity) {
@@ -729,12 +733,44 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
 #endif
             CU_CHECK(cuMemAddressFree(pool_addr, max_size));
         }
+        if (live_bytes != 0) {
+            GGML_LOG_WARN(GGML_CUDA_NAME " pool[%d]: destroyed with %.2f MiB still live (leak)\n",
+                          device, live_bytes / (1024.0 * 1024.0));
+        }
     }
 
     void * alloc(size_t size, size_t * actual_size) override {
+        std::lock_guard<std::mutex> lock(mu);
         // round up the allocation size to the alignment to ensure that all allocations are aligned for all data types
         const size_t alignment = 128;
         size = alignment * ((size + alignment - 1) / alignment);
+
+        // keelson S-86:先做最佳适配的洞复用;栈顶顺序的分配继续走栈顶。
+        if (!holes.empty()) {
+            int best = -1;
+            for (size_t i = 0; i < holes.size(); ++i) {
+                if (holes[i].size >= size && (best < 0 || holes[i].size < holes[best].size)) {
+                    best = (int) i;
+                }
+            }
+            if (best >= 0) {
+                const size_t off  = holes[best].off;
+                const size_t hcap = holes[best].size;
+                holes[best] = holes.back();
+                holes.pop_back();
+                holes_bytes -= hcap;
+                const size_t rem = hcap - size;
+                if (rem >= alignment) {
+                    holes.push_back({off + size, rem});
+                    holes_bytes += rem;
+                }
+                // 洞里再放分配会改变地址身份:已捕获的 graph 实例烙着旧指针,作废重捕获
+                ctx.invalidate_cuda_graphs();
+                live_bytes += size;
+                *actual_size = size;
+                return (void *) ((CUdeviceptr)((char *)(pool_addr) + off));
+            }
+        }
 
         size_t avail = pool_size - pool_used;
 
@@ -835,6 +871,7 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
         void * ptr = (void *) ((CUdeviceptr)((char *)(pool_addr) + pool_used));
         *actual_size = size;
         pool_used += size;
+        live_bytes += size;
 
 #ifdef DEBUG_CUDA_MALLOC
         printf("cuda pool[%d]: allocated %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
@@ -844,14 +881,39 @@ struct ggml_cuda_pool_vmm : public ggml_cuda_pool {
     }
 
     void free(void * ptr, size_t size) override {
+        std::lock_guard<std::mutex> lock(mu);
+        const size_t alignment = 128;
+        size = alignment * ((size + alignment - 1) / alignment);
+        const size_t off = (size_t) ((char *) ptr - (char *) pool_addr);
+
+        // 栈顶归还:缩栈,并把紧邻栈顶的洞一并合并回去(S-86)
+        if (off + size == pool_used) {
+            pool_used = off;
+            bool merged = true;
+            while (merged) {
+                merged = false;
+                for (size_t i = 0; i < holes.size(); ++i) {
+                    if (holes[i].off + holes[i].size == pool_used) {
+                        pool_used = holes[i].off;
+                        holes_bytes -= holes[i].size;
+                        holes[i] = holes.back();
+                        holes.pop_back();
+                        merged = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            // 非栈顶 free:记洞。物理页不 unmap,只在洞被复用时作废已捕获 graph。
+            holes.push_back({off, size});
+            holes_bytes += size;
+        }
+
+        live_bytes -= size;
+
 #ifdef DEBUG_CUDA_MALLOC
         printf("cuda pool[%d]: freed %llu bytes at %llx\n", device, (unsigned long long) size, ptr);
 #endif
-
-        pool_used -= size;
-
-        // all deallocations must be in reverse order of the allocations
-        GGML_ASSERT(ptr == (void *) ((char *)(pool_addr) + pool_used));
     }
 };
 #endif // defined(GGML_USE_VMM)
@@ -895,10 +957,26 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(g
     }
 #if defined(GGML_USE_VMM)
     if (ggml_cuda_info().devices[device].vmm) {
-        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(device));
+        return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_vmm(ctx, device));
     }
 #endif // defined(GGML_USE_VMM)
     return std::unique_ptr<ggml_cuda_pool>(new ggml_cuda_pool_leg(ctx, device));
+}
+
+// keelson S-86:已捕获的 CUDA graph 里烙着张量的设备指针。池把同一段虚拟地址
+// 重新分配给别的张量后,老实例就读到别的数据 —— 必须作废重捕获。
+void ggml_backend_cuda_context::invalidate_cuda_graphs() {
+#ifdef USE_CUDA_GRAPH
+    int n_captured = 0;
+    for (const auto & [key, graph] : cuda_graphs) {
+        n_captured += (int) graph->instances.size();
+    }
+    if (n_captured > 0) {
+        GGML_LOG_DEBUG("%s: memory address reused, %d captured CUDA graphs must be captured again\n",
+                       name.c_str(), n_captured);
+    }
+    cuda_graphs.clear();
+#endif // USE_CUDA_GRAPH
 }
 
 ggml_backend_cuda_context::ggml_backend_cuda_context(int device) :

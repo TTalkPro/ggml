@@ -238,6 +238,11 @@ struct ggml_backend_cuda_context {
     bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
 
+    // 清空本 context 已捕获的 CUDA graph。
+    // 池里同一段虚拟地址被重新分配给别的张量后,老 graph 实例烙的指针就指向了
+    // 别的数据 —— 必须作废重捕获(VMM 池乱序释放/洞复用时需要)。
+    void invalidate_cuda_graphs();
+
     explicit ggml_backend_cuda_context(int device);
 
     std::unique_ptr<ggml_cuda_stream_context> concurrent_stream_context;
