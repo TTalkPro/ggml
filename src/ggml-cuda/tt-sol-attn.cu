@@ -411,6 +411,8 @@ static __global__ void tt_sol_qblock(
     float * mrow  = apool + CUDA_TT_SOL_MAX_D;          // 64: the maximum of every row
     float * drow  = mrow + CUDA_TT_SOL_QB_ROWS;          // 64: the denominator of every row
     float * resc  = drow + CUDA_TT_SOL_QB_ROWS;          // 64: the rescale of every row
+    float * sscore = resc + CUDA_TT_SOL_QB_ROWS;         // nk: the scores of the query block
+    uint8_t * sexact = (uint8_t *) (sscore + nk);        // nk: the exact flags
 
     ggml_cuda_pdl_sync();
 
@@ -446,22 +448,31 @@ static __global__ void tt_sol_qblock(
     }
     __syncthreads();
 
-    // the pooled tail: the same for every row of the query block
+    // the pooled tail: the same for every row of the query block.
+    // The scores of the query block are staged in shared first: read from the
+    // global memory one by one, the chain of the dependent loads costs more than
+    // the arithmetic of the tail itself.
+    for (int idx = tid; idx < nk; idx += CUDA_TT_SOL_QB_THREADS) {
+        sscore[idx] = scores[pair0*nk + idx];
+        sexact[idx] = exact[pair0*nk + idx];
+    }
+    __syncthreads();
+
     float m_pool = CUDA_TT_SOL_NEG;
     for (int kb = 0; kb < nk; ++kb) {
-        if (exact[pair0*nk + kb] == 0) {
-            m_pool = fmaxf(m_pool, scores[pair0*nk + kb]);
+        if (sexact[kb] == 0) {
+            m_pool = fmaxf(m_pool, sscore[kb]);
         }
     }
 
     float den_pool = 0.0f;
     for (int kb = 0; kb < nk; ++kb) {
-        if (exact[pair0*nk + kb] != 0) {
+        if (sexact[kb] != 0) {
             continue;
         }
         const int64_t a   = (int64_t) kb*block;
         const int64_t len = min((int64_t) block, (int64_t) t - a);
-        const float p = exp2f(scores[pair0*nk + kb] - m_pool);
+        const float p = exp2f(sscore[kb] - m_pool);
         den_pool += p*(float) len;
         if (tid < d) {
             apool[tid] += p*vs[((size_t) bh*nk + kb)*d + tid];
@@ -798,7 +809,8 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     if (d == CUDA_TT_SOL_MAX_D && block <= CUDA_TT_SOL_QB_ROWS) {
         const size_t shmem = (2*CUDA_TT_SOL_QB_ROWS*36 +
                               CUDA_TT_SOL_QB_ROWS*66 +
-                              2*CUDA_TT_SOL_MAX_D + 3*CUDA_TT_SOL_QB_ROWS)*sizeof(float);
+                              2*CUDA_TT_SOL_MAX_D + 3*CUDA_TT_SOL_QB_ROWS)*sizeof(float) +
+                              nk*(sizeof(float) + sizeof(uint8_t));
 
         ggml_cuda_kernel_launch(
             tt_sol_qblock,
