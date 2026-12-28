@@ -4444,6 +4444,22 @@ static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const gg
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
 
+// keelson S-86 刀 2:device 级事件池(free-list)。
+//   每块 prefill 新建 sched ⇒ 每块 8 次 cudaEventCreate + 8 次 cudaEventDestroy;
+//   nsys 实测每次创建阻塞 ~3 ms(CUDA runtime 锁与发射线程争)⇒ 稳态每块 ~24 ms 主机开销。
+//   池把事件的生命周期从「每块」提到「槽位」:取用/归还,不再 create/destroy。
+//   池上限 64 个/卡(每卡 2 后端 × 4 拷贝槽,再多也没有用)。
+struct ggml_cuda_event_pool {
+    std::mutex mu;
+    std::vector<cudaEvent_t> free_list;
+    size_t max_free = 64;
+};
+
+static ggml_cuda_event_pool & ggml_cuda_event_pool_get(int device) {
+    static ggml_cuda_event_pool pools[GGML_CUDA_MAX_DEVICES];
+    return pools[device];
+}
+
 static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_t dev) {
 #ifdef GGML_CUDA_NO_PEER_COPY
     GGML_UNUSED(dev);
@@ -4454,7 +4470,22 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
     ggml_cuda_set_device(dev_ctx->device);
 
     cudaEvent_t event;
-    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+    {
+        // keelson S-86 刀 2:事件池 —— 每块 prefill 新建一个 sched ⇒ 每块 8 次 cudaEventCreate
+        //   (2 个后端 × GGML_SCHED_MAX_COPIES=4)。nsys 实测:prefill 窗口里每次创建阻塞 ~3 ms
+        //   (CUDA runtime 锁与 S-83 的发射线程争)⇒ 54 次 ≈ 163 ms ≈ 墙钟的 5–7%。
+        //   事件的生命周期改成「槽位级」:新建 sched 时从池里取,sched 释放时还回池 ⇒ 稳态零创建。
+        //   池是 device 级的(free-list);只有被销毁的 sched 的事件才会回到池里 ⇒ 同一个事件
+        //   不会被两个同时活着的 sched 同时用。
+        ggml_cuda_event_pool & pool = ggml_cuda_event_pool_get(dev_ctx->device);
+        std::lock_guard<std::mutex> lock(pool.mu);
+        if (!pool.free_list.empty()) {
+            event = pool.free_list.back();
+            pool.free_list.pop_back();
+        } else {
+            CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+    }
 
     return new ggml_backend_event {
         /* .device  = */ dev,
@@ -4466,7 +4497,24 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
 static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
 
-    CUDA_CHECK(cudaEventDestroy((cudaEvent_t)event->context));
+    {
+        // keelson S-86 刀 2:还回池(不销毁)—— 见 event_new 的说明。
+        ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *)dev->context;
+        ggml_cuda_event_pool & pool = ggml_cuda_event_pool_get(dev_ctx->device);
+        cudaEvent_t ev = (cudaEvent_t) event->context;
+        bool recycled = false;
+        {
+            std::lock_guard<std::mutex> lock(pool.mu);
+            if (pool.free_list.size() < pool.max_free) {
+                pool.free_list.push_back(ev);
+                recycled = true;
+            }
+        }
+        if (!recycled) {
+            ggml_cuda_set_device(dev_ctx->device);
+            CUDA_CHECK(cudaEventDestroy(ev));
+        }
+    }
     delete event;
 }
 

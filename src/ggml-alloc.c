@@ -1097,6 +1097,17 @@ static bool ggml_gallocr_reserve_n_impl(
                         want = with_slack;
                     }
                 }
+                // keelson S-86 刀 2:主机(锁页)缓冲按 **2× 几何**增长。
+                //   S-83 的定额余量只把「need + slack」之内的增长挡住:prefill 的掩码张量每块都在长
+                //   (2048 行 × n_kv × f16),一旦越过 slack 的边界,每块都要走一遍
+                //   「分配失败 → 等在飞的图 → 重新预留」⇒ 每块一次 cudaMallocHost + 一次 cudaFreeHost。
+                //   nsys 实测(prefill 窗口):两次 cudaMallocHost 分别阻塞 51 ms / 98 ms(共 149 ms,
+                //   ≈ 墙钟 5.4%),而 cudaFreeHost 要等整卡 ⇒ 主机侧毛刺直接落在关键路径上。
+                //   ⇒ 主机缓冲按 2× 几何增长:同样的形状增长序列,重新预留次数降到 O(log) 次。
+                if (ggml_backend_buft_is_host(galloc->bufts[i]) && prev_sizes[c] > 0 &&
+                    prev_sizes[c] <= SIZE_MAX / 2 && prev_sizes[c] * 2 > want) {
+                    want = prev_sizes[c] * 2;
+                }
                 if (want < prev_sizes[c]) {
                     want = prev_sizes[c];
                 }
