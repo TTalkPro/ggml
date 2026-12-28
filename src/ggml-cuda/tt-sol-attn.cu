@@ -36,6 +36,7 @@ constexpr int   CUDA_TT_SOL_QB_THREADS = 256;   // 8 warps
 constexpr int   CUDA_TT_SOL_QB_ROWS    = 64;    // the rows of a query/key block
 constexpr int   CUDA_TT_SOL_QB_DC      = 32;    // the chunk of the head dimension
 constexpr int   CUDA_TT_SOL_QB_COLS    = 4;     // the columns of a thread in the score tile
+constexpr int   CUDA_TT_SOL_COL_STRIDE = 16;    // the stride of the key rows of a thread
 
 // the sum over the threads of the block (the result is broadcast to all of them)
 static __device__ __forceinline__ float tt_sol_reduce_sum(float v, float * sm) {
@@ -428,7 +429,13 @@ static __global__ void tt_sol_qblock(
     const int rg1  = tid/16;                             // 16 row groups of 4 rows
     const int cg1  = tid%16;                             // 16 column groups of 4 columns
     const int r0   = rg1*CUDA_TT_SOL_QB_COLS;
-    const int j0   = cg1*CUDA_TT_SOL_QB_COLS;
+    // The four key rows of a thread are strided by 16, not consecutive: the K
+    // tile is read with float4 loads whose addresses are then 36 floats apart
+    // between the lanes of a phase (36 = 4 mod 8), which puts every lane of the
+    // phase on its own bank group.  With consecutive rows the lanes would be
+    // 4 rows = 144 floats apart (144 = 16 mod 32) and four lanes would share
+    // the same four banks: a 4-way conflict on every K load.
+    const int j0   = cg1;
 
     // the roles of the thread in the value accumulation (8 rows x 4 channels)
     const int rg3  = tid/32;                             // 8 row groups of 8 rows
@@ -541,7 +548,7 @@ static __global__ void tt_sol_qblock(
                 float4 kv[CUDA_TT_SOL_QB_COLS];
 #pragma unroll
                 for (int jj = 0; jj < CUDA_TT_SOL_QB_COLS; ++jj) {
-                    kv[jj] = *(const float4 *) (kc + (j0 + jj)*36 + dd);
+                    kv[jj] = *(const float4 *) (kc + (j0 + jj*CUDA_TT_SOL_COL_STRIDE)*36 + dd);
                 }
 
                 float4 qv[CUDA_TT_SOL_QB_COLS];
@@ -568,7 +575,7 @@ static __global__ void tt_sol_qblock(
             const int r = r0 + i;
 #pragma unroll
             for (int jj = 0; jj < CUDA_TT_SOL_QB_COLS; ++jj) {
-                const int j = j0 + jj;
+                const int j = j0 + jj*CUDA_TT_SOL_COL_STRIDE;
                 ss[r*66 + j] = (r < qlen && j < klen) ? (sacc[i][jj] - qdot[i])*log2s
                              : (r < qlen ? -INFINITY : 0.0f);
             }
