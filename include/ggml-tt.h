@@ -14,6 +14,7 @@
 
 #include "ggml.h"
 
+#include <math.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -28,6 +29,7 @@ extern "C" {
 #define GGML_TT_OP_Q8_HEAD_SCREEN "tt_q8_head_screen"
 #define GGML_TT_OP_GDN_STEP      "tt_gdn_step"
 #define GGML_TT_OP_MOE_FFN       "tt_moe_ffn"
+#define GGML_TT_OP_SOL_ATTN      "tt_sol_attn"
 
 // parameter slots: op_params[GGML_INTERNAL_OP_PARAMS + slot]
 //
@@ -62,6 +64,15 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_MOE_T_MAX   = 6, // tt_moe_route_publish/wait_combine: the x-channel token capacity
     GGML_TT_PARAM_MOE_N_RINGS = 7, // tt_moe_route_publish/wait_combine: the channel ring count
     GGML_TT_PARAM_MOE_N_EXPERT = 1, // tt_moe_route_count: the number of experts
+    GGML_TT_PARAM_SOL_BLOCK     = 0, // tt_sol_attn: the query/key block size (64 for H3)
+    GGML_TT_PARAM_SOL_FLAGS     = 1, // tt_sol_attn: reserved operation flags
+    GGML_TT_PARAM_SOL_SINK_KV0  = 2, // tt_sol_attn: the first exact key-value block
+    GGML_TT_PARAM_SOL_SINK_KV1  = 3, // tt_sol_attn: one past the last exact key-value block
+    GGML_TT_PARAM_SOL_SINK_Q0   = 4, // tt_sol_attn: the first dense query block
+    GGML_TT_PARAM_SOL_SINK_Q1   = 5, // tt_sol_attn: one past the last dense query block
+    GGML_TT_PARAM_SOL_TAU       = 6, // tt_sol_attn: the adaptive threshold (f32 bits)
+    GGML_TT_PARAM_SOL_SCALE     = 7, // tt_sol_attn: the attention scale (f32 bits)
+
     GGML_TT_PARAM_N_SLOTS = 8, // number of int32 slots available
 };
 
@@ -539,6 +550,65 @@ static inline struct ggml_tensor * ggml_tt_moe_ffn(
 
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_FFN_T_MAX, t_max);
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_FFN_FLAGS, sh != NULL ? 1 : 0);
+
+    return out;
+}
+
+// tt_sol_attn: block-sparse attention with a pooled summary tail.
+//
+// This first private-op slice covers the H3 semantics that are expressible without a
+// key-only bias: self attention (Tq == Tk), tail = true, topk_ratio = 0,
+// key_bias = NULL, block_len = NULL and coarse_gate = NULL.  The inputs are the
+// head-major tensors produced by the attention builders:
+//
+//   q/k/v [D, H, T, N] F32 contiguous
+//
+// For every 64-token block b the op computes the mean K, the sum V and the mean Q.
+// The routing score is the mean over live query rows of dot(q, K_mean_b - K_mean_all),
+// scaled by log2(e).  Blocks above tau * sigma are exact, together with the diagonal
+// band and the sink key-value/query blocks.  Non-exact blocks contribute one summary
+// term to the same online softmax (summary key = block mean K, summary value = block
+// sum V, weighted by the number of live rows).
+//
+// The output has the same shape and layout as q.  token_aug is accepted by the Comfy
+// API but ignored by its eager reference; it is therefore not a parameter here yet.
+
+static inline struct ggml_tensor * ggml_tt_sol_attn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        int32_t               block,
+        float                 tau,
+        int32_t               sink_kv0,
+        int32_t               sink_kv1,
+        int32_t               sink_q0,
+        int32_t               sink_q1) {
+
+    GGML_ASSERT(q != NULL && k != NULL && v != NULL);
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[1] == k->ne[1] && q->ne[2] == k->ne[2] && q->ne[3] == k->ne[3]);
+    GGML_ASSERT(v->ne[0] == k->ne[0] && v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2] && v->ne[3] == k->ne[3]);
+    GGML_ASSERT(q->ne[0] >= 1 && q->ne[1] >= 1 && q->ne[2] >= 1 && q->ne[3] >= 1);
+    GGML_ASSERT(block >= 1 && tau >= 0.0f);
+    GGML_ASSERT(sink_kv0 >= 0 && sink_kv0 <= sink_kv1);
+    GGML_ASSERT(sink_q0 >= 0 && sink_q0 <= sink_q1);
+
+    struct ggml_tensor * args[3] = { q, k, v };
+    const float scale = 1.0f / sqrtf((float) q->ne[0]);
+
+    struct ggml_tensor * out = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, q->ne[0], q->ne[1], q->ne[2], q->ne[3],
+            args, 3, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_SOL_ATTN));
+
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_BLOCK, block);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_FLAGS, 0);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_SINK_KV0, sink_kv0);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_SINK_KV1, sink_kv1);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_SINK_Q0, sink_q0);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_SINK_Q1, sink_q1);
+    ggml_tt_set_param_f32(out, GGML_TT_PARAM_SOL_TAU, tau);
+    ggml_tt_set_param_f32(out, GGML_TT_PARAM_SOL_SCALE, scale);
 
     return out;
 }

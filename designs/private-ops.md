@@ -672,3 +672,54 @@ K512×2048 T2 2.88 → 2.66；其余 10 个形状持平。实机 T2 验证窗 14
 3. 随本轮的调试设施：`GGML_CUDA_FUSE_OFF=<名字,...>` 逐 fusion 开关（`ggml_cuda_fuse_off`）与
    `GGML_CUDA_FUSE_DEBUG=1` 命中追踪（`ggml_cuda_fuse_hit`，按图构建记）。
 
+
+### 3.5 Keelson S-87 M3：`tt_sol_attn`（H3 的块稀疏注意力）
+
+H3（`minimax/MiniMax-H3`）的 10 s 视频 packed 序列是 **63080 token**，稠密注意力的显存
+（T²·d·head）直接爆掉。ComfyUI 侧靠 comfy_kitchen 的 `sol_attn_chunked`（块稀疏 + 池化摘要尾）
+跑通，本节把它的**第一刀**搬进 ggml。
+
+#### 语义（CPU 参考为准：`src/ggml-cpu/tt-ops.cpp` 的 `ggml_compute_forward_tt_sol_attn`）
+
+输入输出都是 contiguous F32 的 `[D, H, T, N]`（`ne = {D, H, T, N}`），自注意力，
+`tail = true`、`topk_ratio = 0`、无 key_bias / block_len / coarse_gate、`q_offset = 0`、
+`token_aug`（extra_tokens）忽略。块长 `block`（H3 = 64），阈值 `tau`（H3 = 1.3）：
+
+- **块统计**：块内活行的 K 均值 `km[b]`、V 求和 `vs[b]`；全局 `kmean`（块均值的均值）、
+  `kvar`（块均值相对 `kmean` 的方差）。
+- **路由**（每个 query 块一次，用该块的 q 质心 `qm`）：
+  `score_b = dot(qm, km_b - kmean) · log2(e·scale)`，
+  `threshold = tau·sqrt(Σ_d qm_d²·kvar_d·log2² + 1e-6)`；
+  `score_b > threshold` ⇒ **精确块**；此外强制精确：对角带 `|b - qb| ≤ 1`、
+  sink KV 块 `[sink_kv0, sink_kv1)`、sink query 块 `[sink_q0, sink_q1)`。
+- **softmax**（精确块与池化尾在**同一个** online softmax 里）：
+  精确 token 的分数 `(dot(q_row, k_row) - dot(q_row, kmean)) · log2(e·scale)`，
+  池化尾的分数用块质心（与路由同一式），尾的**值**是块内 V 求和 `vs[b]`、
+  **权重**是块内活行数（与 Comfy 的 `tail=True` 口径一致）。
+
+#### 文件与挂接点
+
+| 文件 | 内容 |
+|---|---|
+| `include/ggml-tt.h` | `GGML_TT_OP_SOL_ATTN` + 8 个参数槽（block / flags / sink_kv0,1 / sink_q0,1 / tau / scale）+ 构造函数 `ggml_tt_sol_attn(ctx,q,k,v,block,tau,sink_kv0,sink_kv1,sink_q0,sink_q1)` |
+| `src/ggml-cpu/tt-ops.cpp` | CPU 参考实现（语义的唯一定义） |
+| `src/ggml-cuda/tt-sol-attn.cu` | CUDA 实现：`tt_sol_pool` / `tt_sol_stats` / `tt_sol_route` / `tt_sol_exact` 四个核 |
+| `tests/test-backend-ops-tt.inc` | `test_tt_sol_attn` + 9 个用例 |
+
+CUDA 的**路由算术逐操作照抄 CPU 参考**（求和顺序：通道升序、块升序），阈值用单线程顺序累加
+（**不用 `atomicAdd`**）⇒ 两个后端对同一输入做**同一个**精确/池化判定；softmax 部分用
+块内 warp 归约（顺序不同，误差 ~1e-7，`nmse` 门 1e-6）。
+
+CUDA 侧限制：`D ≤ 128`、`1 ≤ block ≤ 256`、输入输出 contiguous、`H·N ≤ 65535`、
+sink 区间合法；不满足时 `supported` 返回 false ⇒ 调度器退回 CPU 参考。
+
+#### 测试
+
+`test-backend-ops -o tt_sol_attn`：CUDA0 / CUDA1 各 **9/9 OK**（CPU 9/9），
+覆盖 t = 1/3/64/65/70/129 的残块、无 sink、tau = 0、H3 口径的 sink 区间。
+
+#### 遗留
+
+1. `token_aug`（H3 `extra_tokens = 256`）的 token routing 未做 ⇒ 与 Comfy 的 CUDA 版**语义未完全对齐**。
+2. `key_bias` / `block_len` / `coarse_gate` / 交叉注意力（`q_offset ≠ 0`）未做。
+3. 性能：`tt_sol_exact` 目前是「一行一 CTA」的直白实现，下一刀可换 MMA / 稀疏 gather。

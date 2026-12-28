@@ -268,6 +268,47 @@ struct test_tt_q8_head_screen : public test_case {
     }
 };
 
+// tt_sol_attn: block-sparse attention with a pooled summary tail
+struct test_tt_sol_attn : public test_case {
+    const int64_t d;
+    const int64_t h;
+    const int64_t t;
+    const int64_t block;
+    const float   tau;
+    const int32_t sink_kv0;
+    const int32_t sink_kv1;
+    const int32_t sink_q0;
+    const int32_t sink_q1;
+
+    std::string vars() override {
+        return VARS_TO_STR5(d, h, t, block, tau) +
+            ",sinks=" + std::to_string(sink_kv0) + ":" + std::to_string(sink_kv1) +
+            "/" + std::to_string(sink_q0) + ":" + std::to_string(sink_q1);
+    }
+
+    test_tt_sol_attn(int64_t d = 128, int64_t h = 2, int64_t t = 70, int64_t block = 64,
+                     float tau = 1.3f, int32_t sink_kv0 = 0, int32_t sink_kv1 = 1,
+                     int32_t sink_q0 = 0, int32_t sink_q1 = 1)
+        : d(d), h(h), t(t), block(block), tau(tau), sink_kv0(sink_kv0), sink_kv1(sink_kv1),
+          sink_q0(sink_q0), sink_q1(sink_q1) {}
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, h, t, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, h, t, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, h, t, 1);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        return ggml_tt_sol_attn(ctx, q, k, v, (int32_t) block, tau,
+            sink_kv0, sink_kv1, sink_q0, sink_q1);
+    }
+};
+
 // tt_moe_route_publish: routing slots with a fixed resident-expert table
 struct test_tt_moe_route_publish : public test_case {
     const int64_t e;        // number of experts
@@ -785,6 +826,17 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
     // the log-sum-exp row (only with keep == 0, the CPU reference computes all the rows exactly)
     test_cases.emplace_back(new test_tt_q8_head_screen(256, 128, 1, 0, 1));
     test_cases.emplace_back(new test_tt_q8_head_screen(512, 1024, 3, 0, 1));
+
+    // Keelson S-87 M3: the block-sparse attention used by H3.  The first cases are
+    // small enough to exercise the ragged final block and the pooled summary tail.
+    for (int64_t t : {1, 3, 64, 65, 70, 129}) {
+        test_cases.emplace_back(new test_tt_sol_attn(64, 2, t, 64, 1.3f, 0, 1, 0, 1));
+    }
+    // no sinks: the diagonal band and the threshold route alone have to produce a valid softmax
+    test_cases.emplace_back(new test_tt_sol_attn(128, 2, 70, 64, 1.3f, 0, 0, 0, 0));
+    test_cases.emplace_back(new test_tt_sol_attn(128, 1, 131, 64, 0.0f, 0, 0, 0, 0));
+    // H3 conditioning sinks: the packed prefix is exact and the target audio rows are dense
+    test_cases.emplace_back(new test_tt_sol_attn(128, 2, 140, 64, 1.3f, 0, 2, 0, 2));
 
     // Keelson S-68: the doorbell ops. These test cases use the deterministic loopback /
     // no-channel paths; the mapped-channel service is covered by test-moe-doorbell.

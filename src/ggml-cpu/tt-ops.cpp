@@ -4,6 +4,7 @@
 #include "ggml-quants.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <vector>
 
@@ -558,6 +559,211 @@ void ggml_compute_forward_tt_qwen4_hc_read(
         }
     }
 
+}
+
+// ggml_compute_forward_tt_sol_attn
+//
+// The CPU reference defines the semantics of the block-sparse attention with a
+// pooled summary tail (S-87 M3).  The first slice is self attention with the
+// H3 options listed in include/ggml-tt.h.
+
+void ggml_compute_forward_tt_sol_attn(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * q = dst->src[0];
+    const struct ggml_tensor * k = dst->src[1];
+    const struct ggml_tensor * v = dst->src[2];
+
+    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(q) && ggml_is_contiguous(k) && ggml_is_contiguous(v) && ggml_is_contiguous(dst));
+
+    const int64_t d        = q->ne[0];
+    const int64_t h        = q->ne[1];
+    const int64_t t        = q->ne[2];
+    const int64_t n        = q->ne[3];
+    const int64_t block    = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_BLOCK);
+    const int32_t sink_kv0 = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_SINK_KV0);
+    const int32_t sink_kv1 = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_SINK_KV1);
+    const int32_t sink_q0  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_SINK_Q0);
+    const int32_t sink_q1  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_SINK_Q1);
+    const float   tau      = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_SOL_TAU);
+    const float   scale    = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_SOL_SCALE);
+
+    const int64_t nq = (t + block - 1)/block;
+    const int64_t nk = nq;
+    const float log2s = scale * 1.4426950408889634f;
+    const float neg = -FLT_MAX;
+
+    const float * qd = (const float *) q->data;
+    const float * kd = (const float *) k->data;
+    const float * vd = (const float *) v->data;
+    float       * od = (float *) dst->data;
+
+    std::vector<float> km(nk*d);
+    std::vector<float> vs(nk*d);
+    std::vector<float> kmean(d);
+    std::vector<float> kvar(d);
+    std::vector<float> qmean(d);
+    std::vector<float> exact(nk);
+    std::vector<float> acc(d);
+
+    const int64_t units = n*h;
+    for (int64_t unit = (int64_t) params->ith; unit < units; unit += params->nth) {
+        const int64_t head = unit % h;
+        const int64_t batch = unit / h;
+        const size_t head_base = (size_t) (head + h*batch)*t*d;
+
+        for (int64_t b = 0; b < nk; ++b) {
+            const int64_t a = b*block;
+            const int64_t len = std::min(block, t - a);
+            float * km_b = km.data() + b*d;
+            float * vs_b = vs.data() + b*d;
+            for (int64_t c = 0; c < d; ++c) {
+                km_b[c] = 0.0f;
+                vs_b[c] = 0.0f;
+            }
+            for (int64_t i = 0; i < len; ++i) {
+                const float * kr = kd + head_base + (size_t) (a + i)*d;
+                const float * vr = vd + head_base + (size_t) (a + i)*d;
+                for (int64_t c = 0; c < d; ++c) {
+                    km_b[c] += kr[c];
+                    vs_b[c] += vr[c];
+                }
+            }
+            for (int64_t c = 0; c < d; ++c) {
+                km_b[c] /= (float) len;
+            }
+        }
+
+        for (int64_t c = 0; c < d; ++c) {
+            float s = 0.0f;
+            for (int64_t b = 0; b < nk; ++b) {
+                s += km[b*d + c];
+            }
+            kmean[c] = s / (float) nk;
+        }
+        for (int64_t c = 0; c < d; ++c) {
+            float s = 0.0f;
+            for (int64_t b = 0; b < nk; ++b) {
+                const float x = km[b*d + c] - kmean[c];
+                s += x*x;
+            }
+            kvar[c] = s / (float) nk;
+        }
+
+        for (int64_t qb = 0; qb < nq; ++qb) {
+            const int64_t qa = qb*block;
+            const int64_t qlen = std::min(block, t - qa);
+            for (int64_t c = 0; c < d; ++c) {
+                qmean[c] = 0.0f;
+            }
+            for (int64_t i = 0; i < qlen; ++i) {
+                const float * qr = qd + head_base + (size_t) (qa + i)*d;
+                for (int64_t c = 0; c < d; ++c) {
+                    qmean[c] += qr[c];
+                }
+            }
+            for (int64_t c = 0; c < d; ++c) {
+                qmean[c] /= (float) qlen;
+            }
+
+            float var = 0.0f;
+            for (int64_t c = 0; c < d; ++c) {
+                var += qmean[c]*qmean[c]*kvar[c];
+            }
+            const float threshold = tau*sqrtf(var*log2s*log2s + 1e-6f);
+
+            for (int64_t kb = 0; kb < nk; ++kb) {
+                float score = 0.0f;
+                for (int64_t c = 0; c < d; ++c) {
+                    score += qmean[c]*(km[kb*d + c] - kmean[c]);
+                }
+                score *= log2s;
+
+                const int64_t band = kb - qb; // q_offset == 0
+                const bool forced = (band >= -1 && band <= 1) ||
+                    (kb >= sink_kv0 && kb < sink_kv1) ||
+                    (qb >= sink_q0 && qb < sink_q1);
+                exact[kb] = (score > threshold || forced) ? 1.0f : 0.0f;
+            }
+
+            for (int64_t qi = 0; qi < qlen; ++qi) {
+                const int64_t row = qa + qi;
+                const float * qr = qd + head_base + (size_t) row*d;
+                float m = neg;
+                float den = 0.0f;
+                float qdot_kmean = 0.0f;
+                for (int64_t c = 0; c < d; ++c) {
+                    acc[c] = 0.0f;
+                    qdot_kmean += qr[c]*kmean[c];
+                }
+
+                for (int64_t kb = 0; kb < nk; ++kb) {
+                    const int64_t a = kb*block;
+                    const int64_t len = std::min(block, t - a);
+                    if (exact[kb] == 0.0f) {
+                        float score = 0.0f;
+                        for (int64_t c = 0; c < d; ++c) {
+                            score += qmean[c]*(km[kb*d + c] - kmean[c]);
+                        }
+                        score *= log2s;
+                        if (score > m) m = score;
+                        continue;
+                    }
+                    for (int64_t i = 0; i < len; ++i) {
+                        const float * kr = kd + head_base + (size_t) (a + i)*d;
+                        float score = 0.0f;
+                        for (int64_t c = 0; c < d; ++c) {
+                            score += qr[c]*kr[c];
+                        }
+                        score = (score - qdot_kmean)*log2s;
+                        if (score > m) m = score;
+                    }
+                }
+
+                for (int64_t kb = 0; kb < nk; ++kb) {
+                    const int64_t a = kb*block;
+                    const int64_t len = std::min(block, t - a);
+                    if (exact[kb] == 0.0f) {
+                        float score = 0.0f;
+                        for (int64_t c = 0; c < d; ++c) {
+                            score += qmean[c]*(km[kb*d + c] - kmean[c]);
+                        }
+                        score *= log2s;
+                        const float p = exp2f(score - m);
+                        den += p*(float) len;
+                        const float * vr = vs.data() + kb*d;
+                        for (int64_t c = 0; c < d; ++c) {
+                            acc[c] += p*vr[c];
+                        }
+                        continue;
+                    }
+                    for (int64_t i = 0; i < len; ++i) {
+                        const float * kr = kd + head_base + (size_t) (a + i)*d;
+                        float raw = 0.0f;
+                        for (int64_t c = 0; c < d; ++c) {
+                            raw += qr[c]*kr[c];
+                        }
+                        const float score = (raw - qdot_kmean)*log2s;
+                        const float p = exp2f(score - m);
+                        den += p;
+                        const float * vr = vd + head_base + (size_t) (a + i)*d;
+                        for (int64_t c = 0; c < d; ++c) {
+                            acc[c] += p*vr[c];
+                        }
+                    }
+                }
+
+                float * orow = od + head_base + (size_t) row*d;
+                const float inv = den > 1e-30f ? 1.0f/den : 0.0f;
+                for (int64_t c = 0; c < d; ++c) {
+                    orow[c] = acc[c]*inv;
+                }
+            }
+        }
+    }
 }
 
 // ggml_compute_forward_tt_q8_head_screen
