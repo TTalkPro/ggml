@@ -559,9 +559,12 @@ static inline struct ggml_tensor * ggml_tt_moe_ffn(
 // This first private-op slice covers the H3 semantics that are expressible without a
 // key-only bias: self attention (Tq == Tk), tail = true, topk_ratio = 0,
 // key_bias = NULL, block_len = NULL and coarse_gate = NULL.  The inputs are the
-// head-major tensors produced by the attention builders:
+// tensors produced by the attention builders:
 //
 //   q/k/v [D, H, T, N] F32 contiguous
+//
+// (a token row is D contiguous floats and the heads of a token follow each
+// other, so the unit (head h, batch n) reads its rows at (h + H*n)*D + r*D*H.)
 //
 // For every 64-token block b the op computes the mean K, the sum V and the mean Q.
 // The routing score is the mean over live query rows of dot(q, K_mean_b - K_mean_all),

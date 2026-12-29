@@ -613,7 +613,9 @@ void ggml_compute_forward_tt_sol_attn(
     for (int64_t unit = (int64_t) params->ith; unit < units; unit += params->nth) {
         const int64_t head = unit % h;
         const int64_t batch = unit / h;
-        const size_t head_base = (size_t) (head + h*batch)*t*d;
+        // the [D, H, T, N] layout: the unit owns D floats per token, its rows are d*h apart
+        const size_t head_base = (size_t) (head + h*batch)*d;
+        const size_t rs = (size_t) d*h;
 
         for (int64_t b = 0; b < nk; ++b) {
             const int64_t a = b*block;
@@ -625,8 +627,8 @@ void ggml_compute_forward_tt_sol_attn(
                 vs_b[c] = 0.0f;
             }
             for (int64_t i = 0; i < len; ++i) {
-                const float * kr = kd + head_base + (size_t) (a + i)*d;
-                const float * vr = vd + head_base + (size_t) (a + i)*d;
+                const float * kr = kd + head_base + (size_t) (a + i)*rs;
+                const float * vr = vd + head_base + (size_t) (a + i)*rs;
                 for (int64_t c = 0; c < d; ++c) {
                     km_b[c] += kr[c];
                     vs_b[c] += vr[c];
@@ -660,7 +662,7 @@ void ggml_compute_forward_tt_sol_attn(
                 qmean[c] = 0.0f;
             }
             for (int64_t i = 0; i < qlen; ++i) {
-                const float * qr = qd + head_base + (size_t) (qa + i)*d;
+                const float * qr = qd + head_base + (size_t) (qa + i)*rs;
                 for (int64_t c = 0; c < d; ++c) {
                     qmean[c] += qr[c];
                 }
@@ -691,7 +693,7 @@ void ggml_compute_forward_tt_sol_attn(
 
             for (int64_t qi = 0; qi < qlen; ++qi) {
                 const int64_t row = qa + qi;
-                const float * qr = qd + head_base + (size_t) row*d;
+                const float * qr = qd + head_base + (size_t) row*rs;
                 float m = neg;
                 float den = 0.0f;
                 float qdot_kmean = 0.0f;
@@ -713,7 +715,7 @@ void ggml_compute_forward_tt_sol_attn(
                         continue;
                     }
                     for (int64_t i = 0; i < len; ++i) {
-                        const float * kr = kd + head_base + (size_t) (a + i)*d;
+                        const float * kr = kd + head_base + (size_t) (a + i)*rs;
                         float score = 0.0f;
                         for (int64_t c = 0; c < d; ++c) {
                             score += qr[c]*kr[c];
@@ -741,7 +743,7 @@ void ggml_compute_forward_tt_sol_attn(
                         continue;
                     }
                     for (int64_t i = 0; i < len; ++i) {
-                        const float * kr = kd + head_base + (size_t) (a + i)*d;
+                        const float * kr = kd + head_base + (size_t) (a + i)*rs;
                         float raw = 0.0f;
                         for (int64_t c = 0; c < d; ++c) {
                             raw += qr[c]*kr[c];
@@ -749,14 +751,14 @@ void ggml_compute_forward_tt_sol_attn(
                         const float score = (raw - qdot_kmean)*log2s;
                         const float p = exp2f(score - m);
                         den += p;
-                        const float * vr = vd + head_base + (size_t) (a + i)*d;
+                        const float * vr = vd + head_base + (size_t) (a + i)*rs;
                         for (int64_t c = 0; c < d; ++c) {
                             acc[c] += p*vr[c];
                         }
                     }
                 }
 
-                float * orow = od + head_base + (size_t) row*d;
+                float * orow = od + head_base + (size_t) row*rs;
                 const float inv = den > 1e-30f ? 1.0f/den : 0.0f;
                 for (int64_t c = 0; c < d; ++c) {
                     orow[c] = acc[c]*inv;

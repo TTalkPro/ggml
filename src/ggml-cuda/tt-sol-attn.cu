@@ -9,9 +9,14 @@
 //
 // The CPU reference (src/ggml-cpu/tt-ops.cpp) defines the semantics.  The inputs
 // and the output are the contiguous [D, H, T, N] F32 tensors of the attention
-// builders; the unit (head h, batch n) is the contiguous range
+// builders.  In that layout a token row is D contiguous floats, the heads of a
+// token follow each other, so the unit (head h, batch n) owns
 //
-//   base = (h + H*n)*T*D,  row r, channel c  ->  base + r*D + c
+//   base = (h + H*n)*D,  row r, channel c  ->  base + r*(D*H) + c
+//
+// i.e. the rows of one head are D*H floats apart (rs below).  The pooled
+// work spaces (km, vs, kmean, kvar, scores, exact) are per unit and keep the
+// dense D stride.
 //
 // The computation is split into four kernels:
 //
@@ -20,6 +25,7 @@
 //   tt_sol_route  the routing: the score of every (query block, key block) pair
 //                 and the exact/pooled decision
 //   tt_sol_exact  the softmax: the exact blocks and the pooled tails in one sum
+//   tt_sol_qblock the fast path of the same (one CTA per query block, D == 128)
 //
 // The routing arithmetic follows the CPU reference operation by operation (the
 // same summation order over the channels and over the blocks), so that the two
@@ -105,6 +111,7 @@ static __global__ void tt_sol_pool(
         float       * GGML_CUDA_RESTRICT km,
         float       * GGML_CUDA_RESTRICT vs,
         const int d,
+        const int rs,
         const int t,
         const int block,
         const int nk) {
@@ -120,12 +127,12 @@ static __global__ void tt_sol_pool(
     const int64_t bh   = blockIdx.y;
     const int64_t a    = (int64_t) b*block;
     const int64_t len  = min((int64_t) block, (int64_t) t - a);
-    const size_t  base = (size_t) bh*t*d;
+    const size_t  base = (size_t) bh*d;
 
     float km_v = 0.0f;
     float vs_v = 0.0f;
     for (int64_t i = 0; i < len; ++i) {
-        const size_t off = base + (size_t) (a + i)*d + c;
+        const size_t off = base + (size_t) (a + i)*rs + c;
         km_v += k[off];
         vs_v += v[off];
     }
@@ -177,6 +184,7 @@ static __global__ void tt_sol_route(
         float       * GGML_CUDA_RESTRICT scores,
         uint8_t     * GGML_CUDA_RESTRICT exact,
         const int d,
+        const int rs,
         const int t,
         const int block,
         const int nk,
@@ -198,13 +206,13 @@ static __global__ void tt_sol_route(
     const int64_t bh   = blockIdx.y;
     const int64_t a    = (int64_t) qb*block;
     const int64_t qlen = min((int64_t) block, (int64_t) t - a);
-    const size_t  base = (size_t) bh*t*d;
+    const size_t  base = (size_t) bh*d;
 
     // the centroid of the live query rows of this block
     float qsum = 0.0f;
     if (c < d) {
         for (int64_t i = 0; i < qlen; ++i) {
-            qsum += q[base + (size_t) (a + i)*d + c];
+            qsum += q[base + (size_t) (a + i)*rs + c];
         }
         qm[c] = qsum/(float) qlen;
     }
@@ -251,6 +259,7 @@ static __global__ void tt_sol_exact(
         const uint8_t * GGML_CUDA_RESTRICT exact,
         float       * GGML_CUDA_RESTRICT out,
         const int d,
+        const int rs,
         const int t,
         const int block,
         const int nk,
@@ -269,9 +278,9 @@ static __global__ void tt_sol_exact(
     const int     row  = blockIdx.x;
     const int64_t bh   = blockIdx.y;
     const int     qb   = row/block;
-    const size_t  base = (size_t) bh*t*d;
+    const size_t  base = (size_t) bh*d;
 
-    const float qv = (c < d) ? q[base + (size_t) row*d + c] : 0.0f;
+    const float qv = (c < d) ? q[base + (size_t) row*rs + c] : 0.0f;
     if (c < d) {
         qrow[c] = qv;
     }
@@ -319,7 +328,7 @@ static __global__ void tt_sol_exact(
 
         for (int64_t i = warp; i < len; i += nw) {
             float s = 0.0f;
-            const float * kr = k + base + (size_t) (a + i)*d;
+            const float * kr = k + base + (size_t) (a + i)*rs;
             for (int j = lane; j < d; j += 32) {
                 s += qrow[j]*kr[j];
             }
@@ -350,7 +359,7 @@ static __global__ void tt_sol_exact(
             const float p = exp2f(score - m);
             den += p;
             if (c < d) {
-                acc += p*v[base + (size_t) (a + i)*d + c];
+                acc += p*v[base + (size_t) (a + i)*rs + c];
             }
         }
 
@@ -359,7 +368,7 @@ static __global__ void tt_sol_exact(
 
     const float inv = den > 1e-30f ? 1.0f/den : 0.0f;
     if (c < d) {
-        out[base + (size_t) row*d + c] = acc*inv;
+        out[base + (size_t) row*rs + c] = acc*inv;
     }
 }
 
@@ -391,6 +400,7 @@ static __global__ void tt_sol_qblock(
         const uint8_t * GGML_CUDA_RESTRICT exact,
         float       * GGML_CUDA_RESTRICT out,
         const int d,
+        const int rs,
         const int t,
         const int block,
         const int nk,
@@ -400,8 +410,7 @@ static __global__ void tt_sol_qblock(
     extern __shared__ float sh[];
 
     // the shared tiles.  The row stride of the Q and of the K tile is 36 floats
-    // (not 32): the rows of a tile are 512 bytes apart in the source tensors, so
-    // a stride of 32 floats would put every row of a tile in the same bank
+    // (not 32): a stride of 32 floats would put every row of a tile in the same bank
     // group (8-way conflict on the LDS.128 of the tile).  The padding of 4
     // floats rotates the rows over the bank groups.
     float * qc    = sh;                                  // 64*36: the chunk of Q
@@ -422,7 +431,7 @@ static __global__ void tt_sol_qblock(
     const int64_t bh    = blockIdx.y;
     const int64_t qa    = (int64_t) qb*block;
     const int     qlen  = (int) min((int64_t) block, (int64_t) t - qa);
-    const size_t  base  = (size_t) bh*t*d;
+    const size_t  base  = (size_t) bh*d;
     const size_t  pair0 = (size_t) bh*nq + qb;
 
     // the roles of the thread in the score tile (4 rows x 4 columns)
@@ -493,7 +502,7 @@ static __global__ void tt_sol_qblock(
         qdot[i] = 0.0f;
         const int64_t row = qa + r0 + i;
         if (row < t) {
-            const float * qp = q + base + (size_t) row*d;
+            const float * qp = q + base + (size_t) row*rs;
             float s = 0.0f;
             for (int c = 0; c < d; ++c) {
                 s += qp[c]*kms[c];
@@ -537,10 +546,10 @@ static __global__ void tt_sol_qblock(
             for (int idx = tid; idx < CUDA_TT_SOL_QB_ROWS*CUDA_TT_SOL_QB_DC; idx += CUDA_TT_SOL_QB_THREADS) {
                 const int r  = idx/CUDA_TT_SOL_QB_DC;
                 const int dd = idx%CUDA_TT_SOL_QB_DC;
-                qc[r*36 + dd] = (r < qlen && dc + dd < d) ? q[base + (size_t) (qa + r)*d + dc + dd] : 0.0f;
+                qc[r*36 + dd] = (r < qlen && dc + dd < d) ? q[base + (size_t) (qa + r)*rs + dc + dd] : 0.0f;
 
                 const int64_t krow = ka + r;
-                kc[r*36 + dd] = (krow < t) ? k[base + (size_t) krow*d + dc + dd] : 0.0f;
+                kc[r*36 + dd] = (krow < t) ? k[base + (size_t) krow*rs + dc + dd] : 0.0f;
             }
             __syncthreads();
 
@@ -626,21 +635,21 @@ static __global__ void tt_sol_qblock(
 
         // phase 3: the value accumulation (8 rows x 4 channels per thread)
         {
-            float rs[8];
+            float rsc[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                rs[i] = resc[r3 + i];
+                rsc[i] = resc[r3 + i];
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    accv[i][j] *= rs[i];
+                    accv[i][j] *= rsc[i];
                 }
             }
 
             for (int j = 0; j < klen; ++j) {
-                const float * vp = v + base + (size_t) (ka + j)*d + c0;
+                const float * vp = v + base + (size_t) (ka + j)*rs + c0;
                 const float4 vv = *(const float4 *) vp;
 
                 float p[8];
@@ -674,7 +683,7 @@ static __global__ void tt_sol_qblock(
         const float den    = drow[r]*w_ex + den_pool*w_pool;
         const float inv    = den > 1e-30f ? 1.0f/den : 0.0f;
 
-        float * orow_out = out + base + (size_t) (qa + r)*d + c0;
+        float * orow_out = out + base + (size_t) (qa + r)*rs + c0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             orow_out[j] = (accv[i][j]*w_ex + apool[c0 + j]*w_pool)*inv;
@@ -776,6 +785,8 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int64_t nk = (t + block - 1)/block;
     const int64_t nq = nk;
+    // the rows of one head are d*H floats apart in the [D, H, T, N] layout
+    const int64_t rs = d*q->ne[1];
 
     ggml_cuda_pool_alloc<float>   km    (ctx.pool(), (size_t) bh*nk*d);
     ggml_cuda_pool_alloc<float>   vs    (ctx.pool(), (size_t) bh*nk*d);
@@ -791,7 +802,7 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         (const float *) v->data,
         km.get(),
         vs.get(),
-        d, t, block, nk);
+        d, rs, t, block, nk);
 
     ggml_cuda_kernel_launch(
         tt_sol_stats,
@@ -810,7 +821,7 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         kvar.get(),
         scores.get(),
         exact.get(),
-        d, t, block, nk, nq, tau, log2s, sink_kv0, sink_kv1, sink_q0, sink_q1);
+        d, rs, t, block, nk, nq, tau, log2s, sink_kv0, sink_kv1, sink_q0, sink_q1);
 
     // the fast path: the head dimension of 128 and the blocks of at most 64 rows
     if (d == CUDA_TT_SOL_MAX_D && block <= CUDA_TT_SOL_QB_ROWS) {
@@ -830,7 +841,7 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             scores.get(),
             exact.get(),
             (float *) dst->data,
-            d, t, block, nk, nq, log2s);
+            d, rs, t, block, nk, nq, log2s);
 
         return;
     }
@@ -848,5 +859,5 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         scores.get(),
         exact.get(),
         (float *) dst->data,
-        d, t, block, nk, nq, log2s);
+        d, rs, t, block, nk, nq, log2s);
 }
