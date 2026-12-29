@@ -65,7 +65,7 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_MOE_N_RINGS = 7, // tt_moe_route_publish/wait_combine: the channel ring count
     GGML_TT_PARAM_MOE_N_EXPERT = 1, // tt_moe_route_count: the number of experts
     GGML_TT_PARAM_SOL_BLOCK     = 0, // tt_sol_attn: the query/key block size (64 for H3)
-    GGML_TT_PARAM_SOL_FLAGS     = 1, // tt_sol_attn: reserved operation flags
+    GGML_TT_PARAM_SOL_FLAGS     = 1, // tt_sol_attn: token_aug budget
     GGML_TT_PARAM_SOL_SINK_KV0  = 2, // tt_sol_attn: the first exact key-value block
     GGML_TT_PARAM_SOL_SINK_KV1  = 3, // tt_sol_attn: one past the last exact key-value block
     GGML_TT_PARAM_SOL_SINK_Q0   = 4, // tt_sol_attn: the first dense query block
@@ -573,8 +573,9 @@ static inline struct ggml_tensor * ggml_tt_moe_ffn(
 // term to the same online softmax (summary key = block mean K, summary value = block
 // sum V, weighted by the number of live rows).
 //
-// The output has the same shape and layout as q.  token_aug is accepted by the Comfy
-// API but ignored by its eager reference; it is therefore not a parameter here yet.
+// The output has the same shape and layout as q.  `ggml_tt_sol_attn_ext` also takes
+// Comfy's token_aug budget.  With token routing, blocks unrouted by both members of
+// an adjacent query-block pair leave the pooled tail and are attended row-wise.
 
 static inline struct ggml_tensor * ggml_tt_sol_attn(
         struct ggml_context * ctx,
@@ -613,6 +614,28 @@ static inline struct ggml_tensor * ggml_tt_sol_attn(
     ggml_tt_set_param_f32(out, GGML_TT_PARAM_SOL_TAU, tau);
     ggml_tt_set_param_f32(out, GGML_TT_PARAM_SOL_SCALE, scale);
 
+    return out;
+}
+
+// token_aug: 0, or a multiple of 64 up to 256 (Comfy's budget).  The histogram
+// only decides which candidate tokens are split into the exact-stage list; the
+// remaining candidates are still exact in the token-stage tail.
+static inline struct ggml_tensor * ggml_tt_sol_attn_ext(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * q,
+        struct ggml_tensor  * k,
+        struct ggml_tensor  * v,
+        int32_t               block,
+        float                 tau,
+        int32_t               sink_kv0,
+        int32_t               sink_kv1,
+        int32_t               sink_q0,
+        int32_t               sink_q1,
+        int32_t               token_aug) {
+    GGML_ASSERT(token_aug >= 0 && token_aug <= 256 && token_aug % 64 == 0);
+    struct ggml_tensor * out = ggml_tt_sol_attn(ctx, q, k, v, block, tau,
+                                                sink_kv0, sink_kv1, sink_q0, sink_q1);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_FLAGS, token_aug);
     return out;
 }
 

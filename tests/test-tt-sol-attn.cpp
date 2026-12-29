@@ -143,6 +143,67 @@ static bool run_case(ggml_backend_t backend, const case_spec & cs) {
     return ok;
 }
 
+// The token-routing path has no eager reference: Comfy's reference ignores
+// token_aug.  Pin its set semantics against the CPU route reference on a sparse
+// case, so a CPU/CUDA decision mismatch cannot hide behind the all-sink cases.
+static bool run_token_case(ggml_backend_t cpu, ggml_backend_t backend,
+                           const case_spec & cs) {
+    const int64_t d = cs.d, h = cs.h, t = cs.t;
+    const int64_t block = 64;
+    const int64_t nk = (t + block - 1)/block;
+    const size_t   one = (size_t) d*h*t;
+
+    std::vector<float> q(one), k(one), v(one);
+    for (size_t i = 0; i < one; ++i) {
+        q[i] = frand();
+        k[i] = frand();
+        v[i] = frand();
+    }
+
+    auto compute = [&](ggml_backend_t b, int32_t token_aug, std::vector<float> & got) {
+        ggml_init_params ip = {};
+        ip.mem_size   = ggml_tensor_overhead()*16 + ggml_graph_overhead();
+        ip.no_alloc   = true;
+        ggml_context_ptr ctx(ggml_init(ip));
+        GGML_ASSERT(ctx);
+        ggml_tensor * tq = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, h, t, 1);
+        ggml_tensor * tk = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, h, t, 1);
+        ggml_tensor * tv = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, h, t, 1);
+        ggml_tensor * out = ggml_tt_sol_attn_ext(ctx.get(), tq, tk, tv, (int32_t) block, 1.3f,
+                                                 /*sink_kv=*/0, /*sink_kv1=*/1,
+                                                 /*sink_q0=*/0, /*sink_q1=*/1,
+                                                 token_aug);
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, out);
+        GGML_ASSERT(ggml_backend_supports_op(b, out));
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), b));
+        GGML_ASSERT(buf);
+        ggml_backend_tensor_set(tq, q.data(), 0, one*sizeof(float));
+        ggml_backend_tensor_set(tk, k.data(), 0, one*sizeof(float));
+        ggml_backend_tensor_set(tv, v.data(), 0, one*sizeof(float));
+        GGML_ASSERT(ggml_backend_graph_compute(b, gf) == GGML_STATUS_SUCCESS);
+        got.resize(one);
+        ggml_backend_tensor_get(out, got.data(), 0, one*sizeof(float));
+    };
+
+    std::vector<float> ref, got;
+    compute(cpu, 0, ref);
+    compute(backend, 256, got);
+
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < one; ++i) {
+        const double e = (double) got[i] - (double) ref[i];
+        num += e*e;
+        den += (double) ref[i]*(double) ref[i];
+    }
+    const double relrms = std::sqrt(num/std::max(den, 1e-30));
+    const bool ok = relrms < 1e-5;
+    std::printf("  token    %-8s d=%ld h=%ld t=%ld: relrms=%.3e %s\n",
+                ggml_backend_name(backend), (long) d, (long) h, (long) t, relrms,
+                ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main(void) {
     ggml_backend_load_all();
 
@@ -185,6 +246,15 @@ int main(void) {
             if (!run_case(backend, cs)) {
                 failures++;
             }
+        }
+    }
+
+    // Use one sparse case for the token-routing gate.  The first backend is the CPU
+    // reference by construction above.
+    for (size_t i = 1; i < backends.size(); ++i) {
+        rng_state = 0x13572468u;
+        if (!run_token_case(backends[0].get(), backends[i].get(), cases[0])) {
+            failures++;
         }
     }
 
