@@ -1043,13 +1043,23 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
         return;
     }
 
-    // note: if you hit this assert, most likely you haven't deallocated all Metal resources before exiting
-    GGML_ASSERT([rsets->data count] == 0);
+    // note: if you hit this, most likely you haven't deallocated all Metal resources before exiting
+    // keelson: upstream asserts here. A managed host (the JVM) can reach process exit with models still
+    // alive (System.exit, an exception path that skips close), and the static device teardown then
+    // SIGABRTs the whole process during shutdown. Stop the keep-alive thread, warn and leak the residency
+    // sets instead: the process is going away anyway.
+    const NSUInteger n_alive = [rsets->data count];
 
     atomic_store_explicit(&rsets->d_stop, true, memory_order_relaxed);
 
     dispatch_group_wait(rsets->d_group, DISPATCH_TIME_FOREVER);
     dispatch_release(rsets->d_group);
+
+    if (n_alive != 0) {
+        GGML_LOG_WARN("%s: %lu residency set(s) still alive at device free - leaking them "
+                      "(the host did not free all Metal buffers before exiting)\n", __func__, (unsigned long) n_alive);
+        return;
+    }
 
     [rsets->data release];
     [rsets->lock release];
