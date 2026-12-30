@@ -180,8 +180,17 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
                     i_KV = k_VKQ_0 + i;
                 }
                 if constexpr (oob_check && !use_sparse) {
-                    // clamp to the last valid row of this tile, the softmax drops the logits of these rows
-                    i_KV = min(i_KV, (int64_t)(k_VKQ_0 + i_sup - 1));
+                    if (i >= i_sup) {
+                        // the rows beyond the end of K/V gather a valid row instead (cp.async can not zero-fill),
+                        //     the softmax drops the logits of these rows.
+                        if constexpr (KV_indirection) {
+                            // the indices of the rows beyond i_sup are not valid / may be out of bounds,
+                            //     duplicate the last valid row of this tile.
+                            i_KV = indices ? max(indices[k_VKQ_0 + i_sup - 1], 0) : k_VKQ_0 + i_sup - 1;
+                        } else {
+                            i_KV = k_VKQ_0 + i_sup - 1;
+                        }
+                    }
                 }
 
 #pragma unroll
