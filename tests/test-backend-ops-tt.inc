@@ -309,6 +309,49 @@ struct test_tt_sol_attn : public test_case {
     }
 };
 
+// tt_adaln: the fused AdaLN modulation (the thin projection + the modulation in one pass)
+struct test_tt_adaln : public test_case {
+    const int64_t D;      // the channels
+    const int64_t T;      // the tokens
+    const int64_t K;      // the reduction width (the time dim)
+    const int64_t M;      // the unique timesteps
+    const int32_t b;      // the element offset of the row pair in the projection output
+    const int32_t j;      // the column of the time embedding
+    const int32_t mode;   // 0 = mod, 1 = gate
+
+    std::string vars() override {
+        return VARS_TO_STR6(D, T, K, M, b, j) + ",mode=" + std::to_string(mode);
+    }
+
+    test_tt_adaln(int64_t D = 64, int64_t T = 40, int64_t K = 8, int64_t M = 2,
+                   int32_t b = 0, int32_t j = 0, int32_t mode = 0)
+        : D(D), T(T), K(K), M(M), b(b), j(j), mode(mode) {}
+
+    double max_nmse_err() override {
+        return 1e-6;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t N = 18*D;
+
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T);
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, N);
+        ggml_tensor * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+        ggml_tensor * bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, N);
+        ggml_tensor * other = mode == 1 ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, T) : nullptr;
+
+        ggml_set_name(x, "x");
+        ggml_set_name(w, "w");
+        ggml_set_name(t, "t");
+        ggml_set_name(bias, "bias");
+        if (other) {
+            ggml_set_name(other, "other");
+        }
+
+        return ggml_tt_adaln(ctx, x, w, t, bias, other, b, j, (int32_t) D, mode);
+    }
+};
+
 // tt_moe_route_publish: routing slots with a fixed resident-expert table
 struct test_tt_moe_route_publish : public test_case {
     const int64_t e;        // number of experts
@@ -837,6 +880,15 @@ static void tt_register_tests(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_tt_sol_attn(128, 1, 131, 64, 0.0f, 0, 0, 0, 0));
     // H3 conditioning sinks: the packed prefix is exact and the target audio rows are dense
     test_cases.emplace_back(new test_tt_sol_attn(128, 2, 140, 64, 1.3f, 0, 2, 0, 2));
+
+    // Keelson S-88: the fused AdaLN op (the mod and the gate mode, several shapes)
+    test_cases.emplace_back(new test_tt_adaln(64, 40, 8, 2, 0, 0, 0));
+    test_cases.emplace_back(new test_tt_adaln(64, 40, 8, 2, 0, 1, 1));
+    test_cases.emplace_back(new test_tt_adaln(128, 129, 8, 3, 64, 2, 0));
+    test_cases.emplace_back(new test_tt_adaln(128, 129, 8, 3, 64, 2, 1));
+    test_cases.emplace_back(new test_tt_adaln(5376, 130, 8, 2, 5376*6, 1, 0));
+    // the last gate chunk of a block (b + D == N exactly): mode 1 reads only the b row
+    test_cases.emplace_back(new test_tt_adaln(5376, 130, 8, 2, 5376*17, 1, 1));
 
     // Keelson S-68: the doorbell ops. These test cases use the deterministic loopback /
     // no-channel paths; the mapped-channel service is covered by test-moe-doorbell.

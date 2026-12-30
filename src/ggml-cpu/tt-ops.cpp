@@ -1155,3 +1155,85 @@ void ggml_compute_forward_tt_moe_ffn(
         }
     }
 }
+
+// ggml_compute_forward_tt_adaln
+//
+// The fused AdaLN modulation of the H3 video DiT (S-88 P1).  The CPU reference
+// defines the semantics (see include/ggml-tt.h):
+//
+//   shift[c] = bias[b+c]   + sum_k w[(b+c)*K+k]   * t[k+j*K]
+//   scale[c] = bias[b+D+c] + sum_k w[(b+D+c)*K+k] * t[k+j*K]
+//   gate[c]  = bias[b+c]   + sum_k w[(b+c)*K+k]   * t[k+j*K]
+//
+//   mode 0: out[c,t] = x[c,t]*(1+scale[c]) + shift[c]
+//   mode 1: out[c,t] = x[c,t] + other[c,t]*gate[c]
+//
+// The ggml layout of the [D, T] tensors: the channels are the rows, so the element
+// (c, t) is at c*T + t.
+
+void ggml_compute_forward_tt_adaln(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * x     = dst->src[0];
+    const struct ggml_tensor * w     = dst->src[1];
+    const struct ggml_tensor * t     = dst->src[2];
+    const struct ggml_tensor * bias  = dst->src[3];
+    const struct ggml_tensor * other = dst->src[4];
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16);
+    GGML_ASSERT(t->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F16);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t D = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_ADALN_D);
+    const int64_t b = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_ADALN_B);
+    const int64_t j = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_ADALN_J);
+    const int64_t mode = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_ADALN_MODE);
+    const int64_t K = w->ne[0];
+    const int64_t T = x->ne[1];
+
+    GGML_ASSERT(w->ne[1] == ggml_tt_get_param_i32(dst, GGML_TT_PARAM_ADALN_N));
+    GGML_ASSERT(x->ne[0] == D);
+    GGML_ASSERT(t->ne[1] > j);
+
+    const char * xd = (const char *) x->data;
+    const char * wd = (const char *) w->data;
+    const char * td = (const char *) t->data;
+    const char * bd = (const char *) bias->data;
+    const char * od = other != NULL ? (const char *) other->data : NULL;
+    char * dstd = (char *) dst->data;
+
+    const ggml_fp16_t * wh = (const ggml_fp16_t *) wd;
+    const ggml_fp16_t * bh = (const ggml_fp16_t *) bd;
+    const float * tf = (const float *) td;
+
+    std::vector<float> shift(D);
+    std::vector<float> scale(D);
+
+    for (int64_t c = 0; c < D; c++) {
+        float sh = GGML_COMPUTE_FP16_TO_FP32(bh[b + c]);
+        float sc = mode == 0 ? GGML_COMPUTE_FP16_TO_FP32(bh[b + D + c]) : 0.0f;
+        for (int64_t k = 0; k < K; k++) {
+            const float tv = tf[j*K + k];
+            sh += GGML_COMPUTE_FP16_TO_FP32(wh[(b + c)*K + k])*tv;
+            if (mode == 0) {
+                sc += GGML_COMPUTE_FP16_TO_FP32(wh[(b + D + c)*K + k])*tv;
+            }
+        }
+        shift[c] = sh;
+        scale[c] = sc;
+    }
+
+    const int64_t nrows = D*T;
+    for (int64_t i = params->ith; i < nrows; i += params->nth) {
+        const int64_t c = i / T;
+        const int64_t r = i - c*T;
+        const float xv = *(const float *) (xd + i*sizeof(float));
+        if (mode == 0) {
+            *(float *) (dstd + i*sizeof(float)) = xv*(1.0f + scale[c]) + shift[c];
+        } else {
+            const float gv = *(const float *) (od + i*sizeof(float));
+            *(float *) (dstd + i*sizeof(float)) = xv + gv*shift[c];
+        }
+    }
+}

@@ -37,6 +37,9 @@ void ggml_cuda_tt_q8_head_screen(ggml_backend_cuda_context & ctx, ggml_tensor * 
 bool ggml_cuda_tt_sol_attn_supported(const ggml_tensor * op);
 void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+bool ggml_cuda_tt_adaln_supported(const ggml_tensor * op);
+void ggml_cuda_tt_adaln(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 bool ggml_cuda_tt_gdn_step_supported(const ggml_tensor * op);
 void ggml_cuda_tt_gdn_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

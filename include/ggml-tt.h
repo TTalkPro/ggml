@@ -30,6 +30,7 @@ extern "C" {
 #define GGML_TT_OP_GDN_STEP      "tt_gdn_step"
 #define GGML_TT_OP_MOE_FFN       "tt_moe_ffn"
 #define GGML_TT_OP_SOL_ATTN      "tt_sol_attn"
+#define GGML_TT_OP_ADALN         "tt_adaln"
 
 // parameter slots: op_params[GGML_INTERNAL_OP_PARAMS + slot]
 //
@@ -72,6 +73,12 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_SOL_SINK_Q1   = 5, // tt_sol_attn: one past the last dense query block
     GGML_TT_PARAM_SOL_TAU       = 6, // tt_sol_attn: the adaptive threshold (f32 bits)
     GGML_TT_PARAM_SOL_SCALE     = 7, // tt_sol_attn: the attention scale (f32 bits)
+    GGML_TT_PARAM_ADALN_B       = 0, // tt_adaln: the element offset of the row pair in the projection output
+    GGML_TT_PARAM_ADALN_J       = 1, // tt_adaln: the column of the time embedding
+    GGML_TT_PARAM_ADALN_D       = 2, // tt_adaln: the channel count
+    GGML_TT_PARAM_ADALN_MODE    = 3, // tt_adaln: 0 = mod (x*(1+scale)+shift), 1 = gate (x + other*gate)
+    GGML_TT_PARAM_ADALN_K       = 4, // tt_adaln: the reduction width (the time dim)
+    GGML_TT_PARAM_ADALN_N       = 5, // tt_adaln: the width of the projection output
 
     GGML_TT_PARAM_N_SLOTS = 8, // number of int32 slots available
 };
@@ -636,6 +643,71 @@ static inline struct ggml_tensor * ggml_tt_sol_attn_ext(
     struct ggml_tensor * out = ggml_tt_sol_attn(ctx, q, k, v, block, tau,
                                                 sink_kv0, sink_kv1, sink_q0, sink_q1);
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_SOL_FLAGS, token_aug);
+    return out;
+}
+
+// tt_adaln: the fused AdaLN modulation of the H3 video DiT (S-88 P1)
+//
+//   x     [D, T]  F32   the activation: the norm output in the mod mode, the residual in the gate mode
+//   w     [K, N]  F16   the adaln_proj weight, N = 18*D (the ggml layout: ne0 = K, ne1 = N)
+//   t     [K, M]  F32   the time embedding (M = the unique timesteps)
+//   bias  [N]    F16   the adaln_proj bias
+//   other [D, T]  F32   the gated branch (the gate mode only; NULL in the mod mode)
+//
+// parameters:
+//
+//   b     the element offset of the row pair inside the N outputs
+//   j     the column of t (the unique timestep)
+//   D     the channel count
+//   mode  0 = mod:  out = x*(1+scale) + shift
+//         1 = gate: out = x + other*gate
+//
+// with
+//
+//   shift[c] = bias[b+c]   + sum_k w[(b+c)*K+k]   * t[k+j*K]
+//   scale[c] = bias[b+D+c] + sum_k w[(b+D+c)*K+k] * t[k+j*K]
+//   gate[c]  = bias[b+c]   + sum_k w[(b+c)*K+k]   * t[k+j*K]
+//
+// The op computes the thin projection (K = time_dim = 8, N = 18*D) and the modulation
+// in one pass.  Done with plain ggml ops the projection is a [K, N] x [K, 1] product
+// that cuBLAS runs as a handful of SGEMM kernels (2.4 s per step for the H3 video DiT)
+// and the modulation itself is two broadcast passes over the [D, T] activation
+// (4.1 s per step).  The fused kernel reads the activation once and writes the result once.
+
+static inline struct ggml_tensor * ggml_tt_adaln(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * t,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * other,
+        int32_t               b,
+        int32_t               j,
+        int32_t               D,
+        int32_t               mode) {
+
+    GGML_ASSERT(x != NULL && w != NULL && t != NULL && bias != NULL);
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16 && t->type == GGML_TYPE_F32);
+    GGML_ASSERT(bias->type == GGML_TYPE_F16);
+    GGML_ASSERT(mode == 0 || mode == 1);
+    GGML_ASSERT(other == NULL || other->type == GGML_TYPE_F32);
+    GGML_ASSERT(other == NULL || (other->ne[0] == x->ne[0] && other->ne[1] == x->ne[1]));
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
+
+    struct ggml_tensor * args[5] = { x, w, t, bias, other };
+    const int n_args = other != NULL ? 5 : 4;
+
+    struct ggml_tensor * out = ggml_custom_4d(
+            ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], 1, 1,
+            args, n_args, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_ADALN));
+
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_B,    b);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_J,    j);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_D,    D);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_MODE, mode);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_K,    (int32_t) w->ne[0]);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_N,    (int32_t) w->ne[1]);
+
     return out;
 }
 
