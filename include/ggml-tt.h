@@ -648,6 +648,9 @@ static inline struct ggml_tensor * ggml_tt_sol_attn_ext(
 
 // tt_adaln: the fused AdaLN modulation of the H3 video DiT (S-88 P1)
 //
+//   The [D, T] tensors use the ggml layout: ne0 = D is the fastest axis, so the element
+//   (c, t) is at c + t*D.
+//
 //   x     [D, T]  F32   the activation: the norm output in the mod mode, the residual in the gate mode
 //   w     [K, N]  F16   the adaln_proj weight, N = 18*D (the ggml layout: ne0 = K, ne1 = N)
 //   t     [K, M]  F32   the time embedding (M = the unique timesteps)

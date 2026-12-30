@@ -1168,8 +1168,9 @@ void ggml_compute_forward_tt_moe_ffn(
 //   mode 0: out[c,t] = x[c,t]*(1+scale[c]) + shift[c]
 //   mode 1: out[c,t] = x[c,t] + other[c,t]*gate[c]
 //
-// The ggml layout of the [D, T] tensors: the channels are the rows, so the element
-// (c, t) is at c*T + t.
+// The ggml layout of the [D, T] tensors: ne0 = D is the fastest axis, so the element
+// (c, t) is at c + t*D.  The strides are taken from the tensor (nb[0] / nb[1]) instead of
+// being written out, so the indexing cannot drift away from the layout ggml uses.
 
 void ggml_compute_forward_tt_adaln(
         const struct ggml_compute_params * params,
@@ -1224,16 +1225,22 @@ void ggml_compute_forward_tt_adaln(
         scale[c] = sc;
     }
 
+    // the ggml strides: ne0 = D is the fastest axis
+    GGML_ASSERT(x->nb[0] == sizeof(float) && x->nb[1] == (size_t) D*sizeof(float));
+    const size_t cstride = x->nb[0]/sizeof(float);
+    const size_t tstride = x->nb[1]/sizeof(float);
+
     const int64_t nrows = D*T;
     for (int64_t i = params->ith; i < nrows; i += params->nth) {
-        const int64_t c = i / T;
-        const int64_t r = i - c*T;
-        const float xv = *(const float *) (xd + i*sizeof(float));
+        const int64_t c = i % D;
+        const int64_t t = i / D;
+        const size_t idx = c*cstride + t*tstride;
+        const float xv = *(const float *) (xd + idx*sizeof(float));
         if (mode == 0) {
-            *(float *) (dstd + i*sizeof(float)) = xv*(1.0f + scale[c]) + shift[c];
+            *(float *) (dstd + idx*sizeof(float)) = xv*(1.0f + scale[c]) + shift[c];
         } else {
-            const float gv = *(const float *) (od + i*sizeof(float));
-            *(float *) (dstd + i*sizeof(float)) = xv + gv*shift[c];
+            const float gv = *(const float *) (od + idx*sizeof(float));
+            *(float *) (dstd + idx*sizeof(float)) = xv + gv*shift[c];
         }
     }
 }

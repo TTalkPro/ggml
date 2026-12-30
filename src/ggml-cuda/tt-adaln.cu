@@ -9,8 +9,8 @@
 // The CPU reference (src/ggml-cpu/tt-ops.cpp) defines the semantics; see
 // include/ggml-tt.h for the description.
 //
-// The ggml layout of the [D, T] tensors: the channels are the rows, so the element
-// (c, t) is at c*T + t.  A CTA owns a chunk of CH channels and a chunk of TB tokens:
+// The ggml layout of the [D, T] tensors: ne0 = D is the fastest axis, so the element
+// (c, t) is at c + t*D.  A CTA owns a chunk of CH channels and a chunk of TB tokens:
 //
 //   phase 1  the CH channels get their modulation coefficients.  They come from the
 //            thin projection w[K, N] x t[K, 1] (K = time_dim = 8, N = 18*D): every
@@ -23,8 +23,8 @@
 //            the result is written once (the ggml elementwise path needs two passes
 //            over the [D, T] activation per modulation).
 //
-// The threads of a CTA own one token each, so the activation reads and writes are
-// coalesced along the token axis.
+// The threads of a CTA own one channel each and walk the token tile, so the activation
+// reads and writes are coalesced along the channel axis (the fastest one).
 
 namespace {
 
@@ -43,62 +43,50 @@ static __global__ void tt_adaln_kernel(
         const int D, const int T, const int K, const int N,
         const int b, const int j, const int mode) {
 
-    __shared__ float sh_shift[CUDA_TT_ADALN_CH];
-    __shared__ float sh_scale[CUDA_TT_ADALN_CH];
-
     const int c0 = blockIdx.x*CUDA_TT_ADALN_CH;
     const int t0 = blockIdx.y*CUDA_TT_ADALN_TB;
 
     const int tid = threadIdx.x;
-    const int tok = t0 + tid;          // one token per thread
+    const int ch = c0 + tid;           // one channel per thread
 
-    // phase 1: the coefficients of the channels of this CTA
-    for (int c = tid; c < CUDA_TT_ADALN_CH; c += CUDA_TT_ADALN_NT) {
-        const int ch = c0 + c;
-        float shift = 0.0f;
-        float scale = 0.0f;
-        if (ch < D) {
-            const half * wb = bias + (b + ch);
-            shift = __half2float(wb[0]);
-            if (mode == 0) {
-                scale = __half2float(wb[D]);
-            }
-            const half * wk = w + (size_t)(b + ch)*K;
-            const float * tj = t + (size_t)j*K;
-            for (int k = 0; k < K; k++) {
-                const float tv = tj[k];
-                shift += __half2float(wk[k])*tv;
-                if (mode == 0) {
-                    scale += __half2float(wk[D*K + k])*tv;
-                }
-            }
-        }
-        sh_shift[c] = shift;
-        sh_scale[c] = scale;
-    }
-
-    __syncthreads();
-
-    if (tok >= T) {
+    if (ch >= D) {
         return;
     }
 
-    // phase 2: the modulation
-    for (int c = 0; c < CUDA_TT_ADALN_CH; c++) {
-        const int ch = c0 + c;
-        if (ch >= D) {
-            break;
+    // phase 1: the coefficients of the channel of this thread
+    float shift = 0.0f;
+    float scale = 0.0f;
+    {
+        const half * wb = bias + (b + ch);
+        shift = __half2float(wb[0]);
+        if (mode == 0) {
+            scale = __half2float(wb[D]);
         }
-        const float xv = x[(size_t)ch*T + tok];
+        const half * wk = w + (size_t)(b + ch)*K;
+        const float * tj = t + (size_t)j*K;
+        for (int k = 0; k < K; k++) {
+            const float tv = tj[k];
+            shift += __half2float(wk[k])*tv;
+            if (mode == 0) {
+                scale += __half2float(wk[D*K + k])*tv;
+            }
+        }
+    }
+
+    // phase 2: the modulation over the token tile of this CTA
+    const int t1 = min(t0 + CUDA_TT_ADALN_TB, T);
+    for (int tt = t0; tt < t1; ++tt) {
+        const size_t idx = (size_t)ch + (size_t)tt*D;
+        const float xv = x[idx];
         float ov;
         if (mode == 0) {
             // the same order as the ggml elementwise path: mul, then add (no FMA)
-            ov = __fmul_rn(xv, __fadd_rn(1.0f, sh_scale[c]));
-            ov = __fadd_rn(ov, sh_shift[c]);
+            ov = __fmul_rn(xv, __fadd_rn(1.0f, scale));
+            ov = __fadd_rn(ov, shift);
         } else {
-            ov = __fadd_rn(xv, __fmul_rn(other[(size_t)ch*T + tok], sh_shift[c]));
+            ov = __fadd_rn(xv, __fmul_rn(other[idx], shift));
         }
-        out[(size_t)ch*T + tok] = ov;
+        out[idx] = ov;
     }
 }
 
