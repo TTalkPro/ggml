@@ -131,7 +131,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
         constexpr int cpy_ne = cpy_nb / 4;
 
         static_assert(warp_size == 32, "bad warp_size");
-        static_assert(!oob_check || use_sparse, "OOB check not compatible with cp_async");
+        // cp.async cannot zero-fill out-of-bounds rows:
+        //     with use_sparse the rows beyond i_sup gather row 0 (their logits are dropped by the softmax),
+        //     without use_sparse the row index is clamped to the last valid row of the tile
+        //     (the corresponding logits are dropped by the softmax as well).
         static_assert(!use_sparse || KV_indirection, "use_sparse requires KV_indirection");
         static_assert(J % 8 == 0, "bad J");
         static_assert((J/2) % cpy_ne == 0, "bad J");
@@ -175,6 +178,10 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, true, oob
                     i_KV = indices ? max(indices[k_VKQ_0 + i], 0) : k_VKQ_0 + i;
                 } else {
                     i_KV = k_VKQ_0 + i;
+                }
+                if constexpr (oob_check && !use_sparse) {
+                    // clamp to the last valid row of this tile, the softmax drops the logits of these rows
+                    i_KV = min(i_KV, (int64_t)(k_VKQ_0 + i_sup - 1));
                 }
 
 #pragma unroll
