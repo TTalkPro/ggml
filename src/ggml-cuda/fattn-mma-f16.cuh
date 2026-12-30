@@ -410,8 +410,12 @@ static constexpr __device__ int ggml_cuda_fattn_mma_get_nstages(
         const int DKQ, const int DV, const int ncols1, const int ncols2, const bool use_sparse) {
 #ifdef CP_ASYNC_AVAILABLE
     const int nstages_target = ggml_cuda_fattn_mma_get_nstages_target(DKQ, DV, ncols1*ncols2);
-    // sparse gather is not implemented for multi-stage loading
-    return use_sparse && nstages_target > 1 ? 1 : nstages_target;
+    if (use_sparse) {
+        // sparse gather is not implemented for multi-stage loading,
+        //     the cp.async loader would gather row 0 instead of zero-filling the invalid rows.
+        return ncols2 >= 2 && nstages_target > 1 ? 1 : (ncols2 >= 2 ? nstages_target : 0);
+    }
+    return nstages_target;
 #else
     GGML_UNUSED_VARS(DKQ, DV, ncols1, ncols2, use_sparse);
     return 0;
