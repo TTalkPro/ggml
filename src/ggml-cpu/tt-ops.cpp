@@ -588,6 +588,9 @@ void ggml_compute_forward_tt_sol_attn(
     const int32_t sink_kv1 = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_SINK_KV1);
     const int32_t sink_q0  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_SINK_Q0);
     const int32_t sink_q1  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_SINK_Q1);
+    // Comfy stores token_aug in a dedicated plan field; our internal-op parameter
+    // slots are exhausted, so the budget rides in the flags slot.
+    const int32_t token_aug = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_SOL_FLAGS);
     const float   tau      = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_SOL_TAU);
     const float   scale    = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_SOL_SCALE);
 
@@ -606,6 +609,7 @@ void ggml_compute_forward_tt_sol_attn(
     std::vector<float> kmean(d);
     std::vector<float> kvar(d);
     std::vector<float> qmean(d);
+    std::vector<float> qmean_peer(d);
     std::vector<float> exact(nk);
     std::vector<float> acc(d);
 
@@ -613,7 +617,9 @@ void ggml_compute_forward_tt_sol_attn(
     for (int64_t unit = (int64_t) params->ith; unit < units; unit += params->nth) {
         const int64_t head = unit % h;
         const int64_t batch = unit / h;
-        const size_t head_base = (size_t) (head + h*batch)*t*d;
+        // the [D, H, T, N] layout: the unit owns D floats per token, its rows are d*h apart
+        const size_t head_base = (size_t) (head + h*batch)*d;
+        const size_t rs = (size_t) d*h;
 
         for (int64_t b = 0; b < nk; ++b) {
             const int64_t a = b*block;
@@ -625,8 +631,8 @@ void ggml_compute_forward_tt_sol_attn(
                 vs_b[c] = 0.0f;
             }
             for (int64_t i = 0; i < len; ++i) {
-                const float * kr = kd + head_base + (size_t) (a + i)*d;
-                const float * vr = vd + head_base + (size_t) (a + i)*d;
+                const float * kr = kd + head_base + (size_t) (a + i)*rs;
+                const float * vr = vd + head_base + (size_t) (a + i)*rs;
                 for (int64_t c = 0; c < d; ++c) {
                     km_b[c] += kr[c];
                     vs_b[c] += vr[c];
@@ -658,15 +664,45 @@ void ggml_compute_forward_tt_sol_attn(
             const int64_t qlen = std::min(block, t - qa);
             for (int64_t c = 0; c < d; ++c) {
                 qmean[c] = 0.0f;
+                qmean_peer[c] = 0.0f;
             }
             for (int64_t i = 0; i < qlen; ++i) {
-                const float * qr = qd + head_base + (size_t) (qa + i)*d;
+                const float * qr = qd + head_base + (size_t) (qa + i)*rs;
                 for (int64_t c = 0; c < d; ++c) {
                     qmean[c] += qr[c];
                 }
             }
             for (int64_t c = 0; c < d; ++c) {
                 qmean[c] /= (float) qlen;
+            }
+
+            // Token routing uses the centroid of the adjacent pair of query blocks.
+            // The peer's threshold/score decide whether a block unrouted here is also
+            // unrouted there; only that intersection leaves the pooled tail.
+            bool token_peer = token_aug > 0;
+            float peer_threshold = 0.0f;
+            if (token_peer) {
+                const int64_t peer_qb = qb ^ 1;
+                const int64_t peer_a = peer_qb*block;
+                const int64_t peer_len = std::min(block, t - peer_a);
+                if (peer_len <= 0) {
+                    token_peer = false;
+                } else {
+                    for (int64_t i = 0; i < peer_len; ++i) {
+                        const float * qr = qd + head_base + (size_t) (peer_a + i)*rs;
+                        for (int64_t c = 0; c < d; ++c) {
+                            qmean_peer[c] += qr[c];
+                        }
+                    }
+                    for (int64_t c = 0; c < d; ++c) {
+                        qmean_peer[c] /= (float) peer_len;
+                    }
+                    float var = 0.0f;
+                    for (int64_t c = 0; c < d; ++c) {
+                        var += qmean_peer[c]*qmean_peer[c]*kvar[c];
+                    }
+                    peer_threshold = tau*sqrtf(var*log2s*log2s + 1e-6f);
+                }
             }
 
             float var = 0.0f;
@@ -686,12 +722,28 @@ void ggml_compute_forward_tt_sol_attn(
                 const bool forced = (band >= -1 && band <= 1) ||
                     (kb >= sink_kv0 && kb < sink_kv1) ||
                     (qb >= sink_q0 && qb < sink_q1);
-                exact[kb] = (score > threshold || forced) ? 1.0f : 0.0f;
+                bool is_exact = score > threshold || forced;
+                if (token_peer && !is_exact) {
+                    float peer_score = 0.0f;
+                    for (int64_t c = 0; c < d; ++c) {
+                        peer_score += qmean_peer[c]*(km[kb*d + c] - kmean[c]);
+                    }
+                    peer_score *= log2s;
+                    const int64_t peer_band = kb - (qb ^ 1);
+                    const bool peer_forced = (peer_band >= -1 && peer_band <= 1) ||
+                        (kb >= sink_kv0 && kb < sink_kv1) ||
+                        ((qb ^ 1) >= sink_q0 && (qb ^ 1) < sink_q1);
+                    const bool peer_is_exact = peer_score > peer_threshold || peer_forced;
+                    if (!peer_is_exact) {
+                        is_exact = true;
+                    }
+                }
+                exact[kb] = is_exact ? 1.0f : 0.0f;
             }
 
             for (int64_t qi = 0; qi < qlen; ++qi) {
                 const int64_t row = qa + qi;
-                const float * qr = qd + head_base + (size_t) row*d;
+                const float * qr = qd + head_base + (size_t) row*rs;
                 float m = neg;
                 float den = 0.0f;
                 float qdot_kmean = 0.0f;
@@ -713,7 +765,7 @@ void ggml_compute_forward_tt_sol_attn(
                         continue;
                     }
                     for (int64_t i = 0; i < len; ++i) {
-                        const float * kr = kd + head_base + (size_t) (a + i)*d;
+                        const float * kr = kd + head_base + (size_t) (a + i)*rs;
                         float score = 0.0f;
                         for (int64_t c = 0; c < d; ++c) {
                             score += qr[c]*kr[c];
@@ -741,7 +793,7 @@ void ggml_compute_forward_tt_sol_attn(
                         continue;
                     }
                     for (int64_t i = 0; i < len; ++i) {
-                        const float * kr = kd + head_base + (size_t) (a + i)*d;
+                        const float * kr = kd + head_base + (size_t) (a + i)*rs;
                         float raw = 0.0f;
                         for (int64_t c = 0; c < d; ++c) {
                             raw += qr[c]*kr[c];
@@ -749,14 +801,14 @@ void ggml_compute_forward_tt_sol_attn(
                         const float score = (raw - qdot_kmean)*log2s;
                         const float p = exp2f(score - m);
                         den += p;
-                        const float * vr = vd + head_base + (size_t) (a + i)*d;
+                        const float * vr = vd + head_base + (size_t) (a + i)*rs;
                         for (int64_t c = 0; c < d; ++c) {
                             acc[c] += p*vr[c];
                         }
                     }
                 }
 
-                float * orow = od + head_base + (size_t) row*d;
+                float * orow = od + head_base + (size_t) row*rs;
                 const float inv = den > 1e-30f ? 1.0f/den : 0.0f;
                 for (int64_t c = 0; c < d; ++c) {
                     orow[c] = acc[c]*inv;
