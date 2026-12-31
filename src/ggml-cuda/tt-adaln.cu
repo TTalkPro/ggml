@@ -32,14 +32,21 @@ constexpr int CUDA_TT_ADALN_CH = 128;  // the channels per CTA
 constexpr int CUDA_TT_ADALN_TB = 128;  // the tokens per CTA
 constexpr int CUDA_TT_ADALN_NT = 128;  // the threads per CTA
 
+// the activation type: float, or a 16-bit type with a device-side conversion (nv_bfloat16)
+template <typename T> static __device__ __forceinline__ float tt_adaln_to_float(T v) { return (float) v; }
+template <typename T> static __device__ __forceinline__ T tt_adaln_from_float(float v) { return (T) v; }
+
 // one CTA: the channels [c0, c0+CH) and the tokens [t0, t0+TB)
+// X = the activation / output type (float or nv_bfloat16); the coefficients and the
+// arithmetic stay in F32, a 16-bit X is rounded once on the write.
+template <typename X>
 static __global__ void tt_adaln_kernel(
-        const float * __restrict__ x,
+        const X * __restrict__ x,
         const half  * __restrict__ w,
         const float * __restrict__ t,
         const half  * __restrict__ bias,
-        const float * __restrict__ other,
-        float * __restrict__ out,
+        const X * __restrict__ other,
+        X * __restrict__ out,
         const int D, const int T, const int K, const int N,
         const int b, const int j, const int mode) {
 
@@ -77,16 +84,16 @@ static __global__ void tt_adaln_kernel(
     const int t1 = min(t0 + CUDA_TT_ADALN_TB, T);
     for (int tt = t0; tt < t1; ++tt) {
         const size_t idx = (size_t)ch + (size_t)tt*D;
-        const float xv = x[idx];
+        const float xv = tt_adaln_to_float(x[idx]);
         float ov;
         if (mode == 0) {
             // the same order as the ggml elementwise path: mul, then add (no FMA)
             ov = __fmul_rn(xv, __fadd_rn(1.0f, scale));
             ov = __fadd_rn(ov, shift);
         } else {
-            ov = __fadd_rn(xv, __fmul_rn(other[idx], shift));
+            ov = __fadd_rn(xv, __fmul_rn(tt_adaln_to_float(other[idx]), shift));
         }
-        out[idx] = ov;
+        out[idx] = tt_adaln_from_float<X>(ov);
     }
 }
 
@@ -97,7 +104,8 @@ bool ggml_cuda_tt_adaln_supported(const ggml_tensor * op) {
         return false;
     }
 
-    if (op->type != GGML_TYPE_F32) {
+    // F32 or BF16 activations, the output has the type of x
+    if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
         return false;
     }
 
@@ -110,11 +118,11 @@ bool ggml_cuda_tt_adaln_supported(const ggml_tensor * op) {
     if (x == NULL || w == NULL || t == NULL || bias == NULL) {
         return false;
     }
-    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F16 ||
-        t->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F16) {
+    if ((x->type != GGML_TYPE_F32 && x->type != GGML_TYPE_BF16) || x->type != op->type ||
+        w->type != GGML_TYPE_F16 || t->type != GGML_TYPE_F32 || bias->type != GGML_TYPE_F16) {
         return false;
     }
-    if (other != NULL && other->type != GGML_TYPE_F32) {
+    if (other != NULL && other->type != x->type) {
         return false;
     }
     if (!ggml_is_contiguous(x) || !ggml_is_contiguous(w) || !ggml_is_contiguous(t) ||
@@ -182,14 +190,26 @@ void ggml_cuda_tt_adaln(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                       1);
     const dim3 threads(CUDA_TT_ADALN_NT, 1, 1);
 
-    ggml_cuda_kernel_launch(
-        tt_adaln_kernel,
-        ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream()),
-        (const float *) x->data,
-        (const half *) w->data,
-        (const float *) t->data,
-        (const half *) bias->data,
-        other != NULL ? (const float *) other->data : nullptr,
-        (float *) dst->data,
-        D, T, K, N, b, j, mode);
+    const auto lp = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+    if (x->type == GGML_TYPE_BF16) {
+        ggml_cuda_kernel_launch(
+            tt_adaln_kernel<nv_bfloat16>, lp,
+            (const nv_bfloat16 *) x->data,
+            (const half *) w->data,
+            (const float *) t->data,
+            (const half *) bias->data,
+            other != NULL ? (const nv_bfloat16 *) other->data : nullptr,
+            (nv_bfloat16 *) dst->data,
+            D, T, K, N, b, j, mode);
+    } else {
+        ggml_cuda_kernel_launch(
+            tt_adaln_kernel<float>, lp,
+            (const float *) x->data,
+            (const half *) w->data,
+            (const float *) t->data,
+            (const half *) bias->data,
+            other != NULL ? (const float *) other->data : nullptr,
+            (float *) dst->data,
+            D, T, K, N, b, j, mode);
+    }
 }

@@ -31,6 +31,7 @@ extern "C" {
 #define GGML_TT_OP_MOE_FFN       "tt_moe_ffn"
 #define GGML_TT_OP_SOL_ATTN      "tt_sol_attn"
 #define GGML_TT_OP_ADALN         "tt_adaln"
+#define GGML_TT_OP_H3V_QKV_PREP  "tt_h3v_qkv_prep"
 
 // parameter slots: op_params[GGML_INTERNAL_OP_PARAMS + slot]
 //
@@ -79,6 +80,11 @@ enum ggml_tt_param_slot {
     GGML_TT_PARAM_ADALN_MODE    = 3, // tt_adaln: 0 = mod (x*(1+scale)+shift), 1 = gate (x + other*gate)
     GGML_TT_PARAM_ADALN_K       = 4, // tt_adaln: the reduction width (the time dim)
     GGML_TT_PARAM_ADALN_N       = 5, // tt_adaln: the width of the projection output
+    GGML_TT_PARAM_QKV_PART      = 0, // tt_h3v_qkv_prep: 0 = q, 1 = k, 2 = v
+    GGML_TT_PARAM_QKV_HD        = 1, // tt_h3v_qkv_prep: the head dim
+    GGML_TT_PARAM_QKV_H         = 2, // tt_h3v_qkv_prep: the head count
+    GGML_TT_PARAM_QKV_EPS       = 3, // tt_h3v_qkv_prep: the rms norm eps (f32 bits)
+    GGML_TT_PARAM_QKV_ROT       = 4, // tt_h3v_qkv_prep: the rotated channel count (0 = no rope)
 
     GGML_TT_PARAM_N_SLOTS = 8, // number of int32 slots available
 };
@@ -651,11 +657,14 @@ static inline struct ggml_tensor * ggml_tt_sol_attn_ext(
 //   The [D, T] tensors use the ggml layout: ne0 = D is the fastest axis, so the element
 //   (c, t) is at c + t*D.
 //
-//   x     [D, T]  F32   the activation: the norm output in the mod mode, the residual in the gate mode
+//   x     [D, T]  F32 | BF16   the activation: the norm output in the mod mode, the residual in the gate mode
 //   w     [K, N]  F16   the adaln_proj weight, N = 18*D (the ggml layout: ne0 = K, ne1 = N)
 //   t     [K, M]  F32   the time embedding (M = the unique timesteps)
 //   bias  [N]    F16   the adaln_proj bias
-//   other [D, T]  F32   the gated branch (the gate mode only; NULL in the mod mode)
+//   other [D, T]  F32 | BF16   the gated branch (the gate mode only; NULL in the mod mode)
+//
+// The output has the type of x.  With a BF16 x the coefficients are still computed in
+// F32 and the result is rounded once on the write (the torch bf16 elementwise convention).
 //
 // parameters:
 //
@@ -690,10 +699,10 @@ static inline struct ggml_tensor * ggml_tt_adaln(
         int32_t               mode) {
 
     GGML_ASSERT(x != NULL && w != NULL && t != NULL && bias != NULL);
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16 && t->type == GGML_TYPE_F32);
+    GGML_ASSERT((x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && w->type == GGML_TYPE_F16 && t->type == GGML_TYPE_F32);
     GGML_ASSERT(bias->type == GGML_TYPE_F16);
     GGML_ASSERT(mode == 0 || mode == 1);
-    GGML_ASSERT(other == NULL || other->type == GGML_TYPE_F32);
+    GGML_ASSERT(other == NULL || other->type == x->type);
     GGML_ASSERT(other == NULL || (other->ne[0] == x->ne[0] && other->ne[1] == x->ne[1]));
     GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
 
@@ -701,7 +710,7 @@ static inline struct ggml_tensor * ggml_tt_adaln(
     const int n_args = other != NULL ? 5 : 4;
 
     struct ggml_tensor * out = ggml_custom_4d(
-            ctx, GGML_TYPE_F32, x->ne[0], x->ne[1], 1, 1,
+            ctx, x->type, x->ne[0], x->ne[1], 1, 1,
             args, n_args, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_ADALN));
 
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_B,    b);
@@ -710,6 +719,77 @@ static inline struct ggml_tensor * ggml_tt_adaln(
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_MODE, mode);
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_K,    (int32_t) w->ne[0]);
     ggml_tt_set_param_i32(out, GGML_TT_PARAM_ADALN_N,    (int32_t) w->ne[1]);
+
+    return out;
+}
+
+// tt_h3v_qkv_prep: rms-norm + half-plane RoPE + head layout for the H3 video DiT.
+//
+//   qkv  [3*H*HD, L]  F32 | BF16  the qkv projection output (H*HD channels per token)
+//   norm [HD]         F32 | BF16  the q/k rms-norm weights (NULL for part 2)
+//   cos  [ROT/2, L]   F32 | BF16  the RoPE cosine table (NULL when ROT == 0)
+//   sin  [ROT/2, L]   F32 | BF16  the RoPE sine table (NULL when ROT == 0)
+//
+// The output is exactly the layout consumed by ggml_flash_attn_ext:
+//
+//   part 0: q [HD, L, H] F32
+//   part 1: k [HD, L, H] F16
+//   part 2: v [HD, L, H] F16
+//
+// One (token, head) row is normalized in F32, the first ROT channels are rotated in F32
+// and the result is rounded only on the final write.  This replaces the old graph path
+// (three F32 norm kernels, seven F32 RoPE kernels and three casts/copies per block) and
+// also avoids the permute+cont normally required by attention_heads.
+//
+// The F32 cos/sin tables are read through BF16 on q/k.  Comfy converts the tables to the
+// activation dtype before RoPE; doing that in the kernel keeps the table cast out of the
+// graph.  Part 2 ignores cos/sin.
+static inline struct ggml_tensor * ggml_tt_h3v_qkv_prep(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * qkv,
+        struct ggml_tensor  * norm,
+        struct ggml_tensor  * cos,
+        struct ggml_tensor  * sin,
+        int32_t               part,
+        int32_t               heads,
+        float                 eps,
+        int32_t               rot) {
+
+    GGML_ASSERT(qkv != NULL && (norm != NULL || part == 2));
+    GGML_ASSERT((cos == NULL) == (sin == NULL));
+    GGML_ASSERT(rot == 0 || cos != NULL);
+    GGML_ASSERT(qkv->type == GGML_TYPE_F32 || qkv->type == GGML_TYPE_BF16);
+    if (norm != NULL) {
+        GGML_ASSERT(norm->type == GGML_TYPE_F32 || norm->type == GGML_TYPE_BF16);
+    }
+    GGML_ASSERT(part >= 0 && part <= 2);
+    GGML_ASSERT(qkv->ne[2] == 1 && qkv->ne[3] == 1);
+
+    const int64_t hd = norm->ne[0];
+    const int64_t inner = heads * hd;
+    const int64_t L = qkv->ne[1];
+    GGML_ASSERT(qkv->ne[0] == 3*inner);
+    GGML_ASSERT(rot % 2 == 0 && rot <= hd);
+    if (cos != NULL && part != 2) {
+        GGML_ASSERT(cos->ne[0] == rot/2 && cos->ne[1] == L);
+        GGML_ASSERT(sin->ne[0] == rot/2 && sin->ne[1] == L);
+        GGML_ASSERT((cos->type == GGML_TYPE_F32 || cos->type == GGML_TYPE_BF16) &&
+                    cos->type == sin->type);
+    }
+
+    const enum ggml_type out_type = part == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+
+    struct ggml_tensor * args[4] = { qkv, norm, cos, sin };
+
+    struct ggml_tensor * out = ggml_custom_4d(
+            ctx, out_type, hd, L, heads, 1,
+            args, 4, NULL, GGML_N_TASKS_MAX, ggml_tt_op_id(GGML_TT_OP_H3V_QKV_PREP));
+
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_QKV_PART, part);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_QKV_HD,   (int32_t) hd);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_QKV_H,    heads);
+    ggml_tt_set_param_f32(out, GGML_TT_PARAM_QKV_EPS,  eps);
+    ggml_tt_set_param_i32(out, GGML_TT_PARAM_QKV_ROT,  rot);
 
     return out;
 }

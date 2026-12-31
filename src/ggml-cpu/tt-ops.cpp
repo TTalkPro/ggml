@@ -1182,9 +1182,9 @@ void ggml_compute_forward_tt_adaln(
     const struct ggml_tensor * bias  = dst->src[3];
     const struct ggml_tensor * other = dst->src[4];
 
-    GGML_ASSERT(x->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16);
+    GGML_ASSERT((x->type == GGML_TYPE_F32 || x->type == GGML_TYPE_BF16) && w->type == GGML_TYPE_F16);
     GGML_ASSERT(t->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F16);
-    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type == x->type);  // F32 or BF16 activations, the output has the type of x
 
     const int64_t D = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_ADALN_D);
     const int64_t b = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_ADALN_B);
@@ -1225,22 +1225,151 @@ void ggml_compute_forward_tt_adaln(
         scale[c] = sc;
     }
 
-    // the ggml strides: ne0 = D is the fastest axis
-    GGML_ASSERT(x->nb[0] == sizeof(float) && x->nb[1] == (size_t) D*sizeof(float));
-    const size_t cstride = x->nb[0]/sizeof(float);
-    const size_t tstride = x->nb[1]/sizeof(float);
+    // the ggml strides: ne0 = D is the fastest axis; the element size is that of x (F32 or BF16)
+    const size_t es = ggml_element_size(x);
+    GGML_ASSERT(x->nb[0] == es && x->nb[1] == (size_t) D*es);
+    const size_t cstride = x->nb[0]/es;
+    const size_t tstride = x->nb[1]/es;
+    const bool bf16 = x->type == GGML_TYPE_BF16;
+    // a 16-bit activation is read through a device-independent F32 conversion and rounded on the write
+    auto ld = [&](const char * base, size_t idx) -> float {
+        if (!bf16) return *(const float *) (base + idx*sizeof(float));
+        ggml_bf16_t v;
+        memcpy(&v, base + idx*sizeof(ggml_bf16_t), sizeof(v));
+        return GGML_BF16_TO_FP32(v);
+    };
+    auto st = [&](size_t idx, float v) {
+        if (!bf16) { *(float *) (dstd + idx*sizeof(float)) = v; return; }
+        const ggml_bf16_t b = GGML_FP32_TO_BF16(v);
+        memcpy(dstd + idx*sizeof(ggml_bf16_t), &b, sizeof(b));
+    };
 
     const int64_t nrows = D*T;
     for (int64_t i = params->ith; i < nrows; i += params->nth) {
         const int64_t c = i % D;
         const int64_t t = i / D;
         const size_t idx = c*cstride + t*tstride;
-        const float xv = *(const float *) (xd + idx*sizeof(float));
+        const float xv = ld(xd, idx);
         if (mode == 0) {
-            *(float *) (dstd + idx*sizeof(float)) = xv*(1.0f + scale[c]) + shift[c];
+            st(idx, xv*(1.0f + scale[c]) + shift[c]);
         } else {
-            const float gv = *(const float *) (od + idx*sizeof(float));
-            *(float *) (dstd + idx*sizeof(float)) = xv + gv*shift[c];
+            const float gv = ld(od, idx);
+            st(idx, xv + gv*shift[c]);
+        }
+    }
+}
+
+// ggml_compute_forward_tt_h3v_qkv_prep
+//
+// The CPU reference for the H3 video DiT q/k/v attention prologue.  See include/ggml-tt.h
+// for the semantics.  The work is split over (token, head) rows; HD is only 128 in the
+// real model, so no intra-row threading is needed.
+
+static inline float tt_h3v_ld(const char * base, size_t idx, enum ggml_type type) {
+    if (type == GGML_TYPE_F32) {
+        float v;
+        memcpy(&v, base + idx*sizeof(float), sizeof(v));
+        return v;
+    }
+    ggml_bf16_t v;
+    memcpy(&v, base + idx*sizeof(ggml_bf16_t), sizeof(v));
+    return GGML_BF16_TO_FP32(v);
+}
+
+static inline float tt_h3v_rope_table(const char * base, size_t idx, enum ggml_type type, bool rope_part) {
+    const float v = tt_h3v_ld(base, idx, type);
+    // Comfy casts the tables to the activation dtype before RoPE.
+    if (!rope_part || type == GGML_TYPE_BF16) return v;
+    return GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(v));
+}
+
+void ggml_compute_forward_tt_h3v_qkv_prep(
+        const struct ggml_compute_params * params,
+        struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * qkv = dst->src[0];
+    const struct ggml_tensor * norm = dst->src[1];
+    const struct ggml_tensor * cos = dst->src[2];
+    const struct ggml_tensor * sin = dst->src[3];
+
+    const int32_t part = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_QKV_PART);
+    const int64_t hd = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_QKV_HD);
+    const int64_t H  = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_QKV_H);
+    const float eps  = ggml_tt_get_param_f32(dst, GGML_TT_PARAM_QKV_EPS);
+    const int64_t rot = ggml_tt_get_param_i32(dst, GGML_TT_PARAM_QKV_ROT);
+    const int64_t p = rot/2;
+    const int64_t L = qkv->ne[1];
+
+    GGML_ASSERT(dst->type == (part == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16));
+    GGML_ASSERT(qkv->nb[0] == ggml_element_size(qkv));
+    GGML_ASSERT(qkv->nb[1] == (size_t) qkv->ne[0]*ggml_element_size(qkv));
+    if (part != 2) {
+        GGML_ASSERT(norm->ne[0] == hd && norm->ne[1] == 1);
+    }
+    if (p > 0) {
+        GGML_ASSERT(cos->ne[0] == p && cos->ne[1] == L);
+        GGML_ASSERT(sin->ne[0] == p && sin->ne[1] == L);
+    }
+
+    const char * qd = (const char *) qkv->data;
+    const char * nd = (const char *) norm->data;
+    const char * cd = (const char *) cos->data;
+    const char * sd = (const char *) sin->data;
+    char * od = (char *) dst->data;
+    const int64_t inner = H*hd;
+    const int64_t in_off = part*inner;
+
+    const int64_t nrows = L*H;
+    for (int64_t row = params->ith; row < nrows; row += params->nth) {
+        const int64_t t = row % L;
+        const int64_t h = row / L;
+        const int64_t in0 = in_off + h*hd + t*qkv->ne[0];
+        const size_t out0 = (size_t) t*hd + (size_t) h*L*hd;
+
+        float ss = 0.0f;
+        if (part != 2) {
+            for (int64_t d = 0; d < hd; d++) {
+                const float x = tt_h3v_ld(qd, in0 + d, qkv->type);
+                ss += x*x;
+            }
+        }
+        const float scale = part == 2 ? 0.0f : 1.0f/sqrtf(ss/(float) hd + eps);
+
+        for (int64_t d = 0; d < hd; d++) {
+            float out;
+            if (part == 2) {
+                out = tt_h3v_ld(qd, in0 + d, qkv->type);
+            } else {
+                const float nx = tt_h3v_ld(qd, in0 + d, qkv->type)*scale*
+                                 tt_h3v_ld(nd, d, norm->type);
+                if (rot == 0) {
+                    out = nx;
+                } else if (d < p) {
+                    const float xb = tt_h3v_ld(qd, in0 + d + p, qkv->type)*scale*
+                                     tt_h3v_ld(nd, d + p, norm->type);
+                    const float c = tt_h3v_rope_table(cd, t*p + d, cos->type, true);
+                    const float s = tt_h3v_rope_table(sd, t*p + d, sin->type, true);
+                    out = nx*c - xb*s;
+                } else if (d < rot) {
+                    const int64_t j = d - p;
+                    const float xa = tt_h3v_ld(qd, in0 + j, qkv->type)*scale*
+                                     tt_h3v_ld(nd, j, norm->type);
+                    const float xb = tt_h3v_ld(qd, in0 + j + p, qkv->type)*scale*
+                                     tt_h3v_ld(nd, j + p, norm->type);
+                    const float c = tt_h3v_rope_table(cd, t*p + j, cos->type, true);
+                    const float s = tt_h3v_rope_table(sd, t*p + j, sin->type, true);
+                    out = xa*s + xb*c;
+                } else {
+                    out = nx;
+                }
+            }
+
+            if (dst->type == GGML_TYPE_F32) {
+                memcpy(od + (out0 + d)*sizeof(float), &out, sizeof(out));
+            } else {
+                const ggml_fp16_t v = GGML_FP32_TO_FP16(out);
+                memcpy(od + (out0 + d)*sizeof(v), &v, sizeof(v));
+            }
         }
     }
 }

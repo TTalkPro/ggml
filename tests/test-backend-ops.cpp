@@ -17061,6 +17061,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // [KEELSON S-87 M6] long non-causal prefill (H3 video DiT shape family): many query rows, MHA (ncols2 == 1),
+    //     dense or no mask. Exercises the 128/256-rows-per-CTA MMA path (GGML_CUDA_FA_KERNEL=mma128 | mma256).
+    for (int nb : { 300, 1024, }) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 2048, nb, false, false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 2, {1, 1}, 2048, nb, true,  false, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+    }
+
     test_cases.emplace_back(new test_flash_attn_ext_q8_signed_values());
 
     // asymmetric head_dim (hsk != hsv) with one or both sides not 64-aligned

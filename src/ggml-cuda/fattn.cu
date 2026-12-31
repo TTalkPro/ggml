@@ -82,6 +82,8 @@ DECL_FATTN_MASK(8);
 DECL_FATTN_MASK(16);
 DECL_FATTN_MASK(32);
 DECL_FATTN_MASK(64);
+DECL_FATTN_MASK(128);  // [KEELSON S-87 M6] 128/256 query rows per CTA (long non-causal sequences)
+DECL_FATTN_MASK(256);
 
 #undef DECL_FATTN_MASK
 
@@ -390,6 +392,31 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     // (the per-query reduction order of the mma kernels depends on the query
     // tile width, so larger tiles are not bitwise identical to the decode).
     const int64_t ne1_eff = ggml_cuda_tinv_mmvq() ? 1 : Q->ne[1];
+
+    // [KEELSON S-87 M6] 128 query rows per CTA for long non-causal sequences (H3 video DiT: 29k-63k query rows, no mask).
+    //     Every CTA streams the whole K/V of its head (29k rows x 128 x F16 x 2 = 15 MB), so the kernel is bound by
+    //     K/V bytes, not by mma throughput. Doubling the rows per CTA halves that traffic.
+    //     Default on for more than 256 query rows (measured: H3 video DiT 29k rows, 787 -> 490 ms per attention,
+    //     57.5 vs 74.1 s per step; test-backend-ops FLASH_ATTN_EXT kv=2048 nb=300/1024 OK with and without mask).
+    //     GGML_CUDA_FA_KERNEL=mma64 forces the 64-row tile, mma256 the 256-row one (A/B).
+    //     Only compiled for DKQ = DV = 128, F16 K/V.
+    if constexpr (DKQ == 128 && DV == 128 && ncols2 == 1 && type_K == GGML_TYPE_F16 && type_V == GGML_TYPE_F16) {
+        static const int wide_env = []() {
+            const char * e = getenv("GGML_CUDA_FA_KERNEL");
+            const std::string k(e ? e : "");
+            if (k == "mma64")                              { return 64; }
+            if (k == "mma256")                             { return 256; }
+            return 128;
+        }();
+        if (wide_env == 128 && ne1_eff > 256) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 128, 1, type_K, type_V>(ctx, dst);
+            return;
+        }
+        if (wide_env == 256 && ne1_eff > 256) {
+            ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 256, 1, type_K, type_V>(ctx, dst);
+            return;
+        }
+    }
 
 #if !defined(GGML_USE_MUSA)
     if constexpr (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
@@ -849,6 +876,27 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) KQV->op_params + 1, sizeof(float));
+
+    // [KEELSON S-87 M6 DEBUG] opt-in kernel override for A/B measurements on long non-causal sequences
+    //     (the H3 video DiT: 29k-63k query rows, no mask): GGML_CUDA_FA_KERNEL=tile | mma | vec.
+    //     The override only applies where the kernel can run at all; otherwise the normal heuristics decide.
+    {
+        static const char * fa_kernel_env = getenv("GGML_CUDA_FA_KERNEL");
+        if (fa_kernel_env != nullptr && !ggml_flash_attn_ext_has_bias(dst) && !kv_rows) {
+            const std::string k(fa_kernel_env);
+            const bool turing = turing_mma_available(ggml_cuda_info().devices[device].cc);
+            if (k == "tile" && volta_mma_available(ggml_cuda_info().devices[device].cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
+                return BEST_FATTN_KERNEL_TILE;
+            }
+            if (k == "mma" && turing) {
+                return BEST_FATTN_KERNEL_MMA_F16;
+            }
+            if (k == "vec" && Q->ne[0] <= 256 && Q->ne[0] % 64 == 0 && Q->ne[0] != 192 && K->ne[1] % FATTN_KQ_STRIDE == 0 &&
+                    ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) != nullptr) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
+        }
+    }
 
     // The effective batch size for the kernel can be increased by gqa_ratio.
     // The kernel versions without this optimization are also used for ALiBi, if there is no mask, if the mask has a head dimension,
