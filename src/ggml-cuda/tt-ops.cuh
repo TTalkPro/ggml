@@ -40,6 +40,9 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 bool ggml_cuda_tt_adaln_supported(const ggml_tensor * op);
 void ggml_cuda_tt_adaln(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+bool ggml_cuda_tt_h3v_qkv_prep_supported(const ggml_tensor * op);
+void ggml_cuda_tt_h3v_qkv_prep(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+
 bool ggml_cuda_tt_gdn_step_supported(const ggml_tensor * op);
 void ggml_cuda_tt_gdn_step(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 

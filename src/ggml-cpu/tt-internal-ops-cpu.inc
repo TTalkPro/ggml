@@ -4,6 +4,7 @@
     { GGML_TT_OP_Q8_HEAD_SCREEN, ggml_compute_forward_tt_q8_head_screen },
     { GGML_TT_OP_SOL_ATTN, ggml_compute_forward_tt_sol_attn },
     { GGML_TT_OP_ADALN, ggml_compute_forward_tt_adaln },
+    { GGML_TT_OP_H3V_QKV_PREP, ggml_compute_forward_tt_h3v_qkv_prep },
     { GGML_TT_OP_GDN_STEP, ggml_compute_forward_tt_gdn_step },
     { GGML_TT_OP_MOE_FFN, ggml_compute_forward_tt_moe_ffn },
     { GGML_TT_OP_MOE_ROUTE_PUBLISH, ggml_compute_forward_tt_moe_route_publish },

@@ -19,6 +19,7 @@ void ggml_compute_forward_tt_qwen4_hc_read(const struct ggml_compute_params * pa
 void ggml_compute_forward_tt_q8_head_screen(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tt_sol_attn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tt_adaln(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_tt_h3v_qkv_prep(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tt_gdn_step(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tt_moe_ffn(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tt_moe_route_publish(const struct ggml_compute_params * params, struct ggml_tensor * dst);
