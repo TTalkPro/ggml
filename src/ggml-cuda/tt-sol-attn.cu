@@ -37,6 +37,24 @@ constexpr int   CUDA_TT_SOL_MAX_D   = 128;
 constexpr int   CUDA_TT_SOL_THREADS = 128;
 constexpr float CUDA_TT_SOL_NEG     = -3.4e38f;
 
+// The inputs are F32 (the CPU reference / graph A/B) or BF16 (the H3 video DiT's bf16
+// activation tier).  The kernels take void * plus a uniform bf16 flag and convert to F32 on
+// load; the arithmetic stays F32.  (A templated kernel here trips nvcc 13.5 sm_121a stub
+// generation: __wrapper__device_stub drops a parameter, so we keep it non-template.)
+__device__ __forceinline__ float tt_sol_ld(const void * p, size_t i, bool bf16) {
+    return bf16 ? __bfloat162float(((const nv_bfloat16 *) p)[i]) : ((const float *) p)[i];
+}
+__device__ __forceinline__ float4 tt_sol_ld4(const void * p, size_t i, bool bf16) {
+    if (bf16) {
+        const nv_bfloat16 * q = (const nv_bfloat16 *) p + i;
+        const float2 a = __bfloat1622float2(*(const __nv_bfloat162 *) q);
+        const float2 b = __bfloat1622float2(*(const __nv_bfloat162 *) (q + 2));
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+    const float * f = (const float *) p + i;
+    return *(const float4 *) f;
+}
+
 // the fast path: one CTA per (query block, unit)
 constexpr int   CUDA_TT_SOL_QB_THREADS = 256;   // 8 warps
 constexpr int   CUDA_TT_SOL_QB_ROWS    = 64;    // the rows of a query/key block
@@ -105,12 +123,13 @@ static __device__ __forceinline__ float tt_sol_reduce_max(float v, float * sm) {
 }
 
 // the mean K and the sum V of every block
-static __global__ void tt_sol_pool(
-        const float * GGML_CUDA_RESTRICT k,
-        const float * GGML_CUDA_RESTRICT v,
+__global__ void tt_sol_pool(
+        const void * k,
+        const void * v,
         float       * GGML_CUDA_RESTRICT km,
         float       * GGML_CUDA_RESTRICT vs,
         const int d,
+        const bool bf16,
         const int rs,
         const int t,
         const int block,
@@ -133,8 +152,8 @@ static __global__ void tt_sol_pool(
     float vs_v = 0.0f;
     for (int64_t i = 0; i < len; ++i) {
         const size_t off = base + (size_t) (a + i)*rs + c;
-        km_v += k[off];
-        vs_v += v[off];
+        km_v += tt_sol_ld(k, off, bf16);
+        vs_v += tt_sol_ld(v, off, bf16);
     }
 
     const size_t out = ((size_t) bh*nk + b)*d + c;
@@ -176,14 +195,15 @@ static __global__ void tt_sol_stats(
 }
 
 // the routing of the (query block, key block) pairs
-static __global__ void tt_sol_route(
-        const float * GGML_CUDA_RESTRICT q,
+__global__ void tt_sol_route(
+        const void * q,
         const float * GGML_CUDA_RESTRICT km,
         const float * GGML_CUDA_RESTRICT kmean,
         const float * GGML_CUDA_RESTRICT kvar,
         float       * GGML_CUDA_RESTRICT scores,
         uint8_t     * GGML_CUDA_RESTRICT exact,
         const int d,
+        const bool bf16,
         const int rs,
         const int t,
         const int block,
@@ -216,7 +236,7 @@ static __global__ void tt_sol_route(
     float qsum = 0.0f;
     if (c < d) {
         for (int64_t i = 0; i < qlen; ++i) {
-            qsum += q[base + (size_t) (a + i)*rs + c];
+            qsum += tt_sol_ld(q, base + (size_t) (a + i)*rs + c, bf16);
         }
         qm[c] = qsum/(float) qlen;
     }
@@ -234,7 +254,7 @@ static __global__ void tt_sol_route(
         if (c < d) {
             float qsum_peer = 0.0f;
             for (int64_t i = 0; i < peer_len; ++i) {
-                qsum_peer += q[base + (size_t) (peer_a + i)*rs + c];
+                qsum_peer += tt_sol_ld(q, base + (size_t) (peer_a + i)*rs + c, bf16);
             }
             qm_peer[c] = peer_len > 0 ? qsum_peer/(float) peer_len : 0.0f;
         }
@@ -298,10 +318,10 @@ static __global__ void tt_sol_route(
 }
 
 // the softmax of one row: the exact blocks and the pooled tails in one sum
-static __global__ void tt_sol_exact(
-        const float * GGML_CUDA_RESTRICT q,
-        const float * GGML_CUDA_RESTRICT k,
-        const float * GGML_CUDA_RESTRICT v,
+__global__ void tt_sol_exact(
+        const void * q,
+        const void * k,
+        const void * v,
         const float * GGML_CUDA_RESTRICT vs,
         const float * GGML_CUDA_RESTRICT kmean,
         const float * GGML_CUDA_RESTRICT scores,
@@ -313,7 +333,8 @@ static __global__ void tt_sol_exact(
         const int block,
         const int nk,
         const int nq,
-        const float log2s) {
+        const float log2s,
+        const bool bf16) {
 
     extern __shared__ float sh[];
 
@@ -329,7 +350,7 @@ static __global__ void tt_sol_exact(
     const int     qb   = row/block;
     const size_t  base = (size_t) bh*d;
 
-    const float qv = (c < d) ? q[base + (size_t) row*rs + c] : 0.0f;
+    const float qv = (c < d) ? tt_sol_ld(q, base + (size_t) row*rs + c, bf16) : 0.0f;
     if (c < d) {
         qrow[c] = qv;
     }
@@ -377,9 +398,9 @@ static __global__ void tt_sol_exact(
 
         for (int64_t i = warp; i < len; i += nw) {
             float s = 0.0f;
-            const float * kr = k + base + (size_t) (a + i)*rs;
+            
             for (int j = lane; j < d; j += 32) {
-                s += qrow[j]*kr[j];
+                s += qrow[j]*tt_sol_ld(k, base + (size_t) (a + i)*rs + j, bf16);
             }
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
@@ -408,7 +429,7 @@ static __global__ void tt_sol_exact(
             const float p = exp2f(score - m);
             den += p;
             if (c < d) {
-                acc += p*v[base + (size_t) (a + i)*rs + c];
+                acc += p*tt_sol_ld(v, base + (size_t) (a + i)*rs + c, bf16);
             }
         }
 
@@ -439,10 +460,10 @@ static __global__ void tt_sol_exact(
 //
 // The head dimension of the fast path is 128 (the H3 layout); the other shapes
 // fall back to tt_sol_exact (one CTA per row).
-static __global__ void tt_sol_qblock(
-        const float * GGML_CUDA_RESTRICT q,
-        const float * GGML_CUDA_RESTRICT k,
-        const float * GGML_CUDA_RESTRICT v,
+__global__ void tt_sol_qblock(
+        const void * q,
+        const void * k,
+        const void * v,
         const float * GGML_CUDA_RESTRICT vs,
         const float * GGML_CUDA_RESTRICT kmean,
         const float * GGML_CUDA_RESTRICT scores,
@@ -454,7 +475,8 @@ static __global__ void tt_sol_qblock(
         const int block,
         const int nk,
         const int nq,
-        const float log2s) {
+        const float log2s,
+        const bool bf16) {
 
     extern __shared__ float sh[];
 
@@ -551,10 +573,9 @@ static __global__ void tt_sol_qblock(
         qdot[i] = 0.0f;
         const int64_t row = qa + r0 + i;
         if (row < t) {
-            const float * qp = q + base + (size_t) row*rs;
             float s = 0.0f;
             for (int c = 0; c < d; ++c) {
-                s += qp[c]*kms[c];
+                s += tt_sol_ld(q, base + (size_t) row*rs + c, bf16)*kms[c];
             }
             qdot[i] = s;
         }
@@ -595,10 +616,10 @@ static __global__ void tt_sol_qblock(
             for (int idx = tid; idx < CUDA_TT_SOL_QB_ROWS*CUDA_TT_SOL_QB_DC; idx += CUDA_TT_SOL_QB_THREADS) {
                 const int r  = idx/CUDA_TT_SOL_QB_DC;
                 const int dd = idx%CUDA_TT_SOL_QB_DC;
-                qc[r*36 + dd] = (r < qlen && dc + dd < d) ? q[base + (size_t) (qa + r)*rs + dc + dd] : 0.0f;
+                qc[r*36 + dd] = (r < qlen && dc + dd < d) ? tt_sol_ld(q, base + (size_t) (qa + r)*rs + dc + dd, bf16) : 0.0f;
 
                 const int64_t krow = ka + r;
-                kc[r*36 + dd] = (krow < t) ? k[base + (size_t) krow*rs + dc + dd] : 0.0f;
+                kc[r*36 + dd] = (krow < t) ? tt_sol_ld(k, base + (size_t) krow*rs + dc + dd, bf16) : 0.0f;
             }
             __syncthreads();
 
@@ -698,8 +719,7 @@ static __global__ void tt_sol_qblock(
             }
 
             for (int j = 0; j < klen; ++j) {
-                const float * vp = v + base + (size_t) (ka + j)*rs + c0;
-                const float4 vv = *(const float4 *) vp;
+                const float4 vv = tt_sol_ld4(v, base + (size_t) (ka + j)*rs + c0, bf16);
 
                 float p[8];
 #pragma unroll
@@ -758,7 +778,8 @@ bool ggml_cuda_tt_sol_attn_supported(const ggml_tensor * op) {
     if (q == NULL || k == NULL || v == NULL) {
         return false;
     }
-    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_F32 || v->type != GGML_TYPE_F32) {
+    if (q->type != k->type || q->type != v->type ||
+        (q->type != GGML_TYPE_F32 && q->type != GGML_TYPE_BF16)) {
         return false;
     }
     if (!ggml_is_contiguous(q) || !ggml_is_contiguous(k) || !ggml_is_contiguous(v) || !ggml_is_contiguous(op)) {
@@ -849,14 +870,16 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool_alloc<float>   scores(ctx.pool(), (size_t) bh*nq*nk);
     ggml_cuda_pool_alloc<uint8_t> exact (ctx.pool(), (size_t) bh*nq*nk);
 
+    const bool bf16 = q->type == GGML_TYPE_BF16;
+
     ggml_cuda_kernel_launch(
         tt_sol_pool,
         ggml_cuda_kernel_launch_params(dim3(nk, bh, 1), dim3(CUDA_TT_SOL_THREADS, 1, 1), 0, ctx.stream()),
-        (const float *) k->data,
-        (const float *) v->data,
+        k->data,
+        v->data,
         km.get(),
         vs.get(),
-        d, rs, t, block, nk);
+        d, bf16, rs, t, block, nk);
 
     ggml_cuda_kernel_launch(
         tt_sol_stats,
@@ -869,13 +892,13 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_kernel_launch(
         tt_sol_route,
         ggml_cuda_kernel_launch_params(dim3(nq, bh, 1), dim3(CUDA_TT_SOL_THREADS, 1, 1), 0, ctx.stream()),
-        (const float *) q->data,
+        q->data,
         km.get(),
         kmean.get(),
         kvar.get(),
         scores.get(),
         exact.get(),
-        d, rs, t, block, nk, nq, tau, log2s, sink_kv0, sink_kv1, sink_q0, sink_q1,
+        d, bf16, rs, t, block, nk, nq, tau, log2s, sink_kv0, sink_kv1, sink_q0, sink_q1,
         token_aug);
 
     // the fast path: the head dimension of 128 and the blocks of at most 64 rows
@@ -888,15 +911,15 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         ggml_cuda_kernel_launch(
             tt_sol_qblock,
             ggml_cuda_kernel_launch_params(dim3(nq, bh, 1), dim3(CUDA_TT_SOL_QB_THREADS, 1, 1), shmem, ctx.stream()),
-            (const float *) q->data,
-            (const float *) k->data,
-            (const float *) v->data,
+            q->data,
+            k->data,
+            v->data,
             vs.get(),
             kmean.get(),
             scores.get(),
             exact.get(),
             (float *) dst->data,
-            d, rs, t, block, nk, nq, log2s);
+            d, rs, t, block, nk, nq, log2s, bf16);
 
         return;
     }
@@ -906,13 +929,13 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_kernel_launch(
         tt_sol_exact,
         ggml_cuda_kernel_launch_params(dim3(t, bh, 1), dim3(CUDA_TT_SOL_THREADS, 1, 1), shmem, ctx.stream()),
-        (const float *) q->data,
-        (const float *) k->data,
-        (const float *) v->data,
+        q->data,
+        k->data,
+        v->data,
         vs.get(),
         kmean.get(),
         scores.get(),
         exact.get(),
         (float *) dst->data,
-        d, rs, t, block, nk, nq, log2s);
+        d, rs, t, block, nk, nq, log2s, bf16);
 }

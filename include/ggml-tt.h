@@ -574,7 +574,7 @@ static inline struct ggml_tensor * ggml_tt_moe_ffn(
 // key_bias = NULL, block_len = NULL and coarse_gate = NULL.  The inputs are the
 // tensors produced by the attention builders:
 //
-//   q/k/v [D, H, T, N] F32 contiguous
+//   q/k/v [D, H, T, N] F32 | BF16 contiguous (the kernels convert to F32 on load)
 //
 // (a token row is D contiguous floats and the heads of a token follow each
 // other, so the unit (head h, batch n) reads its rows at (h + H*n)*D + r*D*H.)
@@ -603,7 +603,8 @@ static inline struct ggml_tensor * ggml_tt_sol_attn(
         int32_t               sink_q1) {
 
     GGML_ASSERT(q != NULL && k != NULL && v != NULL);
-    GGML_ASSERT(q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32);
+    GGML_ASSERT(q->type == k->type && q->type == v->type &&
+           (q->type == GGML_TYPE_F32 || q->type == GGML_TYPE_BF16));
     GGML_ASSERT(q->ne[0] == k->ne[0] && q->ne[1] == k->ne[1] && q->ne[2] == k->ne[2] && q->ne[3] == k->ne[3]);
     GGML_ASSERT(v->ne[0] == k->ne[0] && v->ne[1] == k->ne[1] && v->ne[2] == k->ne[2] && v->ne[3] == k->ne[3]);
     GGML_ASSERT(q->ne[0] >= 1 && q->ne[1] >= 1 && q->ne[2] >= 1 && q->ne[3] >= 1);
