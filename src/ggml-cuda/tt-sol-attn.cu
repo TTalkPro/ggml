@@ -2,7 +2,11 @@
 
 #include "ggml-tt.h"
 
+#include "common-arch.cuh"
+
 #include <cfloat>
+#include <cstring>
+#include <cstdlib>
 #include <cstdint>
 
 // tt_sol_attn: the block-sparse attention with a pooled summary tail (S-87 M3)
@@ -760,7 +764,431 @@ __global__ void tt_sol_qblock(
     }
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// tt_sol_qblock_mma: the tensor-core fast path (bf16 Q/K/V, D == 128, block == 64)
+//
+// The same math as tt_sol_qblock (the pooled tail, the q·kmean offset, the exact /
+// pooled decision of tt_sol_route), with the exact part on the tensor cores
+// (S-87 M7: the scalar path needs 217 s/step at 29k rows, 4x the dense flash).
+//
+//   one CTA (256 threads = 8 warps) per (query block, unit)
+//   warp w owns the query rows [16·(w & 3), +16); the warps w and w+4 own the same rows.
+//     QK^T  warp w takes the keys [32·(w >> 2), +32)   of the key block  (4 m16n8k16 tiles x 8 k-steps)
+//     P·V   warp w takes the channels [64·(w >> 2), +64)                (8 m16n8k16 tiles x 4 k-steps)
+//   The row max / sum of the softmax cross the two warps of a row tile through shared memory.
+//
+//   The mma accumulates q·k in F32 from the bf16 operands: the products are exact and only
+//   the summation order differs from the scalar path.  P is rounded to bf16 for the P·V mma
+//   (the flash-attn kernels of this repo do the same).
+// ─────────────────────────────────────────────────────────────────────────────
+
+constexpr int CUDA_TT_SOL_MMA_THREADS = 256;
+constexpr int CUDA_TT_SOL_MMA_QS      = 128;  // the row stride of the Q tile (bf16)
+constexpr int CUDA_TT_SOL_MMA_KVS     = 128;  // the row stride of the K / V tile (bf16)
+constexpr int CUDA_TT_SOL_MMA_PS      = 72;   // the row stride of the P tile (bf16, padded against bank conflicts)
+
+__device__ __forceinline__ void tt_sol_ldsm_x4(uint32_t (&r)[4], const void * p) {
+#if defined(TURING_MMA_AVAILABLE)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.b16 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "l"(p));
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+#endif
+}
+
+__device__ __forceinline__ void tt_sol_ldsm_x2_trans(uint32_t (&r)[2], const void * p) {
+#if defined(TURING_MMA_AVAILABLE)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.b16 {%0, %1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "l"(p));
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+#endif
+}
+
+__device__ __forceinline__ void tt_sol_ldsm_x2(uint32_t (&r)[2], const void * p) {
+#if defined(TURING_MMA_AVAILABLE)
+    asm volatile("ldmatrix.sync.aligned.m8n8.x2.b16 {%0, %1}, [%2];"
+                 : "=r"(r[0]), "=r"(r[1])
+                 : "l"(p));
+#else
+    GGML_UNUSED(p);
+    NO_DEVICE_CODE;
+#endif
+}
+
+__device__ __forceinline__ void tt_sol_mma_bf16(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#else
+    GGML_UNUSED(a);
+    GGML_UNUSED(b);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// the address of the A fragment (m16 k16, row-major tile at [r0][k0] of the row-stride `st` tile)
+__device__ __forceinline__ const nv_bfloat16 * tt_sol_mma_a_addr(const nv_bfloat16 * s, const int st, const int r0, const int k0, const int lane) {
+    const int m = lane >> 3;              // the matrix 0..3
+    const int r = r0 + (lane & 7) + ((m & 1) ? 8 : 0);
+    const int c = k0 + ((m >> 1) ? 8 : 0);
+    return s + r*st + c;
+}
+
+// the address of the B fragment of the P·V mma (k16 n8; V is stored [key][channel] = [k][n],
+//   loaded transposed with ldmatrix.x2.trans: lanes 0-7 the rows k 0-7, lanes 8-15 the rows k 8-15)
+__device__ __forceinline__ const nv_bfloat16 * tt_sol_mma_b_addr(const nv_bfloat16 * s, const int st, const int r0, const int c0, const int lane) {
+    const int r = r0 + (lane & 15);
+    return s + r*st + c0;
+}
+
+// the address of the B fragment of the QK^T mma (k16 n8; K is stored [key][channel] = [n][k], i.e. the
+//   "col" layout of the mma as is: ldmatrix.x2, lanes 0-7 the keys n 0-7 at k 0-7, lanes 8-15 the same
+//   keys at k 8-15)
+__device__ __forceinline__ const nv_bfloat16 * tt_sol_mma_bT_addr(const nv_bfloat16 * s, const int st, const int n0, const int k0, const int lane) {
+    const int r = n0 + (lane & 7);
+    const int c = k0 + ((lane >> 3) & 1)*8;
+    return s + r*st + c;
+}
+
+__global__ void tt_sol_qblock_mma(
+        const void * q,
+        const void * k,
+        const void * v,
+        const float * GGML_CUDA_RESTRICT vs,
+        const float * GGML_CUDA_RESTRICT kmean,
+        const float * GGML_CUDA_RESTRICT scores,
+        const uint8_t * GGML_CUDA_RESTRICT exact,
+        float       * GGML_CUDA_RESTRICT out,
+        const int rs,
+        const int t,
+        const int block,
+        const int nk,
+        const int nq,
+        const float log2s) {
+
+    extern __shared__ float sh[];
+
+    // the dynamic shared memory is aligned to 16 bytes here (ldmatrix needs it)
+    char * shm = (char *) (((uintptr_t) sh + 15) & ~(uintptr_t) 15);
+    nv_bfloat16 * qs   = (nv_bfloat16 *) shm;                       // 64*128: the Q tile
+    nv_bfloat16 * kvs  = qs + CUDA_TT_SOL_MMA_QS*64;                // 64*128: the K tile, then the V tile
+    nv_bfloat16 * ps   = kvs + CUDA_TT_SOL_MMA_KVS*64;              // 64*72:  the P tile
+    float * kms        = (float *) (ps + CUDA_TT_SOL_MMA_PS*64);    // 128: the mean of K
+    float * apool      = kms + CUDA_TT_SOL_MAX_D;                   // 128: the pooled tail
+    float * qdots      = apool + CUDA_TT_SOL_MAX_D;                 // 64:  q·kmean of every row
+    float * mrow       = qdots + 64;                                // 64:  the maximum of every row
+    float * drow       = mrow + 64;                                 // 64:  the denominator of every row
+    float * mloc       = drow + 64;                                 // 64*2: the per-warp-pair halves of the max / sum
+    float * dloc       = mloc + 128;                                // 64*2
+    float * red        = dloc + 128;                                // 8:   the block reductions of the pool tail
+    uint8_t * sexact   = (uint8_t *) (red + 8);                     // nk:  the exact flags of the query block
+    static_assert(CUDA_TT_SOL_MMA_THREADS/32 <= 8, "the reduction scratch has room for the warps");
+
+    ggml_cuda_pdl_sync();
+
+    const int     tid   = threadIdx.x;
+    const int     lane  = threadIdx.x & 31;
+    const int     warp  = threadIdx.x >> 5;
+    const int     rt    = warp & 3;       // the row tile of this warp
+    const int     khalf = warp >> 2;      // the key half (QK^T) / the channel half (P·V)
+    const int     qb    = blockIdx.x;
+    const int64_t bh    = blockIdx.y;
+    const int64_t qa    = (int64_t) qb*block;
+    const int     qlen  = (int) min((int64_t) block, (int64_t) t - qa);
+    const size_t  base  = (size_t) bh*CUDA_TT_SOL_MAX_D;
+    const size_t  pair0 = (size_t) bh*nq + qb;
+
+    // the initialization of the shared state
+    for (int idx = tid; idx < 64; idx += CUDA_TT_SOL_MMA_THREADS) {
+        mrow[idx] = CUDA_TT_SOL_NEG;
+        drow[idx] = 0.0f;
+    }
+    for (int idx = tid; idx < CUDA_TT_SOL_MAX_D; idx += CUDA_TT_SOL_MMA_THREADS) {
+        kms  [idx] = kmean[(size_t) bh*CUDA_TT_SOL_MAX_D + idx];
+        apool[idx] = 0.0f;
+    }
+    for (int idx = tid; idx < nk; idx += CUDA_TT_SOL_MMA_THREADS) {
+        sexact[idx] = exact[pair0*nk + idx];
+    }
+
+    // the Q tile (the rows beyond the end of the sequence are zero)
+    {
+        const int4 * qg = (const int4 *) ((const nv_bfloat16 *) q + base + qa*rs);
+        for (int idx = tid; idx < 64*CUDA_TT_SOL_MMA_QS/8; idx += CUDA_TT_SOL_MMA_THREADS) {
+            const int r  = idx/(CUDA_TT_SOL_MMA_QS/8);
+            const int c8 = (idx%(CUDA_TT_SOL_MMA_QS/8))*8;
+            ((int4 *) qs)[idx] = (r < qlen) ? qg[r*(rs/8) + c8/8] : make_int4(0, 0, 0, 0);
+        }
+    }
+    __syncthreads();
+
+    // q·kmean of every row (the offset of the exact scores), one row per thread
+    if (tid < 64 && tid < qlen) {
+        float s = 0.0f;
+#pragma unroll 8
+        for (int c = 0; c < CUDA_TT_SOL_MAX_D; ++c) {
+            s += __bfloat162float(qs[tid*CUDA_TT_SOL_MMA_QS + c])*kms[c];
+        }
+        qdots[tid] = s;
+    } else if (tid < 64) {
+        qdots[tid] = 0.0f;
+    }
+
+    // the pooled tail: the same for every row of the query block
+    float lm = CUDA_TT_SOL_NEG;
+    for (int kb = tid; kb < nk; kb += CUDA_TT_SOL_MMA_THREADS) {
+        if (sexact[kb] == 0) {
+            lm = fmaxf(lm, scores[pair0*nk + kb]);
+        }
+    }
+    const float m_pool = tt_sol_reduce_max(lm, red);
+
+    float den_pool = 0.0f;
+    for (int kb = tid; kb < nk; kb += CUDA_TT_SOL_MMA_THREADS) {
+        if (sexact[kb] != 0) {
+            continue;
+        }
+        const int64_t a   = (int64_t) kb*block;
+        const int     len = (int) min((int64_t) block, (int64_t) t - a);
+        den_pool += exp2f(scores[pair0*nk + kb] - m_pool)*(float) len;
+    }
+    if (tid < CUDA_TT_SOL_MAX_D) {
+        float acc = 0.0f;
+        for (int kb = 0; kb < nk; ++kb) {
+            if (sexact[kb] != 0) {
+                continue;
+            }
+            acc += exp2f(scores[pair0*nk + kb] - m_pool)*vs[((size_t) bh*nk + kb)*CUDA_TT_SOL_MAX_D + tid];
+        }
+        apool[tid] = acc;
+    }
+    den_pool = tt_sol_reduce_sum(den_pool, red);
+    __syncthreads();
+
+    // the roles of the thread
+    const int r0 = lane >> 2;           // the first row of the thread in its 16-row tile
+    const int c2 = (lane & 3)*2;        // the first column / key of the thread in its 8-column tile
+
+    // the accumulator of the P·V phase: 8 tiles of 4 channels = the 64 channels of the warp's half
+    float accv[8][4];
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            accv[n][j] = 0.0f;
+        }
+    }
+
+    for (int kb = 0; kb < nk; ++kb) {
+        if (sexact[kb] == 0) {
+            continue;
+        }
+
+        const int64_t ka   = (int64_t) kb*block;
+        const int     klen = (int) min((int64_t) block, (int64_t) t - ka);
+
+        // the old row state (stable: written in the previous key block, before the last sync)
+        const float mold0 = mrow[rt*16 + r0];
+        const float mold1 = mrow[rt*16 + r0 + 8];
+        const float dold0 = drow[rt*16 + r0];
+        const float dold1 = drow[rt*16 + r0 + 8];
+
+        // the K tile (the rows beyond the end of the sequence are zero)
+        {
+            const int4 * kg = (const int4 *) ((const nv_bfloat16 *) k + base + ka*rs);
+            for (int idx = tid; idx < 64*CUDA_TT_SOL_MMA_KVS/8; idx += CUDA_TT_SOL_MMA_THREADS) {
+                const int r  = idx/(CUDA_TT_SOL_MMA_KVS/8);
+                const int c8 = (idx%(CUDA_TT_SOL_MMA_KVS/8))*8;
+                ((int4 *) kvs)[idx] = (r < klen) ? kg[r*(rs/8) + c8/8] : make_int4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        // phase 1: the score tile Q_block * K_block^T (16 rows x 32 keys per warp)
+        float s[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                s[n][j] = 0.0f;
+            }
+        }
+        {
+#pragma unroll
+            for (int ks = 0; ks < CUDA_TT_SOL_MAX_D/16; ++ks) {
+                uint32_t a[4];
+                tt_sol_ldsm_x4(a, tt_sol_mma_a_addr(qs, CUDA_TT_SOL_MMA_QS, rt*16, ks*16, lane));
+#pragma unroll
+                for (int n = 0; n < 4; ++n) {
+                    uint32_t b[2];
+                    tt_sol_ldsm_x2(b, tt_sol_mma_bT_addr(kvs, CUDA_TT_SOL_MMA_KVS, khalf*32 + n*8, ks*16, lane));
+                    tt_sol_mma_bf16(s[n], a, b);
+                }
+            }
+        }
+
+        // the exact scores (q·k - q·kmean)·log2s and the local (32-key) max / sum of the two rows of the thread.
+        // The offset is subtracted before the scale: it is a per-row constant of the exact part, but its level
+        // against the pooled scores (which are not offset) decides the exact / pooled split of the tail.
+        const float off0 = qdots[rt*16 + r0];
+        const float off1 = qdots[rt*16 + r0 + 8];
+        float p[4][4];
+        float mx0 = CUDA_TT_SOL_NEG, mx1 = CUDA_TT_SOL_NEG;
+        float sm0 = 0.0f,             sm1 = 0.0f;
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int kj = khalf*32 + n*8 + c2;
+            const bool live0 = kj     < klen;
+            const bool live1 = kj + 1 < klen;
+            p[n][0] = (s[n][0] - off0)*log2s;
+            p[n][1] = (s[n][1] - off0)*log2s;
+            p[n][2] = (s[n][2] - off1)*log2s;
+            p[n][3] = (s[n][3] - off1)*log2s;
+            if (!live0) {
+                p[n][0] = -INFINITY;
+                p[n][2] = -INFINITY;
+            }
+            if (!live1) {
+                p[n][1] = -INFINITY;
+                p[n][3] = -INFINITY;
+            }
+            mx0 = fmaxf(mx0, fmaxf(p[n][0], p[n][1]));
+            mx1 = fmaxf(mx1, fmaxf(p[n][2], p[n][3]));
+        }
+#pragma unroll
+        for (int off = 1; off < 4; off <<= 1) {
+            mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, off));
+            mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, off));
+        }
+        if ((lane & 3) == 0) {
+            mloc[(rt*16 + r0)*2 + khalf]     = mx0;
+            mloc[(rt*16 + r0 + 8)*2 + khalf] = mx1;
+        }
+        __syncthreads();
+
+        // the V tile, loaded while the softmax reductions run
+        {
+            const int4 * vg = (const int4 *) ((const nv_bfloat16 *) v + base + ka*rs);
+            for (int idx = tid; idx < 64*CUDA_TT_SOL_MMA_KVS/8; idx += CUDA_TT_SOL_MMA_THREADS) {
+                const int r  = idx/(CUDA_TT_SOL_MMA_KVS/8);
+                const int c8 = (idx%(CUDA_TT_SOL_MMA_KVS/8))*8;
+                ((int4 *) kvs)[idx] = (r < klen) ? vg[r*(rs/8) + c8/8] : make_int4(0, 0, 0, 0);
+            }
+        }
+
+        // the new row state
+        const float mn0 = fmaxf(mold0, fmaxf(mloc[(rt*16 + r0)*2],     mloc[(rt*16 + r0)*2 + 1]));
+        const float mn1 = fmaxf(mold1, fmaxf(mloc[(rt*16 + r0 + 8)*2], mloc[(rt*16 + r0 + 8)*2 + 1]));
+        const float rs0 = exp2f(mold0 - mn0);
+        const float rs1 = exp2f(mold1 - mn1);
+
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            p[n][0] = exp2f(p[n][0] - mn0);
+            p[n][1] = exp2f(p[n][1] - mn0);
+            p[n][2] = exp2f(p[n][2] - mn1);
+            p[n][3] = exp2f(p[n][3] - mn1);
+            sm0 += p[n][0] + p[n][1];
+            sm1 += p[n][2] + p[n][3];
+
+            // the P tile (bf16): the rows rt*16 + r0 / +8, the keys khalf*32 + n*8 + c2
+            const int kr0 = rt*16 + r0;
+            const int kc  = khalf*32 + n*8 + c2;
+            __nv_bfloat162 * p0 = (__nv_bfloat162 *) (ps + kr0*CUDA_TT_SOL_MMA_PS + kc);
+            __nv_bfloat162 * p1 = (__nv_bfloat162 *) (ps + (kr0 + 8)*CUDA_TT_SOL_MMA_PS + kc);
+            *p0 = __floats2bfloat162_rn(p[n][0], p[n][1]);
+            *p1 = __floats2bfloat162_rn(p[n][2], p[n][3]);
+        }
+#pragma unroll
+        for (int off = 1; off < 4; off <<= 1) {
+            sm0 += __shfl_xor_sync(0xffffffffu, sm0, off);
+            sm1 += __shfl_xor_sync(0xffffffffu, sm1, off);
+        }
+        if ((lane & 3) == 0) {
+            dloc[(rt*16 + r0)*2 + khalf]     = sm0;
+            dloc[(rt*16 + r0 + 8)*2 + khalf] = sm1;
+        }
+        __syncthreads();
+
+        if ((lane & 3) == 0 && khalf == 0) {
+            const int r_0 = rt*16 + r0;
+            const int r_1 = rt*16 + r0 + 8;
+            drow[r_0] = dold0*rs0 + dloc[r_0*2] + dloc[r_0*2 + 1];
+            drow[r_1] = dold1*rs1 + dloc[r_1*2] + dloc[r_1*2 + 1];
+            mrow[r_0] = mn0;
+            mrow[r_1] = mn1;
+        }
+
+        // the rescale of the accumulator (the rows of this warp)
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            accv[n][0] *= rs0;
+            accv[n][1] *= rs0;
+            accv[n][2] *= rs1;
+            accv[n][3] *= rs1;
+        }
+        __syncthreads();
+
+        // phase 3: P * V (16 rows x 64 channels per warp, 4 k-steps of 16 keys)
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            uint32_t a[4];
+            tt_sol_ldsm_x4(a, tt_sol_mma_a_addr(ps, CUDA_TT_SOL_MMA_PS, rt*16, ks*16, lane));
+#pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                uint32_t b[2];
+                tt_sol_ldsm_x2_trans(b, tt_sol_mma_b_addr(kvs, CUDA_TT_SOL_MMA_KVS, ks*16, khalf*64 + n*8, lane));
+                tt_sol_mma_bf16(accv[n], a, b);
+            }
+        }
+        __syncthreads();
+    }
+
+    // the combination of the exact part and of the pooled tail
+#pragma unroll
+    for (int n = 0; n < 8; ++n) {
+        const int r0_ = rt*16 + r0;
+        const int c0_ = khalf*64 + n*8 + c2;
+
+        if (r0_ < qlen) {
+            const float M      = fmaxf(mrow[r0_], m_pool);
+            const float w_ex   = exp2f(mrow[r0_] - M);
+            const float w_pool = exp2f(m_pool - M);
+            const float den    = drow[r0_]*w_ex + den_pool*w_pool;
+            const float inv    = den > 1e-30f ? 1.0f/den : 0.0f;
+            float2 * o = (float2 *) (out + base + (size_t) (qa + r0_)*rs + c0_);
+            *o = make_float2((accv[n][0]*w_ex + apool[c0_]*w_pool)*inv,
+                             (accv[n][1]*w_ex + apool[c0_ + 1]*w_pool)*inv);
+        }
+        if (r0_ + 8 < qlen) {
+            const float M      = fmaxf(mrow[r0_ + 8], m_pool);
+            const float w_ex   = exp2f(mrow[r0_ + 8] - M);
+            const float w_pool = exp2f(m_pool - M);
+            const float den    = drow[r0_ + 8]*w_ex + den_pool*w_pool;
+            const float inv    = den > 1e-30f ? 1.0f/den : 0.0f;
+            float2 * o = (float2 *) (out + base + (size_t) (qa + r0_ + 8)*rs + c0_);
+            *o = make_float2((accv[n][2]*w_ex + apool[c0_]*w_pool)*inv,
+                             (accv[n][3]*w_ex + apool[c0_ + 1]*w_pool)*inv);
+        }
+    }
+}
+
 } // namespace
+
+// SEXTANT_TT_SOL_MMA=0 disables the tensor-core fast path (A/B against the scalar qblock kernel).
+static bool tt_sol_mma_enabled() {
+    // read per call (the test toggles it between two computes; the op costs milliseconds)
+    const char * e = std::getenv("SEXTANT_TT_SOL_MMA");
+    return !(e && e[0] && std::strcmp(e, "0") == 0);
+}
 
 bool ggml_cuda_tt_sol_attn_supported(const ggml_tensor * op) {
     if (ggml_cuda_tt_op_disabled(GGML_TT_OP_SOL_ATTN)) {
@@ -900,6 +1328,35 @@ void ggml_cuda_tt_sol_attn(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         exact.get(),
         d, bf16, rs, t, block, nk, nq, tau, log2s, sink_kv0, sink_kv1, sink_q0, sink_q1,
         token_aug);
+
+    // the tensor-core fast path (S-87 M7): bf16 operands, head dimension 128, blocks of 64 rows,
+//     an Ampere-or-newer build for this device (the bf16 mma)
+    const int dev_id = ggml_cuda_get_device();
+    const int dev_cc = ggml_cuda_info().devices[dev_id].cc;
+    const bool mma_ok = tt_sol_mma_enabled() && bf16 && d == CUDA_TT_SOL_MAX_D && block == CUDA_TT_SOL_QB_ROWS &&
+                        GGML_CUDA_CC_IS_NVIDIA(dev_cc) &&
+                        ggml_cuda_highest_compiled_arch(dev_cc) >= GGML_CUDA_CC_AMPERE;
+    if (mma_ok) {
+        const size_t shmem = (2*64*CUDA_TT_SOL_MMA_KVS + 64*CUDA_TT_SOL_MMA_PS)*sizeof(nv_bfloat16) +
+                             (2*CUDA_TT_SOL_MAX_D + 7*64 + 8)*sizeof(float) + (size_t) nk + 16;
+
+        CUDA_SET_SHARED_MEMORY_LIMIT(tt_sol_qblock_mma, 96*1024);
+
+        ggml_cuda_kernel_launch(
+            tt_sol_qblock_mma,
+            ggml_cuda_kernel_launch_params(dim3(nq, bh, 1), dim3(CUDA_TT_SOL_MMA_THREADS, 1, 1), shmem, ctx.stream()),
+            q->data,
+            k->data,
+            v->data,
+            vs.get(),
+            kmean.get(),
+            scores.get(),
+            exact.get(),
+            (float *) dst->data,
+            (int) rs, (int) t, block, (int) nk, (int) nq, log2s);
+
+        return;
+    }
 
     // the fast path: the head dimension of 128 and the blocks of at most 64 rows
     if (d == CUDA_TT_SOL_MAX_D && block <= CUDA_TT_SOL_QB_ROWS) {
