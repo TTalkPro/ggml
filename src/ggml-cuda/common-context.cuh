@@ -265,6 +265,21 @@ struct ggml_backend_cuda_context {
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
+            // keelson S-87 M7:cuBLAS ≥ 10.2 对 split-K 归约可走 atomicAdd(F32 加法顺序不定),同一 shape 在
+            //   不同进程 / 不同时序下不逐位一致(H3 视频 DiT 同 seed 两次全跑 forward 0 的块输出 rel 2.6e-3 起,
+            //   逐步放大到 video corr 0.985)。NVIDIA 的官方确定性开关是 CUBLAS_WORKSPACE_CONFIG=:4096:8
+            //   (或 :16:8),实测开关下 37 块逐位相同。
+            //   ⚠ 这个变量在 libcublas **被 dlopen 时**解析,之后 setenv 无效(实测:JVM 里装库前经 libc setenv 才
+            //   有效)。本处 cublasCreate 前 setenv 只对「cuBLAS 尚未链入进程」的调用方有效(原生程序首次用到
+            //   CUDA 后端前 libggml-cuda 刚 dlopen、libcublas 作为依赖同时加载 ⇒ 实际也晚)。保留作兜底,
+            //   JVM 侧由 keelson 的 ensure-cublas-deterministic! 在装库前设。缺省开;GGML_CUDA_DETERMINISTIC=0 关。
+            static const bool cublas_nondet = [] {
+                const char * e = getenv("GGML_CUDA_DETERMINISTIC");
+                return e != NULL && e[0] == '0';
+            }();
+            if (!cublas_nondet && getenv("CUBLAS_WORKSPACE_CONFIG") == NULL) {
+                setenv("CUBLAS_WORKSPACE_CONFIG", ":4096:8", 0);
+            }
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
             CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
