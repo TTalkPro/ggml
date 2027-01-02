@@ -1983,7 +1983,11 @@ static __global__ void flash_attn_ext_f16(
 
     // Rotate the K/V block order: kbc uses K/V block (kbc - kbc_tile) % iter_k instead of kbc % iter_k, kbc_tile is the start of the CUDA block that started the tile.
     // Then concurrent CUDA blocks use the same K/V blocks and can share them in L2. Only with multi-stage loading, else they all wait for the same K/V data.
-    constexpr bool rotate = ggml_cuda_fattn_mma_get_nstages(DKQ, DV, ncols1, ncols2, use_sparse) > 1;
+    // [S-87] Keep this disabled until this is fixed.  The stream-K inverse mapping of the tile start is wrong for
+    // chunks that do not align with a K tile, and the trailing fixup then merges the wrong block set.
+    // This is reproducible as NaNs/silent corruption for large H3 video grids; re-enable only after a
+    // per-tile stable rotation fix that also handles the wrapped first block.
+    constexpr bool rotate = false;
     const int kbc0     = kbc;
     int       kbc_tile = kbc;
     if (rotate && kb0_start != 0) {
